@@ -52,3 +52,12 @@ caddy_config/
 *.pem
 .vscode/
 .idea/
+
+# Build artifacts, saved env files & Rust/WASM outputs
+.open-next/
+.wrangler/
+.env.production
+.env*.save
+.env.example.save
+twin-core/target/
+twin-core/pkg/
