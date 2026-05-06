@@ -9,9 +9,6 @@ from db.session import get_db
 
 router = APIRouter(prefix="/api/livekit", tags=["LiveKit WebRTC"])
 
-LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "devkey")
-LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "secret98765432101234567890abcdef")
-
 class TokenRequest(BaseModel):
     handle: str
     room_name: str | None = None
@@ -28,6 +25,11 @@ class TokenResponse(BaseModel):
 @router.post("/token", response_model=TokenResponse)
 async def generate_livekit_token(req: TokenRequest, db: AsyncSession = Depends(get_db)):
     """Generates an ephemeral WebRTC access token for a visitor to call a digital twin."""
+    livekit_api_key = os.environ.get("LIVEKIT_API_KEY")
+    livekit_api_secret = os.environ.get("LIVEKIT_API_SECRET")
+    if not livekit_api_key or not livekit_api_secret:
+        raise RuntimeError("LIVEKIT_API_KEY and LIVEKIT_API_SECRET must be set")
+
     # Look up the persona by handle (e.g. 'harshal')
     query = text("""
         SELECT id, handle, display_name, bio, avatar_glb_url, system_prompt
@@ -54,7 +56,7 @@ async def generate_livekit_token(req: TokenRequest, db: AsyncSession = Depends(g
     participant_identity = req.participant_name or f"visitor_{uuid.uuid4().hex[:6]}"
     
     # Generate LiveKit JWT Token
-    token = api.AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET) \
+    token = api.AccessToken(livekit_api_key, livekit_api_secret) \
         .with_identity(participant_identity) \
         .with_name(participant_identity) \
         .with_metadata(persona_id) \

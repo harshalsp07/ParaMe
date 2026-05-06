@@ -5,8 +5,8 @@ rtc:
   use_external_ip: true
   enable_loopback_candidate: false
 
-keys:
-  devkey: secret98765432101234567890abcdef
+# Keys are provided at runtime via the LIVEKIT_KEYS environment variable
+# (format: "<LIVEKIT_API_KEY>: <LIVEKIT_API_SECRET>"). Do not commit static keys.
 
 logging:
   level: info

@@ -43,6 +43,12 @@ cp .env.example .env
 # Fill in GEMINI_API_KEY, GROQ_API_KEY, and CLERK keys in .env
 ```
 
+For Cloudflare Workers deployments, store `CLERK_SECRET_KEY` as a Wrangler secret instead of putting it in `frontend/wrangler.jsonc`:
+```bash
+cd frontend
+wrangler secret put CLERK_SECRET_KEY
+```
+
 ### 2. Launch Backend & Voice Agent (Docker Compose)
 ```bash
 docker compose up --build -d
