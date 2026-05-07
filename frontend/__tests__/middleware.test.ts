@@ -54,6 +54,29 @@ describe('middleware API proxy', () => {
     expect(body).toEqual({ error: 'API_BASE_URL_NOT_CONFIGURED' });
   });
 
+  it('returns 503 JSON error when API_BASE_URL is malformed', async () => {
+    process.env.API_BASE_URL = 'not-a-url';
+    const req = new NextRequest('https://app.example.com/api/personas/harshal');
+
+    const res = await middleware(req, {} as never);
+
+    expect(res).toBeDefined();
+    expect(res.status).toBe(503);
+    expect(res.headers.get('x-middleware-rewrite')).toBeNull();
+    const body = await res.json();
+    expect(body).toEqual({ error: 'API_BASE_URL_INVALID' });
+  });
+
+  it('rewrites /api/configure instead of bypassing it as /api/config', async () => {
+    process.env.API_BASE_URL = 'https://api.example.com';
+    const req = new NextRequest('https://app.example.com/api/configure');
+
+    const res = await middleware(req, {} as never);
+
+    expect(res).toBeDefined();
+    expect(res.headers.get('x-middleware-rewrite')).toBe('https://api.example.com/api/configure');
+  });
+
   it('does not proxy /api/config even when API_BASE_URL is unset', async () => {
     delete process.env.API_BASE_URL;
     const originalPub = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
@@ -71,6 +94,49 @@ describe('middleware API proxy', () => {
       if (originalSec === undefined) delete process.env.CLERK_SECRET_KEY;
       else process.env.CLERK_SECRET_KEY = originalSec;
     }
+  });
+});
+
+describe('middleware Clerk fail-closed guard', () => {
+  const env = process.env as Record<string, string | undefined>;
+  const originalNodeEnv = env.NODE_ENV;
+  const originalPub = env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+  const originalSec = env.CLERK_SECRET_KEY;
+
+  afterEach(() => {
+    if (originalNodeEnv === undefined) delete env.NODE_ENV;
+    else env.NODE_ENV = originalNodeEnv;
+    if (originalPub === undefined) delete env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+    else env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = originalPub;
+    if (originalSec === undefined) delete env.CLERK_SECRET_KEY;
+    else env.CLERK_SECRET_KEY = originalSec;
+  });
+
+  it('returns 503 on non-public /dashboard in production when CLERK_SECRET_KEY is missing', async () => {
+    env.NODE_ENV = 'production';
+    env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = 'pk_test_configured';
+    delete env.CLERK_SECRET_KEY;
+    const req = new NextRequest('https://app.example.com/dashboard');
+
+    const res = await middleware(req, {} as never);
+
+    expect(res).toBeDefined();
+    expect(res.status).toBe(503);
+    expect(res.headers.get('x-middleware-next')).toBeNull();
+    const body = await res.json();
+    expect(body).toEqual({ error: 'AUTH_NOT_CONFIGURED' });
+  });
+
+  it('passes through public / in production when CLERK_SECRET_KEY is missing', async () => {
+    env.NODE_ENV = 'production';
+    env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = 'pk_test_configured';
+    delete env.CLERK_SECRET_KEY;
+    const req = new NextRequest('https://app.example.com/');
+
+    const res = await middleware(req, {} as never);
+
+    expect(res).toBeDefined();
+    expect(res.headers.get('x-middleware-next')).toBe('1');
   });
 });
 

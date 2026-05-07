@@ -34,7 +34,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest pytest-asyncio
-      - run: pytest
+      - run: |
+          if [ -d tests ] && [ -n "$(find tests -name 'test_*.py' -print -quit)" ]; then
+            pytest
+          else
+            echo "No backend tests yet; skipping pytest."
+          fi
 
   agent:
     runs-on: ubuntu-latest

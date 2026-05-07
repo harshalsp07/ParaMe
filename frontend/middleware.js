@@ -1,3 +1,4 @@
+import { NextResponse } from 'next/server';
 import { clerkMiddleware, createRouteMatcher } from '@clerk/nextjs/server';
 
 // Define public routes that do not require authentication
@@ -13,13 +14,12 @@ const isPublicRoute = createRouteMatcher([
   '/icon.svg'
 ]);
 
-import { NextResponse } from 'next/server';
-
 export default async function middleware(req, evt) {
   const url = req.nextUrl;
 
-  // Proxy backend API routes to the configured backend origin
-  if (url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/config')) {
+  // Proxy /api/* (forwarding Authorization headers) to the backend, where FastAPI verifies Clerk JWTs on mutating endpoints.
+  const isConfigRoute = url.pathname === '/api/config' || url.pathname.startsWith('/api/config/');
+  if (url.pathname.startsWith('/api/') && !isConfigRoute) {
     const backendBase = process.env.API_BASE_URL?.trim();
     if (!backendBase) {
       return NextResponse.json(
@@ -27,13 +27,27 @@ export default async function middleware(req, evt) {
         { status: 503 }
       );
     }
-    const targetUrl = new URL(url.pathname + url.search, backendBase);
+    let targetUrl;
+    try {
+      targetUrl = new URL(url.pathname + url.search, backendBase);
+    } catch {
+      return NextResponse.json(
+        { error: 'API_BASE_URL_INVALID' },
+        { status: 503 }
+      );
+    }
     return NextResponse.rewrite(targetUrl);
   }
 
   const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
   const secretKey = process.env.CLERK_SECRET_KEY;
   if (!publishableKey || publishableKey.includes('placeholder') || !secretKey || secretKey.includes('placeholder')) {
+    if (process.env.NODE_ENV === 'production' && !isPublicRoute(req)) {
+      return NextResponse.json(
+        { error: 'AUTH_NOT_CONFIGURED' },
+        { status: 503 }
+      );
+    }
     return NextResponse.next();
   }
 
