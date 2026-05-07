@@ -13,17 +13,36 @@ const isPublicRoute = createRouteMatcher([
   '/icon.svg'
 ]);
 
-export default clerkMiddleware(async (auth, req) => {
-  // Only protect routes if Clerk API key is properly configured
-  const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-  if (!publishableKey || publishableKey.includes('placeholder')) {
-    return;
+import { NextResponse } from 'next/server';
+
+export default async function middleware(req, evt) {
+  const url = req.nextUrl;
+
+  // Proxy backend API routes to the configured backend origin
+  if (url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/config')) {
+    const backendBase = process.env.API_BASE_URL?.trim();
+    if (!backendBase) {
+      return NextResponse.json(
+        { error: 'API_BASE_URL_NOT_CONFIGURED' },
+        { status: 503 }
+      );
+    }
+    const targetUrl = new URL(url.pathname + url.search, backendBase);
+    return NextResponse.rewrite(targetUrl);
   }
 
-  if (!isPublicRoute(req)) {
-    await auth.protect();
+  const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+  const secretKey = process.env.CLERK_SECRET_KEY;
+  if (!publishableKey || publishableKey.includes('placeholder') || !secretKey || secretKey.includes('placeholder')) {
+    return NextResponse.next();
   }
-});
+
+  return clerkMiddleware(async (auth, request) => {
+    if (!isPublicRoute(request)) {
+      await auth.protect();
+    }
+  })(req, evt);
+}
 
 export const config = {
   matcher: [

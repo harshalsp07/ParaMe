@@ -1,0 +1,103 @@
+/** @jest-environment node */
+import { execFileSync } from 'child_process';
+import path from 'path';
+import { pathToFileURL } from 'url';
+import { NextRequest } from 'next/server';
+import middleware from '@/middleware';
+
+describe('middleware API proxy', () => {
+  const originalApiBaseUrl = process.env.API_BASE_URL;
+
+  afterEach(() => {
+    if (originalApiBaseUrl === undefined) {
+      delete process.env.API_BASE_URL;
+    } else {
+      process.env.API_BASE_URL = originalApiBaseUrl;
+    }
+  });
+
+  it('rewrites /api/personas/harshal using process.env.API_BASE_URL', async () => {
+    process.env.API_BASE_URL = 'https://api.example.com';
+    const req = new NextRequest('https://app.example.com/api/personas/harshal?include=bio');
+
+    const res = await middleware(req, {} as never);
+
+    expect(res).toBeDefined();
+    expect(res.headers.get('x-middleware-rewrite')).toBe(
+      'https://api.example.com/api/personas/harshal?include=bio'
+    );
+  });
+
+  it('returns 503 JSON error when API_BASE_URL is unset and never falls back to an IP literal', async () => {
+    delete process.env.API_BASE_URL;
+    const req = new NextRequest('https://app.example.com/api/personas/harshal');
+
+    const res = await middleware(req, {} as never);
+
+    expect(res).toBeDefined();
+    expect(res.status).toBe(503);
+    expect(res.headers.get('x-middleware-rewrite')).toBeNull();
+    const body = await res.json();
+    expect(body).toEqual({ error: 'API_BASE_URL_NOT_CONFIGURED' });
+  });
+
+  it('returns 503 JSON error when API_BASE_URL is empty whitespace', async () => {
+    process.env.API_BASE_URL = '   ';
+    const req = new NextRequest('https://app.example.com/api/personas/harshal');
+
+    const res = await middleware(req, {} as never);
+
+    expect(res).toBeDefined();
+    expect(res.status).toBe(503);
+    expect(res.headers.get('x-middleware-rewrite')).toBeNull();
+    const body = await res.json();
+    expect(body).toEqual({ error: 'API_BASE_URL_NOT_CONFIGURED' });
+  });
+
+  it('does not proxy /api/config even when API_BASE_URL is unset', async () => {
+    delete process.env.API_BASE_URL;
+    const originalPub = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+    const originalSec = process.env.CLERK_SECRET_KEY;
+    delete process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+    delete process.env.CLERK_SECRET_KEY;
+    try {
+      const req = new NextRequest('https://app.example.com/api/config');
+      const res = await middleware(req, {} as never);
+      expect(res.headers.get('x-middleware-rewrite')).toBeNull();
+      expect(res.headers.get('x-middleware-next')).toBe('1');
+    } finally {
+      if (originalPub === undefined) delete process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+      else process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = originalPub;
+      if (originalSec === undefined) delete process.env.CLERK_SECRET_KEY;
+      else process.env.CLERK_SECRET_KEY = originalSec;
+    }
+  });
+});
+
+describe('next.config.mjs rewrites', () => {
+  it('defines no rewrites for /api/:path*', () => {
+    const configUrl = pathToFileURL(path.resolve(process.cwd(), 'next.config.mjs')).href;
+    const output = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import cfg from ${JSON.stringify(configUrl)}; const rules = typeof cfg.rewrites === 'function' ? await cfg.rewrites() : []; console.log(JSON.stringify({ hasRewrites: typeof cfg.rewrites === 'function', rules }));`,
+      ],
+      { encoding: 'utf8' }
+    );
+    const { hasRewrites, rules } = JSON.parse(output.trim());
+    if (hasRewrites) {
+      const apiRules = Array.isArray(rules)
+        ? rules.filter((rule: { source?: string }) => String(rule.source).startsWith('/api'))
+        : [
+            ...(rules.beforeFiles || []),
+            ...(rules.afterFiles || []),
+            ...(rules.fallback || []),
+          ].filter((rule: { source?: string }) => String(rule.source).startsWith('/api'));
+      expect(apiRules).toEqual([]);
+    } else {
+      expect(hasRewrites).toBe(false);
+    }
+  });
+});
