@@ -1,36 +1,96 @@
 import os
 from typing import AsyncGenerator
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import declarative_base
 
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL", 
-    "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"
+DEFAULT_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"
+PGBOUNCER_CONNECT_ARGS = {"statement_cache_size": 0}
+POOL_SIZE = 5
+MAX_OVERFLOW = 3
+POOL_RECYCLE = 300
+
+
+def normalize_database_url(url: str) -> str:
+    """Normalize libpq/Neon Postgres URLs for SQLAlchemy asyncpg."""
+    normalized = url
+    if normalized.startswith("postgresql://"):
+        normalized = normalized.replace("postgresql://", "postgresql+asyncpg://", 1)
+    elif normalized.startswith("postgres://"):
+        normalized = normalized.replace("postgres://", "postgresql+asyncpg://", 1)
+
+    if not normalized.startswith("postgresql+asyncpg://"):
+        return normalized
+
+    parts = urlsplit(normalized)
+    if not parts.query:
+        return normalized
+
+    params = parse_qsl(parts.query, keep_blank_values=True)
+    has_ssl = any(k == "ssl" for k, _ in params)
+    rewritten: list[tuple[str, str]] = []
+    changed = False
+
+    for key, value in params:
+        if key == "sslmode":
+            changed = True
+            if not has_ssl:
+                rewritten.append(("ssl", value))
+                has_ssl = True
+            continue
+        if key == "channel_binding":
+            # asyncpg.connect() does not accept libpq's channel_binding keyword.
+            changed = True
+            continue
+        rewritten.append((key, value))
+
+    if not changed:
+        return normalized
+
+    return urlunsplit(parts._replace(query=urlencode(rewritten)))
+
+
+def build_engine(url: str | None = None) -> AsyncEngine:
+    """Create an AsyncEngine tuned for Neon Serverless Postgres PgBouncer pooling."""
+    normalized = normalize_database_url(
+        url if url is not None else os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
+    )
+    connect_args = (
+        dict(PGBOUNCER_CONNECT_ARGS)
+        if normalized.startswith("postgresql+asyncpg://")
+        else {}
+    )
+    return create_async_engine(
+        normalized,
+        pool_size=POOL_SIZE,
+        max_overflow=MAX_OVERFLOW,
+        pool_recycle=POOL_RECYCLE,
+        pool_pre_ping=True,
+        connect_args=connect_args,
+        echo=False,
+    )
+
+
+DATABASE_URL = normalize_database_url(
+    os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
 )
 
-# Convert standard postgres:// or postgresql:// to postgresql+asyncpg:// if needed
-if DATABASE_URL.startswith("postgresql://"):
-    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
-elif DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+asyncpg://", 1)
-
-# Lean connection pool parameters for 1GB RAM VM
-engine = create_async_engine(
-    DATABASE_URL,
-    pool_size=5,
-    max_overflow=10,
-    pool_recycle=300,
-    pool_pre_ping=True,
-    echo=False
-)
+engine = build_engine(DATABASE_URL)
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
     class_=AsyncSession,
-    expire_on_commit=False
+    expire_on_commit=False,
 )
 
 Base = declarative_base()
+
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     async with AsyncSessionLocal() as session:
