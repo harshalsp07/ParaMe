@@ -8,45 +8,62 @@ module.exports = {
   theme: {
     extend: {
       colors: {
-        background: "#070604",
-        surface: "#0e0d0a",
-        "surface-raised": "#14130f",
-        "surface-subtle": "#1c1a14",
-        card: "#14120e",
-        border: "rgba(255, 255, 255, 0.08)",
-        gold: {
-          light: "#f5d77f",
-          DEFAULT: "#d4af37",
-          dark: "#aa820a",
-          glow: "rgba(212, 175, 55, 0.15)"
-        }
+        void: "var(--bg-void)",
+        chassis: "var(--bg-chassis)",
+        well: "var(--bg-well)",
+        raised: "var(--bg-raised)",
+        border: {
+          DEFAULT: "var(--border-hairline)",
+          hairline: "var(--border-hairline)",
+          strong: "var(--border-strong)",
+        },
+        ink: {
+          primary: "var(--ink-primary)",
+          secondary: "var(--ink-secondary)",
+          muted: "var(--ink-muted)",
+        },
+        signal: {
+          DEFAULT: "var(--accent-signal)",
+          hover: "var(--accent-signal-hover)",
+          wash: "var(--accent-signal-wash)",
+          ink: "var(--accent-signal-ink)",
+        },
+        oxide: "var(--accent-oxide)",
+        state: {
+          live: "var(--state-live)",
+          warn: "var(--state-warn)",
+          error: "var(--state-error)",
+        },
+      },
+      borderColor: {
+        hairline: "var(--border-hairline)",
+        strong: "var(--border-strong)",
       },
       fontFamily: {
-        sans: ['"Albert Sans"', 'Inter', 'sans-serif'],
-        display: ['"Alumni Sans"', 'sans-serif'],
-        mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace'],
-        "serif-accent": ['"Newsreader"', 'serif'],
+        sans: ["var(--font-sans)", "Archivo", "system-ui", "sans-serif"],
+        display: ["var(--font-sans)", "Archivo", "system-ui", "sans-serif"],
+        mono: ["var(--font-mono)", '"IBM Plex Mono"', "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+      },
+      borderRadius: {
+        badge: "6px",
+        control: "10px",
+        card: "14px",
       },
       maxWidth: {
-        '8xl': '90rem',
-        '9xl': '100rem',
+        "8xl": "90rem",
+        "9xl": "100rem",
+      },
+      transitionTimingFunction: {
+        detent: "cubic-bezier(0.2, 0, 0, 1)",
       },
       animation: {
-        'marquee': 'marquee 45s linear infinite',
-        'pulse-gold': 'pulse-gold 2s cubic-bezier(0.4, 0, 0.6, 1) infinite',
+        marquee: "marquee 45s linear infinite",
       },
       keyframes: {
         marquee: {
-          '0%': { transform: 'translateX(0)' },
-          '100%': { transform: 'translateX(-50%)' },
+          "0%": { transform: "translateX(0)" },
+          "100%": { transform: "translateX(-50%)" },
         },
-        'pulse-gold': {
-          '0%, 100%': { opacity: '1' },
-          '50%': { opacity: '.5' },
-        },
-      },
-      transitionTimingFunction: {
-        'out-expo': 'cubic-bezier(0.16, 1, 0.3, 1)',
       },
     },
   },
