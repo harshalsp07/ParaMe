@@ -11,7 +11,10 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import declarative_base
 
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"
-PGBOUNCER_CONNECT_ARGS = {"statement_cache_size": 0}
+PGBOUNCER_CONNECT_ARGS = {
+    "statement_cache_size": 0,
+    "prepared_statement_cache_size": 0,
+}
 POOL_SIZE = 5
 MAX_OVERFLOW = 3
 POOL_RECYCLE = 300

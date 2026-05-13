@@ -63,7 +63,7 @@ def to_asyncpg_dsn(url: str) -> str:
                 rewritten.append(("sslmode", value))
                 has_sslmode = True
             continue
-        if key == "channel_binding":
+        if key in ("channel_binding", "prepared_statement_cache_size"):
             changed = True
             continue
         rewritten.append((key, value))

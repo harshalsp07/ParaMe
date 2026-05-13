@@ -1,15 +1,55 @@
-from fastapi import APIRouter, HTTPException, Depends, Query
-from sqlalchemy.ext.asyncio import AsyncSession
+import json
+import re
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from db.session import get_db
+from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 
 router = APIRouter(prefix="/api/personas", tags=["Personas"])
 
-class PersonaResponse:
-    pass
+DEFAULT_AVATAR_URL = "https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb"
+PUBLIC_CACHE_CONTROL = "public, s-maxage=60, stale-while-revalidate=300"
+
+_HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
+_SCALAR_UPDATE_FIELDS = {
+    "display_name",
+    "bio",
+    "system_prompt",
+    "avatar_glb_url",
+    "is_public",
+}
+_JSONB_UPDATE_FIELDS = {
+    "voice_config",
+    "traits",
+    "social_links",
+}
+_ALLOWED_UPDATE_FIELDS = _SCALAR_UPDATE_FIELDS | _JSONB_UPDATE_FIELDS
+
+
+class PersonaCreate(BaseModel):
+    handle: str
+    display_name: str | None = None
+    bio: str = ""
+    system_prompt: str | None = None
+    avatar_glb_url: str | None = None
+    is_public: bool = True
+    voice_config: dict[str, Any] | None = None
+    traits: dict[str, Any] | None = None
+    social_links: dict[str, Any] | None = None
+
 
 @router.get("/{handle}")
-async def get_persona(handle: str, db: AsyncSession = Depends(get_db)):
+async def get_persona(
+    handle: str,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
     query = text("""
         SELECT id, handle, display_name, bio, system_prompt, avatar_glb_url,
                avatar_provider, voice_provider, voice_config, traits, social_links, is_public
@@ -17,12 +57,13 @@ async def get_persona(handle: str, db: AsyncSession = Depends(get_db)):
         WHERE handle = :handle
         LIMIT 1
     """)
-    result = await db.execute(query, {"handle": handle.lower()})
+    result = await db.execute(query, {"handle": handle.lower().strip()})
     persona = result.fetchone()
 
     if not persona:
         raise HTTPException(status_code=404, detail="Persona not found")
 
+    response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
     return {
         "id": str(persona.id),
         "handle": persona.handle,
@@ -38,14 +79,18 @@ async def get_persona(handle: str, db: AsyncSession = Depends(get_db)):
         "is_public": persona.is_public,
     }
 
+
 @router.get("")
 async def list_personas(
     handle: str = Query(None),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     if handle:
-        query = text("SELECT id, handle, display_name, bio, avatar_glb_url, is_public FROM personas WHERE handle = :handle LIMIT 1")
-        result = await db.execute(query, {"handle": handle.lower()})
+        query = text(
+            "SELECT id, handle, display_name, bio, avatar_glb_url, is_public "
+            "FROM personas WHERE handle = :handle LIMIT 1"
+        )
+        result = await db.execute(query, {"handle": handle.lower().strip()})
         persona = result.fetchone()
         if not persona:
             raise HTTPException(status_code=404, detail="Persona not found")
@@ -57,46 +102,142 @@ async def list_personas(
             "avatar_glb_url": persona.avatar_glb_url,
             "is_public": persona.is_public,
         }
-    else:
-        query = text("SELECT id, handle, display_name, bio, avatar_glb_url, is_public FROM personas WHERE is_public = true")
-        result = await db.execute(query)
-        rows = result.fetchall()
-        return [
-            {
-                "id": str(r.id),
-                "handle": r.handle,
-                "display_name": r.display_name,
-                "bio": r.bio,
-                "avatar_glb_url": r.avatar_glb_url,
-                "is_public": r.is_public,
-            }
-            for r in rows
-        ]
+
+    query = text(
+        "SELECT id, handle, display_name, bio, avatar_glb_url, is_public "
+        "FROM personas WHERE is_public = true"
+    )
+    result = await db.execute(query)
+    rows = result.fetchall()
+    return [
+        {
+            "id": str(r.id),
+            "handle": r.handle,
+            "display_name": r.display_name,
+            "bio": r.bio,
+            "avatar_glb_url": r.avatar_glb_url,
+            "is_public": r.is_public,
+        }
+        for r in rows
+    ]
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+async def create_persona(
+    payload: PersonaCreate,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    clean_handle = payload.handle.lower().strip()
+    if not _HANDLE_RE.match(clean_handle):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid handle: use 1-50 lowercase letters, digits, hyphens, or underscores",
+        )
+
+    existing_handle = await db.execute(
+        text("SELECT id FROM personas WHERE handle = :handle LIMIT 1"),
+        {"handle": clean_handle},
+    )
+    if existing_handle.fetchone():
+        raise HTTPException(status_code=409, detail="Handle already exists")
+
+    existing_owner = await db.execute(
+        text("SELECT id FROM personas WHERE clerk_user_id = :clerk_user_id LIMIT 1"),
+        {"clerk_user_id": user.sub},
+    )
+    if existing_owner.fetchone():
+        raise HTTPException(status_code=409, detail="User already owns a persona")
+
+    display_name = payload.display_name or clean_handle.capitalize()
+    system_prompt = (
+        payload.system_prompt
+        or f"You are the authentic AI Digital Twin of {display_name}."
+    )
+    avatar_glb_url = payload.avatar_glb_url or DEFAULT_AVATAR_URL
+
+    columns = [
+        "clerk_user_id",
+        "handle",
+        "display_name",
+        "bio",
+        "system_prompt",
+        "avatar_glb_url",
+        "is_public",
+    ]
+    values = [
+        ":clerk_user_id",
+        ":handle",
+        ":display_name",
+        ":bio",
+        ":system_prompt",
+        ":avatar_glb_url",
+        ":is_public",
+    ]
+    params: dict[str, Any] = {
+        "clerk_user_id": user.sub,
+        "handle": clean_handle,
+        "display_name": display_name,
+        "bio": payload.bio,
+        "system_prompt": system_prompt,
+        "avatar_glb_url": avatar_glb_url,
+        "is_public": payload.is_public,
+    }
+
+    for field in ("voice_config", "traits", "social_links"):
+        value = getattr(payload, field)
+        if value is not None:
+            columns.append(field)
+            values.append(f"CAST(:{field} AS jsonb)")
+            params[field] = json.dumps(value)
+
+    insert_sql = text(
+        f"INSERT INTO personas ({', '.join(columns)}) "
+        f"VALUES ({', '.join(values)}) RETURNING id"
+    )
+    try:
+        insert_res = await db.execute(insert_sql, params)
+        new_row = insert_res.fetchone()
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Persona handle or owner already exists",
+        ) from exc
+
+    return {"status": "created", "id": str(new_row.id), "handle": clean_handle}
+
 
 @router.put("/{handle}")
-async def update_persona(handle: str, updates: dict, db: AsyncSession = Depends(get_db)):
-    allowed_fields = {
-        "display_name", "bio", "system_prompt", "avatar_glb_url",
-        "voice_config", "traits", "social_links", "is_public"
-    }
-    set_clauses = []
-    params = {"handle": handle.lower()}
+async def update_persona(
+    handle: str,
+    updates: dict[str, Any],
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    clean_handle = handle.lower().strip()
+    existing = await require_persona_owner(db, clean_handle, user)
+
+    set_clauses: list[str] = []
+    params: dict[str, Any] = {"handle": clean_handle}
 
     for key, value in updates.items():
-        if key in allowed_fields:
+        if key not in _ALLOWED_UPDATE_FIELDS:
+            continue
+        if key in _JSONB_UPDATE_FIELDS:
+            set_clauses.append(f"{key} = CAST(:{key} AS jsonb)")
+            params[key] = json.dumps(value)
+        else:
             set_clauses.append(f"{key} = :{key}")
             params[key] = value
 
     if not set_clauses:
-        raise HTTPException(status_code=400, detail="No valid fields to update")
+        return {"status": "no_changes", "id": str(existing.id)}
 
     set_clauses.append("updated_at = NOW()")
     sql = f"UPDATE personas SET {', '.join(set_clauses)} WHERE handle = :handle RETURNING id"
     result = await db.execute(text(sql), params)
     updated = result.fetchone()
-
-    if not updated:
-        raise HTTPException(status_code=404, detail="Persona not found")
-
     await db.commit()
     return {"status": "updated", "id": str(updated.id)}
