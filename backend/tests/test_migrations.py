@@ -136,7 +136,10 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
     assert captured["kwargs"]["max_overflow"] == 3
     assert captured["kwargs"]["pool_pre_ping"] is True
     assert captured["kwargs"]["pool_recycle"] == 300
-    assert captured["kwargs"]["connect_args"] == {"statement_cache_size": 0}
+    assert captured["kwargs"]["connect_args"] == {
+        "statement_cache_size": 0,
+        "prepared_statement_cache_size": 0,
+    }
 
     captured.clear()
     reloaded.build_engine("sqlite+aiosqlite:///:memory:")
@@ -152,7 +155,7 @@ def test_to_asyncpg_dsn():
     from db import migrate
 
     dsn_neon = migrate.to_asyncpg_dsn(
-        "postgres://u:p@ep-pooler.neon.tech/db?sslmode=require&channel_binding=require"
+        "postgres://u:p@ep-pooler.neon.tech/db?sslmode=require&channel_binding=require&prepared_statement_cache_size=0"
     )
     assert dsn_neon == "postgresql://u:p@ep-pooler.neon.tech/db?sslmode=require"
 
