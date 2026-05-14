@@ -121,6 +121,13 @@ async def require_clerk_user(
             detail="CLERK_JWKS_URL is not configured",
         )
 
+    expected_issuer = os.environ.get("CLERK_ISSUER", "").strip() or _derive_issuer(jwks_url)
+    if not expected_issuer:
+        raise HTTPException(
+            status_code=503,
+            detail="CLERK_ISSUER must be configured for non-standard CLERK_JWKS_URL",
+        )
+
     try:
         header = jwt.get_unverified_header(token)
     except jwt.PyJWTError as exc:
@@ -137,15 +144,11 @@ async def require_clerk_user(
     except (jwt.PyJWTError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=401, detail="Invalid signing key") from exc
 
-    expected_issuer = os.environ.get("CLERK_ISSUER", "").strip() or _derive_issuer(jwks_url)
-    required_claims = ["exp", "sub"]
     decode_kwargs: dict[str, Any] = {
         "algorithms": ["RS256"],
-        "options": {"require": required_claims, "verify_aud": False},
+        "issuer": expected_issuer,
+        "options": {"require": ["exp", "sub", "iss"], "verify_aud": False},
     }
-    if expected_issuer:
-        required_claims.append("iss")
-        decode_kwargs["issuer"] = expected_issuer
 
     try:
         claims = jwt.decode(token, public_key, **decode_kwargs)

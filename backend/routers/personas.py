@@ -1,9 +1,10 @@
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,24 +18,56 @@ DEFAULT_AVATAR_URL = "https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb
 PUBLIC_CACHE_CONTROL = "public, s-maxage=60, stale-while-revalidate=300"
 
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
-_SCALAR_UPDATE_FIELDS = {
-    "display_name",
-    "bio",
-    "system_prompt",
-    "avatar_glb_url",
-    "is_public",
-}
 _JSONB_UPDATE_FIELDS = {
     "voice_config",
     "traits",
     "social_links",
 }
-_ALLOWED_UPDATE_FIELDS = _SCALAR_UPDATE_FIELDS | _JSONB_UPDATE_FIELDS
+_NON_NULLABLE_UPDATE_FIELDS = (
+    "display_name",
+    "avatar_glb_url",
+    "voice_config",
+    "traits",
+    "social_links",
+)
+_PRIVATE_VOICE_CONFIG_KEYS = {"sample_url"}
+
+
+def _validate_http_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError("avatar_glb_url must be a valid http or https URL")
+    return value
+
+
+def _sanitize_public_voice_config(voice_config: Any) -> Any:
+    if not isinstance(voice_config, dict):
+        return voice_config
+    return {k: v for k, v in voice_config.items() if k not in _PRIVATE_VOICE_CONFIG_KEYS}
+
+
+def _serialize_public_persona(persona: Any) -> dict[str, Any]:
+    return {
+        "id": str(persona.id),
+        "handle": persona.handle,
+        "display_name": persona.display_name,
+        "bio": persona.bio,
+        "system_prompt": persona.system_prompt,
+        "avatar_glb_url": persona.avatar_glb_url,
+        "avatar_provider": persona.avatar_provider,
+        "voice_provider": persona.voice_provider,
+        "voice_config": _sanitize_public_voice_config(persona.voice_config),
+        "traits": persona.traits,
+        "social_links": persona.social_links,
+        "is_public": persona.is_public,
+    }
 
 
 class PersonaCreate(BaseModel):
     handle: str
-    display_name: str | None = None
+    display_name: str | None = Field(default=None, min_length=1, max_length=100)
     bio: str = ""
     system_prompt: str | None = None
     avatar_glb_url: str | None = None
@@ -42,6 +75,34 @@ class PersonaCreate(BaseModel):
     voice_config: dict[str, Any] | None = None
     traits: dict[str, Any] | None = None
     social_links: dict[str, Any] | None = None
+
+    @field_validator("avatar_glb_url")
+    @classmethod
+    def _validate_avatar_url(cls, value: str | None) -> str | None:
+        return _validate_http_url(value)
+
+
+class PersonaUpdate(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=100)
+    bio: str | None = None
+    system_prompt: str | None = None
+    avatar_glb_url: str | None = None
+    is_public: bool | None = None
+    voice_config: dict[str, Any] | None = None
+    traits: dict[str, Any] | None = None
+    social_links: dict[str, Any] | None = None
+
+    @field_validator("avatar_glb_url")
+    @classmethod
+    def _validate_avatar_url(cls, value: str | None) -> str | None:
+        return _validate_http_url(value)
+
+    @model_validator(mode="after")
+    def _reject_explicit_nulls(self) -> "PersonaUpdate":
+        for field_name in _NON_NULLABLE_UPDATE_FIELDS:
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"{field_name} cannot be null")
+        return self
 
 
 @router.get("/{handle}")
@@ -54,30 +115,17 @@ async def get_persona(
         SELECT id, handle, display_name, bio, system_prompt, avatar_glb_url,
                avatar_provider, voice_provider, voice_config, traits, social_links, is_public
         FROM personas
-        WHERE handle = :handle
+        WHERE handle = :handle AND is_public = true
         LIMIT 1
     """)
     result = await db.execute(query, {"handle": handle.lower().strip()})
     persona = result.fetchone()
 
-    if not persona:
+    if not persona or not persona.is_public:
         raise HTTPException(status_code=404, detail="Persona not found")
 
     response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
-    return {
-        "id": str(persona.id),
-        "handle": persona.handle,
-        "display_name": persona.display_name,
-        "bio": persona.bio,
-        "system_prompt": persona.system_prompt,
-        "avatar_glb_url": persona.avatar_glb_url,
-        "avatar_provider": persona.avatar_provider,
-        "voice_provider": persona.voice_provider,
-        "voice_config": persona.voice_config,
-        "traits": persona.traits,
-        "social_links": persona.social_links,
-        "is_public": persona.is_public,
-    }
+    return _serialize_public_persona(persona)
 
 
 @router.get("")
@@ -88,11 +136,11 @@ async def list_personas(
     if handle:
         query = text(
             "SELECT id, handle, display_name, bio, avatar_glb_url, is_public "
-            "FROM personas WHERE handle = :handle LIMIT 1"
+            "FROM personas WHERE handle = :handle AND is_public = true LIMIT 1"
         )
         result = await db.execute(query, {"handle": handle.lower().strip()})
         persona = result.fetchone()
-        if not persona:
+        if not persona or not persona.is_public:
             raise HTTPException(status_code=404, detail="Persona not found")
         return {
             "id": str(persona.id),
@@ -212,19 +260,18 @@ async def create_persona(
 @router.put("/{handle}")
 async def update_persona(
     handle: str,
-    updates: dict[str, Any],
+    payload: PersonaUpdate,
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
     clean_handle = handle.lower().strip()
     existing = await require_persona_owner(db, clean_handle, user)
 
+    updates = payload.model_dump(exclude_unset=True)
     set_clauses: list[str] = []
     params: dict[str, Any] = {"handle": clean_handle}
 
     for key, value in updates.items():
-        if key not in _ALLOWED_UPDATE_FIELDS:
-            continue
         if key in _JSONB_UPDATE_FIELDS:
             set_clauses.append(f"{key} = CAST(:{key} AS jsonb)")
             params[key] = json.dumps(value)

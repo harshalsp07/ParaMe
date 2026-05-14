@@ -1,7 +1,9 @@
+import io
 import json
 import sys
 import time
 import uuid
+import wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +38,16 @@ TEST_ISSUER = "https://clerk.example.test"
 TEST_JWKS_URL = f"{TEST_ISSUER}/.well-known/jwks.json"
 PRIVATE_KEY, PUBLIC_JWK = _generate_rsa_keypair("clerk-kid-1")
 OTHER_PRIVATE_KEY, _ = _generate_rsa_keypair("clerk-kid-other")
+
+
+def _make_wav_bytes(num_frames: int = 6000, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * num_frames)
+    return buf.getvalue()
 
 
 def _sign_jwt(
@@ -620,7 +632,10 @@ async def test_get_persona_hides_private_fields():
         avatar_glb_url="https://cdn.parame.example/avatars/harshal/v1.glb",
         avatar_provider="custom",
         voice_provider="edge_tts",
-        voice_config={"voice": "en-US-ChristopherNeural"},
+        voice_config={
+            "voice": "en-US-ChristopherNeural",
+            "sample_url": "voice_samples/harshal/secret123.wav",
+        },
         traits={"humor": 0.7},
         social_links={"github": "harshal"},
         is_public=True,
@@ -641,6 +656,8 @@ async def test_get_persona_hides_private_fields():
         assert body["handle"] == "harshal"
         assert "clerk_user_id" not in body
         assert "consent_embedding_key" not in body
+        assert body["voice_config"] == {"voice": "en-US-ChristopherNeural"}
+        assert "sample_url" not in body["voice_config"]
 
         list_res = await client.get("/api/personas")
         assert list_res.status_code == 200
@@ -651,6 +668,120 @@ async def test_get_persona_hides_private_fields():
     for sql, _ in fake_db.executed:
         assert "clerk_user_id" not in sql
         assert "consent_embedding_key" not in sql
+    assert "is_public = true" in fake_db.executed[0][0]
+
+
+@pytest.mark.asyncio
+async def test_get_private_persona_returns_404_without_public_cache():
+    persona_id = uuid.uuid4()
+    private_row = SimpleNamespace(
+        id=persona_id,
+        handle="secret",
+        display_name="Secret",
+        bio="Private",
+        system_prompt="Private.",
+        avatar_glb_url="https://cdn.parame.example/avatars/secret/v1.glb",
+        avatar_provider="custom",
+        voice_provider="edge_tts",
+        voice_config={"voice": "en-US-ChristopherNeural"},
+        traits={},
+        social_links={},
+        is_public=False,
+    )
+    fake_db = FakeAsyncSession(lambda sql, params: FakeResult(row=private_row))
+    app = _build_test_app(fake_db)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get("/api/personas/secret")
+        assert res.status_code == 404
+        assert "public" not in (res.headers.get("cache-control") or "").lower()
+
+        q_res = await client.get("/api/personas", params={"handle": "secret"})
+        assert q_res.status_code == 404
+        assert "public" not in (q_res.headers.get("cache-control") or "").lower()
+
+    for sql, _ in fake_db.executed:
+        assert "is_public = true" in sql
+
+
+@pytest.mark.asyncio
+async def test_auth_non_standard_jwks_without_issuer_fails_closed_503(monkeypatch):
+    from services import auth
+
+    auth.clear_jwks_cache()
+    fetch_calls = {"count": 0}
+
+    async def fail_if_called(self, url, *args, **kwargs):
+        fetch_calls["count"] += 1
+        raise AssertionError("JWKS should not be fetched when issuer cannot be determined")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fail_if_called)
+    monkeypatch.setenv("CLERK_JWKS_URL", "https://jwks.example.test/keys.json")
+    monkeypatch.delenv("CLERK_ISSUER", raising=False)
+
+    fake_db = FakeAsyncSession(lambda sql, params: FakeResult(None))
+    app = _build_test_app(fake_db)
+    token = _sign_jwt()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.put(
+            "/api/personas/harshal",
+            json={"bio": "hi"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert res.status_code == 503
+
+    assert fetch_calls["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_persona_validation_rejects_nulls_bad_urls_and_scalar_jsonb(monkeypatch):
+    _mock_jwks_fetch(monkeypatch)
+    persona_id = uuid.uuid4()
+
+    def handler(sql, params):
+        if sql.lstrip().upper().startswith("SELECT"):
+            return FakeResult(
+                SimpleNamespace(id=persona_id, handle="harshal", clerk_user_id="user_owner_123")
+            )
+        return FakeResult(SimpleNamespace(id=persona_id))
+
+    fake_db = FakeAsyncSession(handler)
+    app = _build_test_app(fake_db)
+    owner_token = _sign_jwt(sub="user_owner_123")
+    headers = {"Authorization": f"Bearer {owner_token}"}
+
+    bad_put_payloads = [
+        {"display_name": None},
+        {"display_name": ""},
+        {"display_name": "a" * 101},
+        {"avatar_glb_url": None},
+        {"avatar_glb_url": "javascript:alert(1)"},
+        {"avatar_glb_url": "ftp://example.com/model.glb"},
+        {"avatar_glb_url": "http://"},
+        {"voice_config": None},
+        {"voice_config": "not-a-dict"},
+        {"traits": 123},
+        {"social_links": ["not-an-object"]},
+    ]
+    bad_post_payloads = [
+        {"handle": "alice", "avatar_glb_url": "file:///etc/passwd"},
+        {"handle": "alice", "avatar_glb_url": "javascript:alert(1)"},
+        {"handle": "alice", "display_name": "a" * 101},
+        {"handle": "alice", "voice_config": "scalar"},
+    ]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for payload in bad_put_payloads:
+            res = await client.put("/api/personas/harshal", json=payload, headers=headers)
+            assert res.status_code == 422, f"Expected 422 for PUT {payload}, got {res.status_code}"
+
+        for payload in bad_post_payloads:
+            res = await client.post("/api/personas", json=payload, headers=headers)
+            assert res.status_code == 422, f"Expected 422 for POST {payload}, got {res.status_code}"
+
+    assert fake_db.executed == []
+    assert fake_db.commits == 0
 
 
 @pytest.mark.asyncio
@@ -673,7 +804,7 @@ async def test_voice_upload_requires_auth_owner_and_uses_r2_storage(monkeypatch)
 
     fake_db = FakeAsyncSession(handler)
     app = _build_test_app(fake_db, fake_storage=fake_storage)
-    audio_bytes = b"\x00" * 12000
+    audio_bytes = _make_wav_bytes()
     owner_token = _sign_jwt(sub="user_owner_123")
     other_token = _sign_jwt(sub="user_other_999")
 
@@ -738,6 +869,7 @@ async def test_voice_upload_requires_auth_owner_and_uses_r2_storage(monkeypatch)
 
     update_sql = next(sql for sql, _ in fake_db.executed if sql.lstrip().upper().startswith("UPDATE"))
     assert "CAST(:file_url AS text)" in update_sql
+    assert "jsonb_typeof(voice_config) = 'object'" in update_sql
     assert fake_db.commits == 1
 
     # Unconfigured R2Storage -> 503
@@ -752,3 +884,118 @@ async def test_voice_upload_requires_auth_owner_and_uses_r2_storage(monkeypatch)
             headers={"Authorization": f"Bearer {owner_token}"},
         )
         assert res.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_voice_upload_rejects_oversized_413(monkeypatch):
+    from routers import voice_upload
+
+    _mock_jwks_fetch(monkeypatch)
+    monkeypatch.setattr(voice_upload, "MAX_VOICE_UPLOAD_BYTES", 16384)
+    persona_id = uuid.uuid4()
+    fake_storage = MagicMock()
+    fake_db = FakeAsyncSession(
+        lambda sql, params: FakeResult(
+            SimpleNamespace(id=persona_id, handle="harshal", clerk_user_id="user_owner_123")
+        )
+    )
+    app = _build_test_app(fake_db, fake_storage=fake_storage)
+    owner_token = _sign_jwt(sub="user_owner_123")
+
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+
+    read_sizes: list[int | None] = []
+    orig_read = StarletteUploadFile.read
+
+    async def spy_read(self, size: int = -1):
+        read_sizes.append(size)
+        return await orig_read(self, size)
+
+    monkeypatch.setattr(StarletteUploadFile, "read", spy_read)
+
+    oversized_bytes = _make_wav_bytes(num_frames=10000)
+    assert len(oversized_bytes) > 16384
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post(
+            "/api/voice/upload",
+            data={"handle": "harshal"},
+            files={"audio_file": ("big.wav", oversized_bytes, "audio/wav")},
+            headers={"Authorization": f"Bearer {owner_token}"},
+        )
+
+    assert res.status_code == 413
+    assert read_sizes == [16384 + 1]
+    fake_storage.put_bytes.assert_not_called()
+    assert fake_db.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_voice_upload_validates_mime_and_magic_bytes(monkeypatch):
+    _mock_jwks_fetch(monkeypatch)
+    persona_id = uuid.uuid4()
+    fake_storage = MagicMock()
+    fake_storage.put_bytes.side_effect = lambda bucket, key, data, content_type: key
+
+    def handler(sql, params):
+        if sql.lstrip().upper().startswith("SELECT"):
+            return FakeResult(
+                SimpleNamespace(id=persona_id, handle="harshal", clerk_user_id="user_owner_123")
+            )
+        return FakeResult(SimpleNamespace(id=persona_id))
+
+    fake_db = FakeAsyncSession(handler)
+    app = _build_test_app(fake_db, fake_storage=fake_storage)
+    headers = {"Authorization": f"Bearer {_sign_jwt(sub='user_owner_123')}"}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Disallowed MIME types -> 415
+        for bad_mime in ("text/plain", "application/octet-stream", "audio/flac"):
+            res = await client.post(
+                "/api/voice/upload",
+                data={"handle": "harshal"},
+                files={"audio_file": ("sample.bin", b"\x00" * 12000, bad_mime)},
+                headers=headers,
+            )
+            assert res.status_code == 415, f"Expected 415 for {bad_mime}, got {res.status_code}"
+
+        # Non-audio / spoofed magic bytes -> 400
+        bad_payloads = [
+            ("audio/wav", b"\x00" * 12000),
+            ("audio/wav", b"RIFF\x00\x00\x00\x00WAVEfmt " + b"\x00" * 12000),
+            ("audio/ogg", b"\x00" * 12000),
+            ("audio/webm", b"\x00" * 12000),
+            ("audio/mpeg", b"\x00" * 12000),
+            ("audio/mp4", b"\x00" * 12000),
+        ]
+        for mime, data in bad_payloads:
+            res = await client.post(
+                "/api/voice/upload",
+                data={"handle": "harshal"},
+                files={"audio_file": ("spoof.bin", data, mime)},
+                headers=headers,
+            )
+            assert res.status_code == 400, f"Expected 400 for spoofed {mime}, got {res.status_code}"
+
+        fake_storage.put_bytes.assert_not_called()
+
+        # Valid magic bytes for each supported non-WAV format get matching extension
+        valid_formats = [
+            ("audio/ogg; codecs=opus", b"OggS" + b"\x00" * 12000, ".ogg", "audio/ogg"),
+            ("audio/webm", b"\x1a\x45\xdf\xa3" + b"\x00" * 12000, ".webm", "audio/webm"),
+            ("audio/mpeg", b"ID3" + b"\x00" * 12000, ".mp3", "audio/mpeg"),
+            ("audio/mpeg", b"\xff\xfb" + b"\x00" * 12000, ".mp3", "audio/mpeg"),
+            ("audio/mp4", b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12000, ".m4a", "audio/mp4"),
+        ]
+        for mime, data, expected_ext, expected_ct in valid_formats:
+            fake_storage.put_bytes.reset_mock()
+            res = await client.post(
+                "/api/voice/upload",
+                data={"handle": "harshal"},
+                files={"audio_file": ("clip", data, mime)},
+                headers=headers,
+            )
+            assert res.status_code == 200, f"Expected 200 for valid {mime}, got {res.status_code}"
+            uploaded_key = res.json()["key"]
+            assert uploaded_key.endswith(expected_ext)
+            assert fake_storage.put_bytes.call_args.kwargs["content_type"] == expected_ct
