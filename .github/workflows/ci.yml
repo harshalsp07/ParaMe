@@ -63,15 +63,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - id: check
-        run: |
-          if [ -f twin-core/Cargo.toml ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "twin-core/Cargo.toml not present yet; skipping cargo test."
-          fi
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.check.outputs.exists == 'true'
+        with:
+          targets: wasm32-unknown-unknown
       - run: cargo test --manifest-path twin-core/Cargo.toml
-        if: steps.check.outputs.exists == 'true'
+      - run: cargo build --manifest-path twin-core/Cargo.toml --target wasm32-unknown-unknown --release
+      - name: Check wasm gzip size (<= 120 KB)
+        run: |
+          SIZE=$(gzip -c twin-core/target/wasm32-unknown-unknown/release/twin_core.wasm | wc -c)
+          echo "twin_core.wasm.gz size: ${SIZE} bytes"
+          test "${SIZE}" -le 122880
