@@ -78,7 +78,7 @@ SELECT
     id,
     'bio',
     NULL,
-    'Architected a sub-450ms full-duplex voice pipeline using Silero VAD, Groq Whisper Turbo STT, Gemini 2.0 Flash LLM, and Edge-TTS streaming.',
+    'Architected a full-duplex voice pipeline using Silero VAD, Groq Whisper Turbo STT, Gemini Flash LLM, and streaming TTS.',
     '{"project": "ParaMe Voice Engine", "date": "2025"}'::jsonb,
     NULL
 FROM personas WHERE handle = 'harshal'
