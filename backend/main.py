@@ -1,7 +1,7 @@
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status
+from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, internal
 
 app = FastAPI(
     title="ParaMe - Omnichannel AI Digital Twin & Persona API",
@@ -9,10 +9,28 @@ app = FastAPI(
     version="1.0.0"
 )
 
-frontend_origin = os.environ.get("NEXT_PUBLIC_APP_URL", "http://localhost:3000")
-allow_origins = [frontend_origin]
-if frontend_origin == "http://localhost:3000":
-    allow_origins.append("http://localhost:3001")
+def parse_cors_origins() -> list[str]:
+    """Parse allowed CORS origins from env; never allow '*' with credentials."""
+    raw = os.environ.get("CORS_ORIGINS", "")
+    if raw.strip():
+        candidates = raw.split(",")
+    else:
+        frontend_origin = os.environ.get("NEXT_PUBLIC_APP_URL", "http://localhost:3000").strip()
+        candidates = [frontend_origin]
+        if frontend_origin == "http://localhost:3000":
+            candidates.append("http://localhost:3001")
+
+    origins: list[str] = []
+    for item in candidates:
+        origin = item.strip()
+        if not origin or origin == "*":
+            continue
+        if origin not in origins:
+            origins.append(origin)
+    return origins
+
+
+allow_origins = parse_cors_origins()
 
 app.add_middleware(
     CORSMiddleware,
@@ -27,6 +45,8 @@ app.include_router(voice_upload.router)
 app.include_router(omnichannel.router)
 app.include_router(personas.router)
 app.include_router(chat.router)
+app.include_router(internal.router)
+app.include_router(internal.public_metrics_router)
 app.include_router(spotify_status.router)
 app.include_router(tts.router)
 app.include_router(voice_status.router)
