@@ -221,6 +221,24 @@ def test_sentence_buffer_respects_abbreviations_and_decimals():
             1.0,
             "Still here and ready to chat.",
         ),
+        (
+            ['<mood name="warm">', " </mood> Hi"],
+            "warm",
+            0.6,
+            "Hi",
+        ),
+        (
+            ['<mood name="warm">', "   ", "</mood> Hi"],
+            "warm",
+            0.6,
+            "Hi",
+        ),
+        (
+            ['<mood name="warm">', "</mood > Hi"],
+            "warm",
+            0.6,
+            "Hi",
+        ),
     ],
 )
 async def test_mood_tag_stripped_from_tokens_and_sentences(
@@ -700,5 +718,261 @@ def test_cors_origins_never_allows_wildcard_with_credentials(monkeypatch):
     monkeypatch.setenv("NEXT_PUBLIC_APP_URL", "https://app.parame.dev")
     assert parse_cors_origins() == ["https://app.parame.dev"]
 
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
     monkeypatch.delenv("NEXT_PUBLIC_APP_URL", raising=False)
     assert parse_cors_origins() == ["http://localhost:3000", "http://localhost:3001"]
+
+
+async def test_internal_non_ascii_secret_and_malformed_persona_id(monkeypatch):
+    from fastapi import HTTPException
+
+    from db.session import get_db
+    from routers import internal
+
+    monkeypatch.setenv("INTERNAL_API_SECRET", "super-secret-token")
+
+    # Direct UTF-8 non-ASCII check
+    with pytest.raises(HTTPException) as exc_info:
+        internal.require_internal_secret("日本語-secret")
+    assert exc_info.value.status_code == 401
+
+    app = FastAPI()
+    app.include_router(internal.router)
+    db = _FakeDB(personas=[_sample_persona()])
+
+    async def _override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = _override_db
+    pid = str(db.personas[0]["id"])
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        # Latin-1 non-ASCII header bytes must return 401, never 500
+        r_non_ascii = await client.post(
+            "/internal/logs",
+            json={
+                "persona_id": pid,
+                "channel": "voice",
+                "session_id": "s1",
+                "sender_type": "user",
+                "message_text": "hi",
+            },
+            headers=[(b"x-internal-secret", b"s\xe9cret")],
+        )
+        assert r_non_ascii.status_code == 401
+
+        # Malformed persona_id must return 422 on both /logs and /latency
+        r_bad_log_uuid = await client.post(
+            "/internal/logs",
+            json={
+                "persona_id": "not-a-uuid",
+                "channel": "voice",
+                "session_id": "s1",
+                "sender_type": "user",
+                "message_text": "hi",
+            },
+            headers={"X-Internal-Secret": "super-secret-token"},
+        )
+        assert r_bad_log_uuid.status_code == 422
+
+        r_bad_lat_uuid = await client.post(
+            "/internal/latency",
+            json={"persona_id": "not-a-uuid", "e2e_ms": 120.0},
+            headers={"X-Internal-Secret": "super-secret-token"},
+        )
+        assert r_bad_lat_uuid.status_code == 422
+
+
+async def test_error_redaction_rollback_and_completed_ordering(monkeypatch):
+    from db.session import get_db
+    from routers import chat, internal
+    from services.brain import TwinBrain
+
+    monkeypatch.setenv("INTERNAL_API_SECRET", "super-secret-token")
+
+    app = FastAPI()
+    app.include_router(chat.router)
+    app.include_router(internal.router)
+
+    class _FailOnPersonaLogDB(_FakeDB):
+        async def execute(self, statement: Any, params: dict[str, Any] | None = None):
+            sql = str(statement)
+            bound = dict(params or {})
+            if "INSERT INTO conversation_logs" in sql and bound.get("sender_type") == "persona":
+                raise RuntimeError("SECRET_DB_PASSWORD leaked in stack")
+            return await super().execute(statement, params)
+
+    async def _no_mem(_db, _pid, _q, limit=4):
+        return []
+
+    async def _ok_gemini(_sys, _hist, _user):
+        yield '<mood name="happy" intensity="0.7" /> Hello there friend!'
+
+    async def _boom_gemini(_sys, _hist, _user):
+        raise RuntimeError("SECRET_PROVIDER_KEY=sk-123")
+        yield ""  # pragma: no cover
+
+    async def _both_fail_gemini(_sys, _hist, _user):
+        raise genai_errors.APIError(429, {"error": {"message": "QUOTA"}})
+        yield ""  # pragma: no cover
+
+    async def _both_fail_groq(_sys, _hist, _user):
+        raise RuntimeError("GROQ_INTERNAL_SECRET_DETAIL")
+        yield ""  # pragma: no cover
+
+    # 1. Failing persona log insert keeps completed=False, rolls back DB, emits generic SSE error
+    db_log_fail = _FailOnPersonaLogDB(personas=[_sample_persona()])
+
+    async def _override_log_fail():
+        yield db_log_fail
+
+    app.dependency_overrides[get_db] = _override_log_fail
+    app.dependency_overrides[chat.get_brain] = lambda: TwinBrain(
+        search_fn=_no_mem,
+        gemini_stream_fn=_ok_gemini,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        r_sse_fail = await client.post(
+            "/api/twin/chat/stream",
+            json={"persona_handle": "harshal", "message": "hi"},
+        )
+        assert r_sse_fail.status_code == 200
+        events = _parse_sse(r_sse_fail.text)
+        assert all(name != "done" for name, _ in events)
+        error_events = [payload for name, payload in events if name == "error"]
+        assert len(error_events) == 1
+        assert error_events[0] == {"detail": "Unable to generate a response right now."}
+        assert "SECRET_DB_PASSWORD" not in r_sse_fail.text
+        assert db_log_fail.rollbacks == 1
+
+        # 2. Non-streaming /api/twin/chat redacts TwinBrainError detail on 503
+        db_ok = _FakeDB(personas=[_sample_persona()])
+
+        async def _override_ok():
+            yield db_ok
+
+        app.dependency_overrides[get_db] = _override_ok
+        app.dependency_overrides[chat.get_brain] = lambda: TwinBrain(
+            search_fn=_no_mem,
+            gemini_stream_fn=_both_fail_gemini,
+            groq_stream_fn=_both_fail_groq,
+        )
+        r_503 = await client.post(
+            "/api/twin/chat",
+            json={"persona_handle": "harshal", "message": "hi"},
+        )
+        assert r_503.status_code == 503
+        assert r_503.json()["detail"] == "Unable to generate a response right now."
+        assert "GROQ_INTERNAL_SECRET_DETAIL" not in r_503.text
+
+        # 3. /internal/brain/stream rolls back and emits generic NDJSON error line on exception
+        db_ndjson = _FakeDB(personas=[_sample_persona()])
+
+        async def _override_ndjson():
+            yield db_ndjson
+
+        app.dependency_overrides[get_db] = _override_ndjson
+        app.dependency_overrides[internal.get_brain] = lambda: TwinBrain(
+            search_fn=_no_mem,
+            gemini_stream_fn=_boom_gemini,
+        )
+        r_ndjson = await client.post(
+            "/internal/brain/stream",
+            json={"persona_handle": "harshal", "message": "hi", "channel": "voice"},
+            headers={"X-Internal-Secret": "super-secret-token"},
+        )
+        assert r_ndjson.status_code == 200
+        lines = [json.loads(line) for line in r_ndjson.text.splitlines() if line.strip()]
+        assert lines == [{"type": "error", "detail": "Brain stream failed."}]
+        assert "sk-123" not in r_ndjson.text
+        assert db_ndjson.rollbacks == 1
+
+
+async def test_chat_stream_disconnect_during_tts_skips_sentence():
+    from routers import chat
+    from services.brain import TwinBrain
+
+    db = _FakeDB(personas=[_sample_persona()])
+
+    async def _no_mem(_db, _pid, _q, limit=4):
+        return []
+
+    async def _gemini(_sys, _hist, _user):
+        yield '<mood name="happy" intensity="0.7" /> '
+        yield "Hello there friend, nice to meet you today."
+
+    disconnected = False
+
+    async def _slow_tts(_sentence_text: str, _persona: Any):
+        nonlocal disconnected
+        disconnected = True
+        return {"audio_b64": "should-not-emit", "phonemes": []}
+
+    class _FlipDisconnectRequest:
+        async def is_disconnected(self) -> bool:
+            return disconnected
+
+    req = chat.ChatRequest(
+        persona_handle="harshal",
+        message="Speak then disconnect",
+        channel="web",
+        session_id="tts-disc",
+        speak=True,
+    )
+    brain = TwinBrain(search_fn=_no_mem, gemini_stream_fn=_gemini)
+    streaming_resp = await chat.chat_stream(
+        req,
+        request=_FlipDisconnectRequest(),  # type: ignore[arg-type]
+        db=db,
+        brain=brain,
+        tts_fn=_slow_tts,
+    )
+    raw = "".join(
+        [
+            chunk.decode() if isinstance(chunk, bytes) else chunk
+            async for chunk in streaming_resp.body_iterator
+        ]
+    )
+    events = _parse_sse(raw)
+    assert disconnected is True
+    assert all(name != "sentence" for name, _ in events)
+    assert "should-not-emit" not in raw
+
+
+async def test_groq_fallback_first_token_timeout():
+    from services.brain import TwinBrain, TwinBrainError
+
+    groq_closed = False
+
+    async def _no_mem(_db, _pid, _q, limit=4):
+        return []
+
+    async def _gemini_429(_sys, _hist, _user):
+        raise genai_errors.APIError(429, {"error": {"message": "RESOURCE_EXHAUSTED"}})
+        yield ""  # pragma: no cover
+
+    async def _groq_stalled(_sys, _hist, _user):
+        nonlocal groq_closed
+        try:
+            await asyncio.sleep(5.0)
+            yield "never arrives"
+        finally:
+            groq_closed = True
+
+    brain = TwinBrain(
+        search_fn=_no_mem,
+        gemini_stream_fn=_gemini_429,
+        groq_stream_fn=_groq_stalled,
+        groq_first_token_timeout_s=0.05,
+    )
+    with pytest.raises(TwinBrainError, match="Both Gemini and Groq failed"):
+        async for _ in brain.respond(_FakeDB(), _sample_persona(), [], "hi", "web", "s-to"):
+            pass
+    assert groq_closed is True

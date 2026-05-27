@@ -160,6 +160,9 @@ async def chat_stream(
         completed = False
 
         try:
+            # Disconnect cancellation during a slow brain_stream.__anext__() relies
+            # on ASGI cancellation; we also check explicitly at each yield boundary
+            # and on both sides of optional TTS synthesis awaits.
             async for event in brain_stream:
                 if await request.is_disconnected():
                     break
@@ -185,12 +188,15 @@ async def chat_stream(
                 elif isinstance(event, SentenceEvent):
                     payload: dict[str, Any] = {"i": event.i, "text": event.text}
                     if req.speak and tts_fn is not None:
+                        if await request.is_disconnected():
+                            break
                         tts_meta = await tts_fn(event.text, persona)
+                        if await request.is_disconnected():
+                            break
                         if isinstance(tts_meta, dict):
                             payload.update(tts_meta)
                     yield _format_sse("sentence", payload)
                 elif isinstance(event, DoneEvent):
-                    completed = True
                     final_reply = "".join(reply_parts).strip()
                     if final_reply:
                         await _log_conversation_message(
@@ -201,6 +207,7 @@ async def chat_stream(
                             sender_type="persona",
                             message_text=final_reply,
                         )
+                    completed = True
                     yield _format_sse(
                         "done",
                         {
@@ -209,10 +216,14 @@ async def chat_stream(
                             "timings_ms": event.timings_ms,
                         },
                     )
-        except Exception as exc:
+        except Exception:
             logger.exception("SSE chat stream error for session %s", session_id)
+            await db.rollback()
             if not completed:
-                yield _format_sse("error", {"detail": str(exc)})
+                yield _format_sse(
+                    "error",
+                    {"detail": "Unable to generate a response right now."},
+                )
         finally:
             await _maybe_aclose(brain_stream)
 
@@ -271,7 +282,11 @@ async def chat(
                     }
                 )
     except TwinBrainError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        logger.exception("TwinBrain error for session %s", session_id)
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to generate a response right now.",
+        ) from exc
 
     reply_text = "".join(tokens).strip()
     if reply_text:

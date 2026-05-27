@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import json
+import logging
 import os
 import uuid
 from typing import Any, Literal
@@ -17,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from services.brain import TwinBrain
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/internal", tags=["Internal"])
 public_metrics_router = APIRouter(prefix="/api/metrics", tags=["Metrics"])
@@ -37,15 +40,11 @@ def require_internal_secret(
             status_code=503,
             detail="INTERNAL_API_SECRET not configured",
         )
-    if not x_internal_secret or not hmac.compare_digest(x_internal_secret, expected):
+    if not x_internal_secret or not hmac.compare_digest(
+        x_internal_secret.encode("utf-8"),
+        expected.encode("utf-8"),
+    ):
         raise HTTPException(status_code=401, detail="Invalid internal secret")
-
-
-def _coerce_uuid(raw_id: str) -> Any:
-    try:
-        return uuid.UUID(raw_id)
-    except (ValueError, TypeError, AttributeError):
-        return raw_id
 
 
 async def _maybe_aclose(stream: Any) -> None:
@@ -65,7 +64,7 @@ class InternalBrainRequest(BaseModel):
 
 
 class InternalLogRequest(BaseModel):
-    persona_id: str
+    persona_id: uuid.UUID
     channel: str = "voice"
     session_id: str
     sender_type: Literal["user", "persona", "human_takeover"]
@@ -75,7 +74,7 @@ class InternalLogRequest(BaseModel):
 
 
 class InternalLatencyRequest(BaseModel):
-    persona_id: str
+    persona_id: uuid.UUID
     tier: str | None = None
     e2e_ms: float | None = None
     stt_ms: float | None = None
@@ -117,10 +116,16 @@ async def internal_brain_stream(
             session_id,
         )
         try:
+            # Disconnect cancellation during a slow brain_stream.__anext__() relies
+            # on ASGI cancellation; we also check explicitly at each yield boundary.
             async for event in brain_stream:
                 if await request.is_disconnected():
                     break
                 yield json.dumps(event.to_dict()) + "\n"
+        except Exception:
+            logger.exception("NDJSON brain stream error for session %s", session_id)
+            await db.rollback()
+            yield json.dumps({"type": "error", "detail": "Brain stream failed."}) + "\n"
         finally:
             await _maybe_aclose(brain_stream)
 
@@ -164,7 +169,7 @@ async def internal_insert_log(
             """
         ),
         {
-            "persona_id": _coerce_uuid(req.persona_id),
+            "persona_id": req.persona_id,
             "channel": req.channel,
             "session_id": req.session_id,
             "sender_type": req.sender_type,
@@ -206,7 +211,7 @@ async def internal_record_latency(
             """
         ),
         {
-            "persona_id": _coerce_uuid(req.persona_id),
+            "persona_id": req.persona_id,
             "tier": req.tier,
             "e2e_ms": req.e2e_ms,
             "stt_ms": req.stt_ms,

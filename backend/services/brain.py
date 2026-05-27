@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_FIRST_TOKEN_TIMEOUT_S = 4.0
+DEFAULT_GROQ_FIRST_TOKEN_TIMEOUT_S = 6.0
 MAX_MOOD_PREFIX_CHARS = 64
 
 ALLOWED_MOODS = frozenset(
@@ -50,7 +51,11 @@ _ATTR_INTENSITY_RE = re.compile(
     r'\bintensity\s*=\s*["\']?([+-]?(?:\d+(?:\.\d*)?|\.\d+))["\']?',
     re.IGNORECASE,
 )
-_CLOSING_MOOD_TAG = "</mood>"
+_CLOSING_MOOD_RE = re.compile(r"^\s*</mood\s*>", re.IGNORECASE)
+_CLOSING_MOOD_PREFIX_RE = re.compile(
+    r"^\s*(?:<(?:/(?:m(?:o(?:o(?:d(?:\s*)?)?)?)?)?)?)?$",
+    re.IGNORECASE,
+)
 _OPENING_XML_PREFIX = "<mood"
 _OPENING_LEGACY_PREFIX = "[mood:"
 
@@ -207,19 +212,23 @@ class _LeadingMoodParser:
 
     def _try_resolve(self, *, final: bool) -> tuple[MoodEvent | None, str]:
         # If we already parsed an opening <mood ...> tag (not self-closing), check
-        # whether an optional </mood> closing tag follows immediately.
+        # whether an optional </mood> closing tag follows (allowing whitespace splits).
         if self._after_open_tag and self._pending_mood is not None:
-            stripped = self._buf
-            lower = stripped.lower()
-            if lower.startswith(_CLOSING_MOOD_TAG):
+            raw_buf = self._buf
+            close_match = _CLOSING_MOOD_RE.match(raw_buf)
+            if close_match:
                 return self._finish(
                     self._pending_mood,
-                    stripped[len(_CLOSING_MOOD_TAG) :].lstrip(),
+                    raw_buf[close_match.end() :].lstrip(),
                     lstrip_next=True,
                 )
-            if _CLOSING_MOOD_TAG.startswith(lower) and not final and len(stripped) < len(_CLOSING_MOOD_TAG):
+            if (
+                not final
+                and len(raw_buf) < self._max_prefix_chars
+                and _CLOSING_MOOD_PREFIX_RE.match(raw_buf)
+            ):
                 return None, ""
-            return self._finish(self._pending_mood, stripped.lstrip(), lstrip_next=True)
+            return self._finish(self._pending_mood, raw_buf.lstrip(), lstrip_next=True)
 
         candidate = self._buf.lstrip()
         if not candidate:
@@ -506,6 +515,7 @@ class TwinBrain:
         gemini_stream_fn: ProviderStreamFn | None = None,
         groq_stream_fn: ProviderStreamFn | None = None,
         first_token_timeout_s: float = DEFAULT_FIRST_TOKEN_TIMEOUT_S,
+        groq_first_token_timeout_s: float = DEFAULT_GROQ_FIRST_TOKEN_TIMEOUT_S,
         gemini_model: str | None = None,
         groq_model: str | None = None,
     ) -> None:
@@ -523,6 +533,7 @@ class TwinBrain:
             self._groq_model
         )
         self._first_token_timeout_s = first_token_timeout_s
+        self._groq_first_token_timeout_s = groq_first_token_timeout_s
 
     async def _pull_first_chunk(
         self,
@@ -610,7 +621,7 @@ class TwinBrain:
                 try:
                     first_chunk = await self._pull_first_chunk(
                         active_stream,
-                        timeout_s=None,
+                        timeout_s=self._groq_first_token_timeout_s,
                     )
                 except TwinBrainError:
                     raise
