@@ -1,7 +1,7 @@
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, internal
+from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, internal, jobs
 
 app = FastAPI(
     title="ParaMe - Omnichannel AI Digital Twin & Persona API",
@@ -47,6 +47,8 @@ app.include_router(personas.router)
 app.include_router(chat.router)
 app.include_router(internal.router)
 app.include_router(internal.public_metrics_router)
+app.include_router(jobs.router)
+app.include_router(jobs.internal_router)
 app.include_router(spotify_status.router)
 app.include_router(tts.router)
 app.include_router(voice_status.router)
