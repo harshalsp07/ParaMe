@@ -166,9 +166,16 @@ async def _default_modal_spawn(
 
     try:
         fn = modal.Function.from_name(app_name, fn_name)
-        call = fn.spawn(job_id=job_id, payload=payload)
-        if inspect.isawaitable(call):
-            call = await call
+        spawn_attr = fn.spawn
+        aio_spawn = getattr(spawn_attr, "aio", None)
+        if callable(aio_spawn):
+            call = await aio_spawn(job_id=job_id, payload=payload)
+        elif inspect.iscoroutinefunction(spawn_attr):
+            call = await spawn_attr(job_id=job_id, payload=payload)
+        else:
+            call = await asyncio.to_thread(spawn_attr, job_id=job_id, payload=payload)
+            if inspect.isawaitable(call):
+                call = await call
         return str(getattr(call, "object_id", call))
     except Exception as exc:
         logger.exception("Modal spawn failed for ref=%s job_id=%s", modal_fn_ref, job_id)

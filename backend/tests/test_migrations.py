@@ -81,6 +81,7 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
     assert migrate.discover_migrations() == [
         "0001_init.sql",
         "0002_digital_self.sql",
+        "0003_usage_ledger_unique.sql",
     ]
 
     assert (
@@ -195,26 +196,38 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
     conn = FakeAsyncConnection()
 
     first = await migrate.apply_migrations(conn)
-    assert first == ["0001_init.sql", "0002_digital_self.sql"]
+    assert first == [
+        "0001_init.sql",
+        "0002_digital_self.sql",
+        "0003_usage_ledger_unique.sql",
+    ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 2
-    assert conn.commits == 2
+    assert conn.tx_count == 3
+    assert conn.commits == 3
     assert conn.rollbacks == 0
-    assert conn.applied_versions == {"0001_init.sql", "0002_digital_self.sql"}
-    assert len(conn.applied_sql) == 2
+    assert conn.applied_versions == {
+        "0001_init.sql",
+        "0002_digital_self.sql",
+        "0003_usage_ledger_unique.sql",
+    }
+    assert len(conn.applied_sql) == 3
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 2
-    assert conn.commits == 2
-    assert len(conn.applied_sql) == 2
+    assert conn.tx_count == 3
+    assert conn.commits == 3
+    assert len(conn.applied_sql) == 3
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
-    assert partial == ["0002_digital_self.sql"]
-    assert partial_conn.tx_count == 1
-    assert partial_conn.commits == 1
-    assert partial_conn.applied_versions == {"0001_init.sql", "0002_digital_self.sql"}
+    assert partial == ["0002_digital_self.sql", "0003_usage_ledger_unique.sql"]
+    assert partial_conn.tx_count == 2
+    assert partial_conn.commits == 2
+    assert partial_conn.applied_versions == {
+        "0001_init.sql",
+        "0002_digital_self.sql",
+        "0003_usage_ledger_unique.sql",
+    }
 
 
 @pytest.mark.asyncio
@@ -246,12 +259,18 @@ def _strip_sql_comments(sql: str) -> str:
 def test_sql_lint_migrations():
     sql_0001 = _strip_sql_comments((MIGRATIONS_DIR / "0001_init.sql").read_text(encoding="utf-8"))
     sql_0002 = _strip_sql_comments((MIGRATIONS_DIR / "0002_digital_self.sql").read_text(encoding="utf-8"))
+    sql_0003 = _strip_sql_comments((MIGRATIONS_DIR / "0003_usage_ledger_unique.sql").read_text(encoding="utf-8"))
 
-    for name, sql in [("0001_init.sql", sql_0001), ("0002_digital_self.sql", sql_0002)]:
-        create_tables = re.findall(r"CREATE\s+TABLE\b[^\n(]*", sql, flags=re.IGNORECASE)
-        assert create_tables, f"{name} should define tables"
-        for stmt in create_tables:
-            assert "IF NOT EXISTS" in stmt.upper(), f"{name} missing IF NOT EXISTS in: {stmt}"
+    for name, sql in [
+        ("0001_init.sql", sql_0001),
+        ("0002_digital_self.sql", sql_0002),
+        ("0003_usage_ledger_unique.sql", sql_0003),
+    ]:
+        if name != "0003_usage_ledger_unique.sql":
+            create_tables = re.findall(r"CREATE\s+TABLE\b[^\n(]*", sql, flags=re.IGNORECASE)
+            assert create_tables, f"{name} should define tables"
+            for stmt in create_tables:
+                assert "IF NOT EXISTS" in stmt.upper(), f"{name} missing IF NOT EXISTS in: {stmt}"
 
         create_indexes = re.findall(r"CREATE\s+(?:UNIQUE\s+)?INDEX\b[^\n;]*", sql, flags=re.IGNORECASE)
         for stmt in create_indexes:
@@ -307,3 +326,12 @@ def test_sql_lint_migrations():
 
     # usage_ledger index on (month, provider)
     assert re.search(r"ON\s+usage_ledger\s*\(\s*month\s*,\s*provider\s*\)", sql_0002, flags=re.IGNORECASE)
+
+    # 0003_usage_ledger_unique.sql partial unique index for idempotent writes
+    assert re.search(
+        r"CREATE\s+UNIQUE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_usage_ledger_provider_job_id\s+"
+        r"ON\s+usage_ledger\s*\(\s*provider\s*,\s*job_id\s*\)\s+"
+        r"WHERE\s+job_id\s+IS\s+NOT\s+NULL",
+        sql_0003,
+        flags=re.IGNORECASE,
+    )

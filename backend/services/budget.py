@@ -121,29 +121,13 @@ async def record(
     parsed_job_id: uuid.UUID | None = None
     if job_id is not None:
         parsed_job_id = job_id if isinstance(job_id, uuid.UUID) else uuid.UUID(str(job_id))
-        existing = await db.execute(
-            text(
-                """
-                SELECT 1 AS exists
-                FROM usage_ledger
-                WHERE provider = :provider
-                  AND job_id = :job_id
-                LIMIT 1
-                """
-            ),
-            {
-                "provider": provider,
-                "job_id": parsed_job_id,
-            },
-        )
-        if existing.fetchone() is not None:
-            return
 
     await db.execute(
         text(
             """
             INSERT INTO usage_ledger (provider, job_id, units, est_cost_cents, month)
             VALUES (:provider, :job_id, :units, :est_cost_cents, :month)
+            ON CONFLICT (provider, job_id) WHERE job_id IS NOT NULL DO NOTHING
             """
         ),
         {

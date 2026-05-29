@@ -15,7 +15,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.session import get_db
+from db.session import AsyncSessionLocal, get_db
 from services import budget
 from services.auth import require_clerk_user
 from services.jobs import (
@@ -40,6 +40,10 @@ _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 def get_job_manager() -> JobManager:
     return _default_manager
+
+
+def get_session_factory():
+    return AsyncSessionLocal
 
 
 def _format_sse(event: str, data: dict[str, Any]) -> str:
@@ -128,6 +132,7 @@ async def stream_job_events(
     authorization: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
     manager: JobManager = Depends(get_job_manager),
+    session_factory=Depends(get_session_factory),
 ):
     job = await manager.get(db, job_id)
     if job is None:
@@ -150,13 +155,18 @@ async def stream_job_events(
             },
         )
 
+    async def _read_job() -> dict[str, Any] | None:
+        async with session_factory() as poll_db:
+            return await manager.get(poll_db, job_id)
+
     async def _event_stream():
         queue = manager.hub.subscribe(job_id_str)
         last_stage = job.get("stage")
         last_progress = float(job.get("progress") or 0.0)
         try:
-            # Close race window between initial SELECT and hub subscription.
-            latest = await manager.get(db, job_id)
+            # Close race window between initial SELECT and hub subscription using a
+            # fresh short-lived session (FastAPI closes Depends(get_db) before streaming).
+            latest = await _read_job()
             if latest is None:
                 return
             terminal = terminal_event_for_job(latest)
@@ -175,7 +185,7 @@ async def stream_job_events(
                 except asyncio.TimeoutError:
                     if await request.is_disconnected():
                         break
-                    polled = await manager.get(db, job_id)
+                    polled = await _read_job()
                     if polled is None:
                         break
                     terminal = terminal_event_for_job(polled)
@@ -314,7 +324,7 @@ async def internal_job_complete(
             )
 
         duplicate = updated is None
-        if req.units is not None or req.est_cost_cents is not None:
+        if not duplicate and (req.units is not None or req.est_cost_cents is not None):
             await budget.record(
                 db,
                 req.provider,

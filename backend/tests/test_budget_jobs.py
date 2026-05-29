@@ -78,18 +78,55 @@ class _FakeDB:
         personas: dict[uuid.UUID, dict[str, Any]] | None = None,
         jobs: dict[uuid.UUID, dict[str, Any]] | None = None,
         usage_ledger: list[dict[str, Any]] | None = None,
+        opened_sessions: list["_FakeDB"] | None = None,
+        all_executed: list[tuple[str, dict[str, Any]]] | None = None,
+        on_insert_hook: Any | None = None,
     ):
-        self.personas: dict[uuid.UUID, dict[str, Any]] = dict(personas or {})
-        self.jobs: dict[uuid.UUID, dict[str, Any]] = dict(jobs or {})
-        self.usage_ledger: list[dict[str, Any]] = list(usage_ledger or [])
+        self.personas: dict[uuid.UUID, dict[str, Any]] = personas if personas is not None else {}
+        self.jobs: dict[uuid.UUID, dict[str, Any]] = jobs if jobs is not None else {}
+        self.usage_ledger: list[dict[str, Any]] = usage_ledger if usage_ledger is not None else []
         self.executed: list[tuple[str, dict[str, Any]]] = []
+        self.all_executed: list[tuple[str, dict[str, Any]]] = (
+            all_executed if all_executed is not None else []
+        )
+        self.opened_sessions: list[_FakeDB] = opened_sessions if opened_sessions is not None else []
+        self.on_insert_hook = on_insert_hook
         self.commits = 0
         self.rollbacks = 0
+        self.closed = False
+
+    def spawn_session(self) -> "_FakeDB":
+        session = _FakeDB(
+            personas=self.personas,
+            jobs=self.jobs,
+            usage_ledger=self.usage_ledger,
+            opened_sessions=self.opened_sessions,
+            all_executed=self.all_executed,
+            on_insert_hook=self.on_insert_hook,
+        )
+        self.opened_sessions.append(session)
+        return session
+
+    async def __aenter__(self) -> "_FakeDB":
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        await self.close()
+        return False
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def _ensure_open(self) -> None:
+        if self.closed:
+            raise AssertionError("Operation attempted on a closed AsyncSession")
 
     async def execute(self, statement: Any, params: dict[str, Any] | None = None) -> _FakeResult:
+        self._ensure_open()
         sql = str(statement)
         bound = dict(params or {})
         self.executed.append((sql, bound))
+        self.all_executed.append((sql, bound))
         normalized = " ".join(sql.lower().split())
 
         # budget.monthly_spend_cents
@@ -103,23 +140,24 @@ class _FakeDB:
             )
             return _FakeResult([SimpleNamespace(total_cents=total)])
 
-        # idempotency lookup in usage_ledger
-        if "from usage_ledger" in normalized and "job_id =" in normalized:
-            job_id = bound["job_id"]
-            provider = bound.get("provider")
-            for row in self.usage_ledger:
-                if row.get("job_id") == job_id and (
-                    provider is None or row.get("provider") == provider
-                ):
-                    return _FakeResult([SimpleNamespace(exists=1)])
-            return _FakeResult([])
-
-        # budget.record
+        # budget.record (atomic ON CONFLICT (provider, job_id) WHERE job_id IS NOT NULL DO NOTHING)
         if "insert into usage_ledger" in normalized:
+            if self.on_insert_hook is not None:
+                await self.on_insert_hook()
+            has_on_conflict = (
+                "on conflict (provider, job_id) where job_id is not null do nothing"
+                in normalized
+            )
+            job_id = bound["job_id"]
+            provider = bound["provider"]
+            if has_on_conflict and job_id is not None:
+                for row in self.usage_ledger:
+                    if row.get("provider") == provider and row.get("job_id") == job_id:
+                        return _FakeResult([])
             entry = {
                 "id": len(self.usage_ledger) + 1,
-                "provider": bound["provider"],
-                "job_id": bound["job_id"],
+                "provider": provider,
+                "job_id": job_id,
                 "units": float(bound["units"]),
                 "est_cost_cents": float(bound["est_cost_cents"]),
                 "month": bound["month"],
@@ -219,9 +257,11 @@ class _FakeDB:
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     async def commit(self) -> None:
+        self._ensure_open()
         self.commits += 1
 
     async def rollback(self) -> None:
+        self._ensure_open()
         self.rollbacks += 1
 
 
@@ -251,10 +291,12 @@ def _build_app(fake_db: _FakeDB, manager: Any) -> FastAPI:
     app.include_router(jobs_router.internal_router)
 
     async def _override_db():
-        yield fake_db
+        async with fake_db.spawn_session() as session:
+            yield session
 
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[jobs_router.get_job_manager] = lambda: manager
+    app.dependency_overrides[jobs_router.get_session_factory] = lambda: fake_db.spawn_session
     return app
 
 
@@ -594,7 +636,8 @@ async def test_job_complete_records_usage_ledger_and_is_idempotent(monkeypatch: 
         assert r1.status_code == 200
         assert r1.json()["duplicate"] is False
 
-        # Retried webhook must NOT double-bill usage_ledger
+        # Retried webhook must NOT double-bill usage_ledger or even run ledger INSERT
+        executed_before_retry = len(db.all_executed)
         r2 = await client.post(
             f"/internal/jobs/{job['id']}/complete",
             content=raw_body,
@@ -602,6 +645,8 @@ async def test_job_complete_records_usage_ledger_and_is_idempotent(monkeypatch: 
         )
         assert r2.status_code == 200
         assert r2.json()["duplicate"] is True
+        retry_sql = [" ".join(sql.lower().split()) for sql, _ in db.all_executed[executed_before_retry:]]
+        assert retry_sql and not any("insert into usage_ledger" in sql for sql in retry_sql)
 
     now = datetime.now(timezone.utc)
     expected_month = date(now.year, now.month, 1)
@@ -825,3 +870,141 @@ def test_main_mounts_jobs_routers():
     assert "/api/jobs/{job_id}/events" in paths
     assert "/internal/jobs/{job_id}/progress" in paths
     assert "/internal/jobs/{job_id}/complete" in paths
+
+
+@pytest.mark.asyncio
+async def test_sse_uses_fresh_short_lived_sessions_not_closed_request_db(monkeypatch: pytest.MonkeyPatch):
+    from routers import jobs as jobs_router
+    from services.jobs import JobEventHub, JobManager
+
+    monkeypatch.setattr(jobs_router, "SSE_POLL_INTERVAL_SECONDS", 0.03)
+
+    persona = _make_persona()
+    job = _make_job(persona["id"], job_type="sing", status="running", progress=0.1, stage="queued")
+    request_db = _FakeDB(personas={persona["id"]: persona}, jobs={job["id"]: job})
+    hub = JobEventHub()
+    manager = JobManager(hub=hub)
+
+    class _FakeRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    streaming_resp = await jobs_router.stream_job_events(
+        job["id"],
+        _FakeRequest(),  # type: ignore[arg-type]
+        authorization=None,
+        db=request_db,
+        manager=manager,
+        session_factory=request_db.spawn_session,
+    )
+    # Simulate FastAPI closing Depends(get_db) before iterating StreamingResponse.body_iterator
+    await request_db.close()
+    assert len(request_db.executed) == 1
+
+    async def _complete_later():
+        await asyncio.sleep(0.05)
+        request_db.jobs[job["id"]]["status"] = "completed"
+        request_db.jobs[job["id"]]["progress"] = 1.0
+        request_db.jobs[job["id"]]["stage"] = "completed"
+        request_db.jobs[job["id"]]["result"] = {"ok": True}
+
+    task = asyncio.create_task(_complete_later())
+    chunks = [
+        chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
+        async for chunk in streaming_resp.body_iterator
+    ]
+    await task
+
+    events = _parse_sse("".join(chunks))
+    assert events[-1][0] == "done"
+    assert events[-1][1]["result"] == {"ok": True}
+    # Request-scoped DB was never queried after close()
+    assert len(request_db.executed) == 1
+    # At least initial post-subscribe read + DB poll fallback opened fresh sessions, all closed
+    assert len(request_db.opened_sessions) >= 2
+    assert all(s.closed for s in request_db.opened_sessions)
+    assert str(job["id"]) not in hub._subscribers
+
+
+@pytest.mark.asyncio
+async def test_budget_record_concurrent_on_conflict_idempotent():
+    from services import budget
+
+    async def _yield():
+        await asyncio.sleep(0)
+
+    shared_db = _FakeDB(on_insert_hook=_yield)
+    s1 = shared_db.spawn_session()
+    s2 = shared_db.spawn_session()
+    job_id = uuid.uuid4()
+
+    await asyncio.gather(
+        budget.record(s1, "modal", 10.0, 5.0, job_id=job_id),
+        budget.record(s2, "modal", 10.0, 5.0, job_id=job_id),
+    )
+
+    assert len(shared_db.usage_ledger) == 1
+    insert_sql = " ".join(s1.executed[0][0].lower().split())
+    assert "on conflict (provider, job_id) where job_id is not null do nothing" in insert_sql
+
+    # Multiple non-job (job_id=None) rows remain allowed under the partial unique index
+    await budget.record(s1, "modal", 1.0, 2.0, job_id=None)
+    await budget.record(s2, "modal", 1.0, 3.0, job_id=None)
+    assert len(shared_db.usage_ledger) == 3
+
+
+@pytest.mark.asyncio
+async def test_default_modal_spawn_offloads_sync_spawn_and_prefers_aio(monkeypatch: pytest.MonkeyPatch):
+    import threading
+    import time
+    import types
+    from services.jobs import _default_modal_spawn
+
+    loop_thread_id = threading.get_ident()
+    sync_thread_ids: list[int] = []
+    aio_thread_ids: list[int] = []
+    tick_ran_during_sync = False
+
+    class _SyncSpawnFn:
+        def spawn(self, *, job_id: str, payload: dict[str, Any]):
+            sync_thread_ids.append(threading.get_ident())
+            time.sleep(0.05)
+            return SimpleNamespace(object_id=f"fc-sync-{job_id}")
+
+    fake_sync_modal = types.SimpleNamespace(
+        Function=types.SimpleNamespace(from_name=lambda app, name: _SyncSpawnFn())
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_sync_modal)
+
+    async def _ticker():
+        nonlocal tick_ran_during_sync
+        await asyncio.sleep(0.01)
+        tick_ran_during_sync = True
+
+    call_id, _ = await asyncio.gather(
+        _default_modal_spawn("parame-audio:sing", "job-1", {"k": "v"}),
+        _ticker(),
+    )
+    assert call_id == "fc-sync-job-1"
+    assert sync_thread_ids and sync_thread_ids[0] != loop_thread_id
+    assert tick_ran_during_sync is True
+
+    class _AioSpawnCallable:
+        def __call__(self, *, job_id: str, payload: dict[str, Any]):
+            raise AssertionError("sync spawn must not be called when .aio is available")
+
+        async def aio(self, *, job_id: str, payload: dict[str, Any]):
+            aio_thread_ids.append(threading.get_ident())
+            await asyncio.sleep(0)
+            return SimpleNamespace(object_id=f"fc-aio-{job_id}")
+
+    fake_aio_modal = types.SimpleNamespace(
+        Function=types.SimpleNamespace(
+            from_name=lambda app, name: types.SimpleNamespace(spawn=_AioSpawnCallable())
+        )
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_aio_modal)
+
+    aio_call_id = await _default_modal_spawn("parame-audio:sing", "job-2", {"k": "v"})
+    assert aio_call_id == "fc-aio-job-2"
+    assert aio_thread_ids == [loop_thread_id]
