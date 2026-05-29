@@ -187,6 +187,32 @@ class R2Storage:
         self._get_client().put_object(**params)
         return valid_key
 
+    def get_bytes(self, bucket: BucketKind, key: str) -> bytes | None:
+        """Download raw bytes from R2, or return None when the object does not exist."""
+        valid_key = _validate_key(key)
+        try:
+            response = self._get_client().get_object(
+                Bucket=self._resolve_bucket(bucket),
+                Key=valid_key,
+            )
+        except ClientError as exc:
+            error_info = exc.response.get("Error", {})
+            status_code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status_code == 404 or str(error_info.get("Code")) in (
+                "404",
+                "NoSuchKey",
+                "NotFound",
+            ):
+                return None
+            raise
+        body = response["Body"]
+        try:
+            return body.read()
+        finally:
+            close = getattr(body, "close", None)
+            if callable(close):
+                close()
+
     def head_object(self, bucket: BucketKind, key: str) -> dict[str, Any] | None:
         """Return object metadata dict, or None when the object does not exist."""
         valid_key = _validate_key(key)
