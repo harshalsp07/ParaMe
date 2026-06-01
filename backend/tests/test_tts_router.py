@@ -934,3 +934,85 @@ async def test_chat_stream_speak_true_degrades_gracefully_on_tts_error():
     assert sentences[0]["text"] == "Still delivers text safely."
     assert "audio_b64" not in sentences[0]
     assert events[-1][0] == "done"
+
+
+async def test_r2_cache_io_runs_off_event_loop_thread():
+    import threading
+
+    from services.tts import TTSRouter
+
+    loop_thread_id = threading.get_ident()
+    get_thread_ids: list[int] = []
+    put_thread_ids: list[int] = []
+
+    class _ThreadRecordingStorage:
+        def __init__(self) -> None:
+            self.objects: dict[tuple[str, str], bytes] = {}
+
+        def get_bytes(self, bucket: str, key: str) -> bytes | None:
+            get_thread_ids.append(threading.get_ident())
+            return self.objects.get((bucket, key))
+
+        def put_bytes(
+            self,
+            bucket: str,
+            key: str,
+            data: bytes,
+            content_type: str,
+            cache_control: str | None = None,
+        ) -> str:
+            put_thread_ids.append(threading.get_ident())
+            self.objects[(bucket, key)] = data
+            return key
+
+    persona = SimpleNamespace(**_make_persona(active_voice_version=1))
+    db = _FakeDB(personas=[vars(persona)])
+
+    async def _fake_t3(_text: str, _voice: str | None = None):
+        return b"mp3-bytes", "audio/mpeg"
+
+    router = TTSRouter(storage=_ThreadRecordingStorage(), t3_synth_fn=_fake_t3)
+    res_miss = await router.synth(db, "Offload check", persona, "t3")
+    res_hit = await router.synth(db, "Offload check", persona, "t3")
+
+    assert res_miss.cached is False
+    assert res_hit.cached is True
+    assert len(get_thread_ids) == 2
+    assert len(put_thread_ids) == 1
+    assert all(tid != loop_thread_id for tid in get_thread_ids)
+    assert all(tid != loop_thread_id for tid in put_thread_ids)
+
+
+async def test_t3_cache_does_not_collide_across_different_voices():
+    from services.tts import DEFAULT_EDGE_VOICE, TTSRouter
+
+    persona = SimpleNamespace(**_make_persona(active_voice_version=1))
+    db = _FakeDB(personas=[vars(persona)])
+    storage = _FakeStorage()
+
+    async def _voice_tagged_t3(text: str, voice: str | None = None):
+        resolved = (voice or DEFAULT_EDGE_VOICE).strip() or DEFAULT_EDGE_VOICE
+        return f"{resolved}:{text}".encode("utf-8"), "audio/mpeg"
+
+    router = TTSRouter(storage=storage, t3_synth_fn=_voice_tagged_t3)
+
+    # Populate cache with the default voice.
+    res_default_1 = await router.synth(db, "Same text", persona, "t3", voice=DEFAULT_EDGE_VOICE)
+    assert res_default_1.cached is False
+    assert res_default_1.audio == f"{DEFAULT_EDGE_VOICE}:Same text".encode("utf-8")
+
+    # Different voice for the same persona + text must NOT receive the default voice's cached audio.
+    res_alt = await router.synth(db, "Same text", persona, "t3", voice="en-GB-SoniaNeural")
+    assert res_alt.cached is False
+    assert res_alt.audio == b"en-GB-SoniaNeural:Same text"
+
+    # Second distinct non-default voice must also NOT collide with either previous voice.
+    res_alt_2 = await router.synth(db, "Same text", persona, "t3", voice="en-US-AriaNeural")
+    assert res_alt_2.cached is False
+    assert res_alt_2.audio == b"en-US-AriaNeural:Same text"
+
+    # Default voice still hits cache cleanly.
+    res_default_2 = await router.synth(db, "Same text", persona, "t3", voice=None)
+    assert res_default_2.cached is True
+    assert res_default_2.audio == f"{DEFAULT_EDGE_VOICE}:Same text".encode("utf-8")
+

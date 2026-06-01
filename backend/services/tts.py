@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -472,11 +473,19 @@ class TTSRouter:
             )
 
         voice_version = _version_for_tier(active_ver, selected_tier, snapshot)
-        should_cache = cache_ok and len(raw_text) <= CACHE_MAX_TEXT_LEN
+        selected_t3_voice = (voice or DEFAULT_EDGE_VOICE).strip() or DEFAULT_EDGE_VOICE
+        non_default_t3_voice = (
+            selected_tier == "t3" and selected_t3_voice != DEFAULT_EDGE_VOICE
+        )
+        should_cache = (
+            cache_ok
+            and len(raw_text) <= CACHE_MAX_TEXT_LEN
+            and not non_default_t3_voice
+        )
         cache_key: str | None = None
         if should_cache:
             cache_key = build_cache_key(handle, voice_version, selected_tier, raw_text)
-            cached_bytes = self._read_cache(cache_key)
+            cached_bytes = await asyncio.to_thread(self._read_cache, cache_key)
             if cached_bytes:
                 return TTSResult(
                     audio=cached_bytes,
@@ -496,7 +505,7 @@ class TTSRouter:
         )
 
         if should_cache and cache_key is not None:
-            self._write_cache(cache_key, audio, media_type)
+            await asyncio.to_thread(self._write_cache, cache_key, audio, media_type)
 
         return TTSResult(
             audio=audio,
