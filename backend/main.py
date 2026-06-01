@@ -51,6 +51,7 @@ app.include_router(jobs.router)
 app.include_router(jobs.internal_router)
 app.include_router(spotify_status.router)
 app.include_router(tts.router)
+app.include_router(tts.voice_router)
 app.include_router(voice_status.router)
 
 @app.get("/")

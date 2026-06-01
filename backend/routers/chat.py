@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 import logging
@@ -25,6 +26,7 @@ from services.brain import (
     TwinBrain,
     TwinBrainError,
 )
+from services.tts import TTSRouter, Tier, VoiceModelSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +51,19 @@ class ChatResponse(BaseModel):
     session_id: str
 
 
+_default_tts_router = TTSRouter()
+
+
 def get_brain() -> TwinBrain:
     return TwinBrain()
 
 
+def get_tts_router() -> TTSRouter:
+    return _default_tts_router
+
+
 def get_tts_fn() -> TtsHookFn | None:
-    """Injectable TTS synthesis hook (Task 10 wires TTSRouter)."""
+    """Optional injectable TTS override; None uses the default TTSRouter."""
     return None
 
 
@@ -74,7 +83,8 @@ async def _fetch_public_persona(db: AsyncSession, handle: str) -> Any:
     result = await db.execute(
         text(
             """
-            SELECT id, handle, display_name, bio, system_prompt, traits, is_public
+            SELECT id, handle, display_name, bio, system_prompt, traits, is_public,
+                   active_voice_version
             FROM personas
             WHERE handle = :handle AND is_public = true
             LIMIT 1
@@ -134,6 +144,7 @@ async def chat_stream(
     db: AsyncSession = Depends(get_db),
     brain: TwinBrain = Depends(get_brain),
     tts_fn: TtsHookFn | None = Depends(get_tts_fn),
+    tts_router: TTSRouter = Depends(get_tts_router),
 ):
     persona = await _fetch_public_persona(db, req.persona_handle)
     session_id = req.session_id or str(uuid.uuid4())
@@ -146,6 +157,23 @@ async def chat_stream(
         sender_type="user",
         message_text=req.message,
     )
+
+    # Resolve tier and voice model snapshot once before streaming so the SSE
+    # generator holds a single timbre and never hits a closed DB session for TTS.
+    locked_tier: Tier | None = None
+    voice_snapshot: VoiceModelSnapshot | None = None
+    if req.speak and tts_fn is None:
+        active_ver = int(getattr(persona, "active_voice_version", 0) or 0)
+        voice_snapshot = await tts_router.load_voice_models(
+            db,
+            persona.id,
+            active_voice_version=active_ver,
+        )
+        locked_tier = await tts_router.resolve_session_tier(
+            db,
+            persona,
+            voice_models=voice_snapshot,
+        )
 
     async def _sse_generator():
         brain_stream = brain.respond(
@@ -195,6 +223,36 @@ async def chat_stream(
                             break
                         if isinstance(tts_meta, dict):
                             payload.update(tts_meta)
+                    elif req.speak and locked_tier is not None:
+                        if await request.is_disconnected():
+                            break
+                        try:
+                            tts_res = await tts_router.synth(
+                                None,
+                                event.text,
+                                persona,
+                                locked_tier,
+                                voice_models=voice_snapshot,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "SSE sentence TTS failed session=%s tier=%s: %s",
+                                session_id,
+                                locked_tier,
+                                type(exc).__name__,
+                            )
+                        else:
+                            if await request.is_disconnected():
+                                break
+                            payload.update(
+                                {
+                                    "audio_b64": base64.b64encode(tts_res.audio).decode("ascii"),
+                                    "media_type": tts_res.media_type,
+                                    "tier": tts_res.tier,
+                                    "phonemes": tts_res.phonemes,
+                                    "cached": tts_res.cached,
+                                }
+                            )
                     yield _format_sse("sentence", payload)
                 elif isinstance(event, DoneEvent):
                     final_reply = "".join(reply_parts).strip()
