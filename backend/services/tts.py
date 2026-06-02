@@ -137,7 +137,15 @@ async def t1_endpoint_warm(
             headers=_internal_headers(),
             timeout=timeout_s,
         )
-        return resp.status_code == 200
+        if resp.status_code != 200:
+            return False
+        try:
+            payload = resp.json()
+        except ValueError:
+            return True
+        if isinstance(payload, dict) and payload.get("ready") is False:
+            return False
+        return True
     except httpx.HTTPError as exc:
         logger.debug("Modal T1 health probe failed: %s", type(exc).__name__)
         return False
