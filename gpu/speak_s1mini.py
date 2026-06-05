@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 FISH_SPEECH_REPO_URL = "https://github.com/fishaudio/fish-speech.git"
 FISH_SPEECH_COMMIT_SHA = "0f8a12e8a651062fdee9c33a894bdccd3a8513f1"
 S1MINI_MODEL_ID = "fishaudio/openaudio-s1-mini"
+S1MINI_SENTINEL_FILE = "codec.pth"
 FISH_SPEECH_LICENSE = "Fish Audio Community / Research License"
 
 S1MINI_RESOURCE_CONFIG: dict[str, Any] = {
@@ -134,17 +135,24 @@ class ReferenceCache:
 SynthBackend = Callable[[Sequence[ReferenceClip], str], tuple[bytes, str, int]]
 
 
-def _load_s1mini_model(model_dir: str) -> Any:
+def _load_s1mini_model(model_dir: str, *, volume: Any | None = None) -> Any:
     """Download/load OpenAudio S1-mini weights onto the shared `/weights` Modal Volume."""
     from pathlib import Path
 
     from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
 
     target_dir = Path(model_dir)
-    if not target_dir.exists() or not any(target_dir.iterdir()):
+    sentinel_path = target_dir / S1MINI_SENTINEL_FILE
+    if not (sentinel_path.is_file() and sentinel_path.stat().st_size > 0):
         repo_id = os.environ.get("S1MINI_MODEL_ID", S1MINI_MODEL_ID).strip() or S1MINI_MODEL_ID
         target_dir.mkdir(parents=True, exist_ok=True)
         snapshot_download(repo_id=repo_id, local_dir=str(target_dir))
+        if not (sentinel_path.is_file() and sentinel_path.stat().st_size > 0):
+            raise RuntimeError(
+                f"OpenAudio S1-mini download incomplete: missing {S1MINI_SENTINEL_FILE}"
+            )
+        if volume is not None:
+            volume.commit()
 
     # Lazy import inside GPU container built from FISH_SPEECH_COMMIT_SHA.
     from fish_speech.inference_engine import TTSInferenceEngine  # type: ignore[import-not-found]
@@ -159,7 +167,7 @@ def _load_s1mini_model(model_dir: str) -> Any:
     )
     decoder_model = load_decoder_model(
         config_name="modded_dac_vq",
-        checkpoint_path=target_dir / "codec.pth",
+        checkpoint_path=sentinel_path,
         device="cuda",
     )
     return TTSInferenceEngine(
@@ -168,6 +176,54 @@ def _load_s1mini_model(model_dir: str) -> Any:
         precision="bfloat16",
         compile=False,
     )
+
+
+def normalize_waveform_to_pcm_int16(
+    waveform: Any,
+    *,
+    np_mod: Any | None = None,
+) -> tuple[bytes, int]:
+    """Validate waveform shape/dtype, downmix to mono 1D float32 in [-1, 1], and encode PCM int16."""
+    np = np_mod if np_mod is not None else __import__("numpy")
+    arr = np.asarray(waveform)
+    if arr.size == 0:
+        raise ValueError("Waveform must be non-empty")
+    if arr.ndim == 0 or arr.ndim > 2:
+        raise ValueError(f"Unsupported waveform shape: {arr.shape}")
+
+    dtype = arr.dtype
+    dtype_name = str(dtype)
+    if dtype == np.int16 or dtype_name == "int16":
+        floats = arr.astype(np.float32) / 32768.0
+    elif dtype == np.int32 or dtype_name == "int32":
+        floats = arr.astype(np.float32) / 2147483648.0
+    elif dtype == np.uint8 or dtype_name == "uint8":
+        floats = (arr.astype(np.float32) - 128.0) / 128.0
+    elif dtype == np.int8 or dtype_name == "int8":
+        floats = arr.astype(np.float32) / 128.0
+    elif getattr(dtype, "kind", "") == "f" or dtype_name in ("float16", "float32", "float64", "bfloat16"):
+        floats = arr.astype(np.float32)
+    else:
+        raise ValueError(f"Unsupported waveform dtype: {dtype}")
+
+    if floats.ndim == 2:
+        rows, cols = floats.shape
+        if rows == 1:
+            mono = floats[0]
+        elif cols == 1:
+            mono = floats[:, 0]
+        elif rows <= 8 and rows < cols:
+            mono = np.mean(floats, axis=0)
+        elif cols <= 8 and cols < rows:
+            mono = np.mean(floats, axis=1)
+        else:
+            raise ValueError(f"Unsupported waveform shape: {arr.shape}")
+    else:
+        mono = floats
+
+    clipped = np.clip(mono, -1.0, 1.0)
+    pcm_int16 = (clipped * 32767.0).astype(np.int16).tobytes()
+    return pcm_int16, int(clipped.shape[0])
 
 
 def _run_fish_speech_backend(
@@ -201,10 +257,15 @@ def _run_fish_speech_backend(
     if not audio_chunks or sample_rate <= 0:
         raise RuntimeError("OpenAudio S1-mini produced empty audio")
 
-    waveform = np.concatenate(audio_chunks) if len(audio_chunks) > 1 else audio_chunks[0]
-    clipped = np.clip(np.asarray(waveform, dtype=np.float32), -1.0, 1.0)
-    pcm_int16 = (clipped * 32767.0).astype(np.int16).tobytes()
-    duration_ms = max(0, int(round(len(clipped) / sample_rate * 1000.0)))
+    pcm_parts: list[bytes] = []
+    total_samples = 0
+    for chunk in audio_chunks:
+        chunk_pcm, chunk_samples = normalize_waveform_to_pcm_int16(chunk, np_mod=np)
+        pcm_parts.append(chunk_pcm)
+        total_samples += chunk_samples
+
+    pcm_int16 = b"".join(pcm_parts)
+    duration_ms = max(0, int(round(total_samples / sample_rate * 1000.0)))
     opus_bytes = encode_pcm_to_ogg_opus(pcm_int16, sample_rate=int(sample_rate), channels=1)
     return opus_bytes, OPUS_MEDIA_TYPE, duration_ms
 
@@ -354,7 +415,7 @@ def register_s1mini_modal_cls(app: Any, modal_mod: Any, weights_volume: Any, sec
                 "FISH_SPEECH_MODEL_DIR",
                 f"{WEIGHTS_MOUNT_PATH}/openaudio-s1-mini",
             )
-            engine = _load_s1mini_model(model_dir)
+            engine = _load_s1mini_model(model_dir, volume=weights_volume)
             cold_ms = int(round((time.monotonic() - t0) * 1000.0))
             self._service = S1MiniService(
                 ref_cache=ReferenceCache(),

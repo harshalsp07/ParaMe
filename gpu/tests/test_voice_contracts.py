@@ -616,3 +616,294 @@ async def test_t1_warm_timeout_and_unready_fall_back_to_t2(monkeypatch):
 
 async def _always_allow_budget(_db: Any, _provider: str, _cents: float) -> tuple[bool, float]:
     return True, 0.0
+
+
+def test_piper_default_synth_prefers_synthesize_over_stream_raw(monkeypatch):
+    from gpu import speak_piper
+
+    captured_pcm: list[bytes] = []
+
+    def _fake_encode(pcm: bytes, sample_rate: int, channels: int = 1, **_kwargs: Any) -> bytes:
+        assert sample_rate == 22050
+        assert channels == 1
+        captured_pcm.append(pcm)
+        return b"OggS-fake-piper"
+
+    monkeypatch.setattr(speak_piper, "encode_pcm_to_ogg_opus", _fake_encode)
+
+    class _DualMethodVoice:
+        def __init__(self) -> None:
+            self.synthesize_called = False
+            self.stream_raw_called = False
+
+        def phonemize(self, _text: str) -> list[list[str]]:
+            return [["p", "a", "t"]]
+
+        def synthesize(self, _text: str):
+            self.synthesize_called = True
+            yield SimpleNamespace(
+                audio_int16_bytes=b"\x01\x00" * 441,
+                phoneme_durations=[110.0, 220.0, 111.0],
+            )
+
+        def synthesize_stream_raw(self, _text: str):
+            self.stream_raw_called = True
+            yield b"\x02\x00" * 441
+
+    dual = _DualMethodVoice()
+    opus, media_type, phonemes, durations, sr, duration_ms = speak_piper._default_synth_backend(
+        {"voice": dual, "sample_rate": 22050},
+        "pat",
+    )
+    assert dual.synthesize_called is True
+    assert dual.stream_raw_called is False
+    assert opus == b"OggS-fake-piper"
+    assert media_type == "audio/ogg; codecs=opus"
+    assert phonemes == ["p", "a", "t"]
+    assert durations == [110.0, 220.0, 111.0]
+    assert sr == 22050
+    assert duration_ms == 20
+    assert captured_pcm == [b"\x01\x00" * 441]
+
+    class _LegacyVoice:
+        def __init__(self) -> None:
+            self.stream_raw_called = False
+
+        def synthesize_stream_raw(self, _text: str):
+            self.stream_raw_called = True
+            yield b"\x03\x00" * 220
+
+    legacy = _LegacyVoice()
+    _, _, leg_phonemes, leg_durations, _, leg_ms = speak_piper._default_synth_backend(
+        {"voice": legacy, "sample_rate": 22050},
+        "hi",
+    )
+    assert legacy.stream_raw_called is True
+    assert leg_phonemes == []
+    assert leg_durations is None
+    assert leg_ms == 10
+
+
+def test_s1mini_load_checks_sentinel_and_commits_volume(monkeypatch, tmp_path):
+    import types
+
+    from gpu import speak_s1mini
+
+    model_dir = tmp_path / "openaudio-s1-mini"
+    model_dir.mkdir()
+    # Poisoned partial directory (missing codec.pth sentinel)
+    (model_dir / "partial.bin").write_bytes(b"incomplete")
+
+    downloads: list[tuple[str, str]] = []
+    commits: list[str] = []
+
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def _snapshot_download(repo_id: str, local_dir: str) -> str:
+        downloads.append((repo_id, local_dir))
+        (Path(local_dir) / "codec.pth").write_bytes(b"fake-codec-weights")
+        return local_dir
+
+    fake_hf.snapshot_download = _snapshot_download  # type: ignore[attr-defined]
+
+    fake_inf = types.ModuleType("fish_speech.inference_engine")
+    fake_inf.TTSInferenceEngine = lambda **kwargs: SimpleNamespace(**kwargs)  # type: ignore[attr-defined]
+
+    fake_dac = types.ModuleType("fish_speech.models.dac.inference")
+    fake_dac.load_model = lambda **kwargs: SimpleNamespace(**kwargs)  # type: ignore[attr-defined]
+
+    fake_t2s = types.ModuleType("fish_speech.models.text2semantic.inference")
+    fake_t2s.launch_thread_safe_queue = lambda **kwargs: SimpleNamespace(**kwargs)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "fish_speech.inference_engine", fake_inf)
+    monkeypatch.setitem(sys.modules, "fish_speech.models.dac.inference", fake_dac)
+    monkeypatch.setitem(sys.modules, "fish_speech.models.text2semantic.inference", fake_t2s)
+
+    fake_volume = SimpleNamespace(commit=lambda: commits.append("committed"))
+
+    # 1. Partial dir missing codec.pth triggers download AND volume.commit()
+    speak_s1mini._load_s1mini_model(str(model_dir), volume=fake_volume)
+    assert len(downloads) == 1
+    assert commits == ["committed"]
+
+    # 2. Second load with codec.pth present skips download and commit
+    speak_s1mini._load_s1mini_model(str(model_dir), volume=fake_volume)
+    assert len(downloads) == 1
+    assert commits == ["committed"]
+
+    # 3. Download that finishes without creating codec.pth fails loudly without committing
+    empty_dir = tmp_path / "broken-s1-mini"
+    fake_hf.snapshot_download = lambda repo_id, local_dir: (  # type: ignore[attr-defined]
+        Path(local_dir).mkdir(parents=True, exist_ok=True) or local_dir
+    )
+    with pytest.raises(RuntimeError, match="codec.pth"):
+        speak_s1mini._load_s1mini_model(str(empty_dir), volume=fake_volume)
+    assert commits == ["committed"]
+
+
+def _make_fake_numpy():
+    """Minimal pure-Python numpy subset for testing waveform dtype/shape normalization."""
+    import struct
+
+    class _FakeDtype:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.kind = {"int16": "i", "int32": "i", "int8": "i", "uint8": "u", "float32": "f", "float64": "f"}[name]
+            self.itemsize = {"int16": 2, "int32": 4, "int8": 1, "uint8": 1, "float32": 4, "float64": 8}[name]
+
+        def __eq__(self, other: object) -> bool:
+            if isinstance(other, _FakeDtype):
+                return self.name == other.name
+            return self.name == other
+
+        def __str__(self) -> str:
+            return self.name
+
+    class _FakeArray:
+        def __init__(self, data: Any, dtype: _FakeDtype | str = "float32") -> None:
+            self.data = data
+            self.dtype = dtype if isinstance(dtype, _FakeDtype) else _FakeDtype(dtype)
+            self.shape = self._compute_shape(data)
+            self.ndim = len(self.shape)
+            total = 1
+            for dim in self.shape:
+                total *= dim
+            self.size = total
+
+        @staticmethod
+        def _compute_shape(data: Any) -> tuple[int, ...]:
+            if not isinstance(data, list):
+                return ()
+            if len(data) == 0:
+                return (0,)
+            return (len(data),) + _FakeArray._compute_shape(data[0])
+
+        def _map(self, fn):
+            def _walk(node):
+                if isinstance(node, list):
+                    return [_walk(x) for x in node]
+                return fn(node)
+
+            return _walk(self.data)
+
+        def astype(self, target_dtype: _FakeDtype | str) -> _FakeArray:
+            dt = target_dtype if isinstance(target_dtype, _FakeDtype) else _FakeDtype(str(target_dtype))
+            caster = int if dt.kind in ("i", "u") else float
+            return _FakeArray(self._map(caster), dt)
+
+        def __truediv__(self, scalar: float) -> _FakeArray:
+            return _FakeArray(self._map(lambda x: float(x) / float(scalar)), "float32")
+
+        def __sub__(self, scalar: float) -> _FakeArray:
+            return _FakeArray(self._map(lambda x: float(x) - float(scalar)), "float32")
+
+        def __mul__(self, scalar: float) -> _FakeArray:
+            return _FakeArray(self._map(lambda x: float(x) * float(scalar)), "float32")
+
+        def __getitem__(self, key: Any) -> _FakeArray:
+            if isinstance(key, int):
+                return _FakeArray(self.data[key], self.dtype)
+            if isinstance(key, tuple) and key[0] == slice(None) and isinstance(key[1], int):
+                return _FakeArray([row[key[1]] for row in self.data], self.dtype)
+            raise NotImplementedError(key)
+
+        def tobytes(self) -> bytes:
+            assert self.dtype.name == "int16"
+            assert self.ndim == 1
+            return struct.pack(f"<{len(self.data)}h", *self.data)
+
+    def _asarray(obj: Any) -> _FakeArray:
+        if isinstance(obj, _FakeArray):
+            return obj
+        return _FakeArray(obj, "float32")
+
+    def _clip(arr: _FakeArray, lo: float, hi: float) -> _FakeArray:
+        return _FakeArray(arr._map(lambda x: max(lo, min(hi, float(x)))), arr.dtype)
+
+    def _mean(arr: _FakeArray, axis: int = 0) -> _FakeArray:
+        assert arr.ndim == 2
+        if axis == 0:
+            rows = len(arr.data)
+            cols = len(arr.data[0])
+            return _FakeArray([sum(arr.data[r][c] for r in range(rows)) / rows for c in range(cols)], "float32")
+        if axis == 1:
+            return _FakeArray([sum(row) / len(row) for row in arr.data], "float32")
+        raise ValueError(axis)
+
+    return SimpleNamespace(
+        array=lambda data, dtype="float32": _FakeArray(data, dtype),
+        asarray=_asarray,
+        clip=_clip,
+        mean=_mean,
+        int8=_FakeDtype("int8"),
+        int16=_FakeDtype("int16"),
+        int32=_FakeDtype("int32"),
+        uint8=_FakeDtype("uint8"),
+        float32=_FakeDtype("float32"),
+        float64=_FakeDtype("float64"),
+    )
+
+
+def test_s1mini_waveform_normalizes_int16_and_2d_shapes():
+    import struct
+
+    from gpu.speak_s1mini import normalize_waveform_to_pcm_int16
+
+    fake_np = _make_fake_numpy()
+
+    # 1. int16 must be scaled by 32768.0 rather than hard-clipped to [-1, 1] -> +/-32767
+    pcm_i16, count_i16 = normalize_waveform_to_pcm_int16(
+        fake_np.array([0, 16384, -32768, 32767], dtype="int16"),
+        np_mod=fake_np,
+    )
+    assert count_i16 == 4
+    samples_i16 = list(struct.unpack("<4h", pcm_i16))
+    assert samples_i16[0] == 0
+    assert 16380 <= samples_i16[1] <= 16385
+    assert samples_i16[2] == -32767
+    assert 32764 <= samples_i16[3] <= 32767
+
+    # 2. 2D (1, N) must return N samples (not len == 1!)
+    row_2d = fake_np.array([[0.0, 0.5, -0.5, 1.0, -1.0]], dtype="float32")
+    pcm_2d, count_2d = normalize_waveform_to_pcm_int16(row_2d, np_mod=fake_np)
+    assert count_2d == 5
+    samples_2d = list(struct.unpack("<5h", pcm_2d))
+    assert samples_2d == [0, 16383, -16383, 32767, -32767]
+
+    # 3. 2D (2, 3) channel-first stereo and (3, 2) channel-last stereo average to mono safely
+    stereo_2d = fake_np.array([[0, 16384, 32767], [16384, 0, 32767]], dtype="int16")
+    pcm_stereo, count_stereo = normalize_waveform_to_pcm_int16(stereo_2d, np_mod=fake_np)
+    assert count_stereo == 3
+    samples_stereo = list(struct.unpack("<3h", pcm_stereo))
+    assert all(8188 <= s <= 8195 for s in samples_stereo[:2])
+    assert 32763 <= samples_stereo[2] <= 32767
+
+    stereo_last = fake_np.array([[0, 16384], [16384, 0], [32767, 32767]], dtype="int16")
+    pcm_last, count_last = normalize_waveform_to_pcm_int16(stereo_last, np_mod=fake_np)
+    assert count_last == 3
+    assert list(struct.unpack("<3h", pcm_last)) == samples_stereo
+
+    # 4. int32 and uint8 normalize accurately
+    pcm_i32, count_i32 = normalize_waveform_to_pcm_int16(
+        fake_np.array([0, 1073741824, -2147483648], dtype="int32"),
+        np_mod=fake_np,
+    )
+    assert count_i32 == 3
+    s_i32 = list(struct.unpack("<3h", pcm_i32))
+    assert s_i32[0] == 0 and 16380 <= s_i32[1] <= 16385 and s_i32[2] == -32767
+
+    pcm_u8, count_u8 = normalize_waveform_to_pcm_int16(
+        fake_np.array([0, 128, 255], dtype="uint8"),
+        np_mod=fake_np,
+    )
+    assert count_u8 == 3
+    s_u8 = list(struct.unpack("<3h", pcm_u8))
+    assert s_u8[0] == -32767 and s_u8[1] == 0 and 32500 <= s_u8[2] <= 32767
+
+    # 5. Reject >2D shape and empty arrays
+    with pytest.raises(ValueError, match="shape"):
+        normalize_waveform_to_pcm_int16(fake_np.array([[[0.0, 0.1]]], dtype="float32"), np_mod=fake_np)
+    with pytest.raises(ValueError, match="non-empty"):
+        normalize_waveform_to_pcm_int16(fake_np.array([], dtype="float32"), np_mod=fake_np)
+

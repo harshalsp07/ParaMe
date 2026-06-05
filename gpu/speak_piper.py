@@ -407,9 +407,7 @@ def _default_synth_backend(
 
     pcm_chunks: list[bytes] = []
     # Prefer Piper's synthesize() stream when available (piper1-gpl yields AudioChunk objects).
-    if hasattr(voice, "synthesize_stream_raw"):
-        pcm_chunks.extend(voice.synthesize_stream_raw(clean_text))
-    else:
+    if hasattr(voice, "synthesize"):
         for chunk in voice.synthesize(clean_text):
             raw = getattr(chunk, "audio_int16_bytes", None)
             if raw is None and isinstance(chunk, (bytes, bytearray)):
@@ -421,6 +419,10 @@ def _default_synth_backend(
                 if durations is None:
                     durations = []
                 durations.extend(float(d) for d in chunk_durs)
+    elif hasattr(voice, "synthesize_stream_raw"):
+        pcm_chunks.extend(voice.synthesize_stream_raw(clean_text))
+    else:
+        raise RuntimeError("Piper voice exposes neither synthesize nor synthesize_stream_raw")
 
     pcm_bytes = b"".join(pcm_chunks)
     if not pcm_bytes:
