@@ -9,10 +9,12 @@ from __future__ import annotations
 from gpu.common import SECRETS_NAME, WEIGHTS_VOLUME_NAME
 from gpu.speak_piper import PIPER_RESOURCE_CONFIG, register_piper_modal_cls
 from gpu.speak_s1mini import S1MINI_RESOURCE_CONFIG, register_s1mini_modal_cls
+from gpu.train_voice import TRAIN_VOICE_RESOURCE_CONFIG, register_train_voice_fn
 
 APP_NAME = "parame-voice"
 PIPER_CONFIG = dict(PIPER_RESOURCE_CONFIG)
 S1MINI_CONFIG = dict(S1MINI_RESOURCE_CONFIG)
+TRAIN_VOICE_CONFIG = dict(TRAIN_VOICE_RESOURCE_CONFIG)
 
 try:
     import modal as _modal  # type: ignore[import-not-found]
@@ -25,9 +27,11 @@ if _modal is not None:
     parame_secrets = _modal.Secret.from_name(SECRETS_NAME)
     PiperCPU = register_piper_modal_cls(app, _modal, weights_volume, parame_secrets)
     S1MiniL4 = register_s1mini_modal_cls(app, _modal, weights_volume, parame_secrets)
+    train_voice = register_train_voice_fn(app, _modal, weights_volume, parame_secrets)
 else:
     app = None
     weights_volume = None
     parame_secrets = None
     PiperCPU = None
     S1MiniL4 = None
+    train_voice = None
