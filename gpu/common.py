@@ -293,15 +293,20 @@ class R2Client:
         key: str,
         data: bytes,
         content_type: str = "application/octet-stream",
+        *,
+        cache_control: str | None = None,
     ) -> str:
         """Upload bytes to R2 and return the validated key."""
         clean_key = validate_r2_key(key)
-        self._get_client().put_object(
-            Bucket=bucket,
-            Key=clean_key,
-            Body=data,
-            ContentType=content_type,
-        )
+        params: dict[str, Any] = {
+            "Bucket": bucket,
+            "Key": clean_key,
+            "Body": data,
+            "ContentType": content_type,
+        }
+        if cache_control is not None:
+            params["CacheControl"] = cache_control
+        self._get_client().put_object(**params)
         return clean_key
 
 
