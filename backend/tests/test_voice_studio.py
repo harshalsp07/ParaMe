@@ -193,11 +193,27 @@ class _FakeDB:
 
 
 class _FakeStorage:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        missing_keys: set[str] | None = None,
+        head_fail_with: Exception | None = None,
+    ) -> None:
         self.private_bucket = "parame-private"
         self.public_bucket = "parame-public"
+        self.missing_keys = set(missing_keys or set())
+        self.head_fail_with = head_fail_with
         self.presigned_puts: list[tuple[str, str, str, int]] = []
         self.presigned_gets: list[tuple[str, str, int]] = []
+        self.head_checks: list[tuple[str, str]] = []
+
+    def head_object(self, bucket: str, key: str) -> dict[str, Any] | None:
+        self.head_checks.append((bucket, key))
+        if self.head_fail_with is not None:
+            raise self.head_fail_with
+        if key in self.missing_keys:
+            return None
+        return {"ContentLength": 4096, "ContentType": "audio/wav"}
 
     def presign_put(self, bucket: str, key: str, content_type: str, expires_s: int = 900) -> str:
         self.presigned_puts.append((bucket, key, content_type, expires_s))
@@ -400,7 +416,10 @@ async def test_train_requires_consent_and_min_speech_duration(monkeypatch):
     # 2. Enough speech (320s) but missing consent take -> 422
     db_no_consent = _FakeDB(
         personas=[persona],
-        voice_takes=[_make_take(persona["id"], "harshal", "speech", f"s{i}", 160.0) for i in range(2)],
+        voice_takes=[
+            _make_take(persona["id"], "harshal", "speech", f"speech_{i:03d}", 160.0)
+            for i in range(1, 3)
+        ],
     )
     async with AsyncClient(
         transport=ASGITransport(app=_build_test_app(db_no_consent)),
@@ -415,7 +434,7 @@ async def test_train_requires_consent_and_min_speech_duration(monkeypatch):
         personas=[persona],
         voice_takes=[
             _make_take(persona["id"], "harshal", "consent", "consent_1", 10.0),
-            _make_take(persona["id"], "harshal", "speech", "s1", 299.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_001", 299.0),
         ],
     )
     async with AsyncClient(
@@ -431,8 +450,8 @@ async def test_train_requires_consent_and_min_speech_duration(monkeypatch):
         personas=[persona],
         voice_takes=[
             _make_take(persona["id"], "harshal", "consent", "consent_1", 10.0),
-            _make_take(persona["id"], "harshal", "speech", "s1", 150.0),
-            _make_take(persona["id"], "harshal", "speech", "s2", 150.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_001", 150.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_002", 150.0),
         ],
     )
     mgr_ok = _FakeJobManager()
@@ -454,8 +473,8 @@ async def test_train_requires_consent_and_min_speech_duration(monkeypatch):
         personas=[persona],
         voice_takes=[
             _make_take(persona["id"], "harshal", "consent", "consent_1", 10.0),
-            _make_take(persona["id"], "harshal", "speech", "s1", 300.0),
-            _make_take(persona["id"], "harshal", "singing", "sing_1", 180.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_001", 300.0),
+            _make_take(persona["id"], "harshal", "singing", "singing_001", 180.0),
         ],
         voice_models=[{"id": uuid.uuid4(), "persona_id": persona["id"], "tier": "t2_piper", "version": 2, "status": "ready", "r2_key": "k"}],
     )
@@ -1057,7 +1076,12 @@ def test_train_voice_rejects_cross_persona_r2_key(tmp_path):
         "version": 1,
         "consent_take": {"prompt_id": "c1", "r2_key": "voice/victim/takes/consent/c1.wav", "duration_s": 8.0},
         "speech_takes": [
-            {"prompt_id": "s1", "r2_key": "voice/harshal/takes/speech/s1.wav", "duration_s": 320.0}
+            {
+                "prompt_id": "speech_001",
+                "r2_key": "voice/harshal/takes/speech/speech_001.wav",
+                "duration_s": 320.0,
+                "transcript": "Morning sunlight spilled across the wooden kitchen table.",
+            }
         ],
         "singing_takes": [],
     }
@@ -1104,3 +1128,341 @@ def test_train_voice_pinned_shas_and_main_mount():
     )
     assert imported_voice_studio, "backend/main.py must import voice_studio from routers"
     assert included_router, "backend/main.py must call app.include_router(voice_studio.router)"
+
+
+@pytest.mark.asyncio
+async def test_train_payload_bridges_canonical_transcripts_to_pipeline(monkeypatch, tmp_path):
+    from gpu import train_voice
+    from routers import voice_studio
+
+    _configure_clerk_jwks(monkeypatch)
+    monkeypatch.setenv("MODAL_BUDGET_CENTS", "2500")
+    persona = _make_persona()
+    headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_owner_1')}"}
+
+    # Unknown speech prompt_id fails closed with 422
+    db_bad_prompt = _FakeDB(
+        personas=[persona],
+        voice_takes=[
+            _make_take(persona["id"], "harshal", "consent", "consent_1", 8.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_999", 320.0),
+        ],
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=_build_test_app(db_bad_prompt)),
+        base_url="http://test",
+    ) as client:
+        r_bad = await client.post("/api/voice/train", headers=headers, json={"handle": "harshal"})
+        assert r_bad.status_code == 422
+        assert "speech_999" in r_bad.text
+
+    # Valid catalog prompts flow end-to-end from /api/voice/train -> run_train_voice_pipeline
+    db = _FakeDB(
+        personas=[persona],
+        voice_takes=[
+            _make_take(persona["id"], "harshal", "consent", "consent_1", 8.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_001", 160.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_002", 160.0),
+        ],
+    )
+    mgr = _FakeJobManager()
+    async with AsyncClient(
+        transport=ASGITransport(app=_build_test_app(db, manager=mgr)),
+        base_url="http://test",
+    ) as client:
+        resp = await client.post("/api/voice/train", headers=headers, json={"handle": "harshal"})
+        assert resp.status_code == 200
+
+    payload = mgr.spawned[0]["payload"]
+    assert payload["consent_take"]["transcript"]
+    assert payload["speech_takes"][0]["transcript"] == voice_studio.SPEECH_SENTENCES[0]
+    assert payload["speech_takes"][1]["transcript"] == voice_studio.SPEECH_SENTENCES[1]
+
+    r2 = _MemoryR2(
+        {
+            ("parame-private", payload["consent_take"]["r2_key"]): b"RIFFconsent",
+            ("parame-private", payload["speech_takes"][0]["r2_key"]): b"RIFFs1",
+            ("parame-private", payload["speech_takes"][1]["r2_key"]): b"RIFFs2",
+        }
+    )
+
+    def _runner(cmd: list[str], cwd: Path | None = None) -> None:
+        joined = " ".join(cmd)
+        if cmd[0] == "ffmpeg":
+            Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
+            Path(cmd[-1]).write_bytes(b"RIFF22050")
+        elif "piper.train" in joined and "fit" in cmd:
+            ckpt = Path(cmd[cmd.index("--default_root_dir") + 1]) / "last.ckpt"
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            ckpt.write_bytes(b"ckpt")
+        elif "export_onnx" in joined:
+            out = Path(cmd[cmd.index("--output-file") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"onnx")
+            out.with_suffix(".onnx.json").write_text("{}")
+
+    workdir = tmp_path / "bridge"
+    train_voice.run_train_voice_pipeline(
+        job_id="job-bridge",
+        payload=payload,
+        r2=r2,
+        embedder=lambda _p: [1.0, 0.0],
+        runner=_runner,
+        webhook_fn=lambda _u, _b: None,
+        base_checkpoint_downloader=lambda dest: (
+            dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_bytes(b"base") or True
+        ),
+        workdir=workdir,
+        weights_dir=tmp_path / "weights",
+    )
+
+    ref1_txt = r2.store[("parame-private", "voice/harshal/refs/ref_1.txt")].decode("utf-8")
+    assert ref1_txt in {voice_studio.SPEECH_SENTENCES[0], voice_studio.SPEECH_SENTENCES[1]}
+    meta_lines = (workdir / "piper_dataset" / "metadata.csv").read_text(encoding="utf-8").strip().splitlines()
+    assert len(meta_lines) == 2
+    assert meta_lines[0] == f"utt_0000|{voice_studio.SPEECH_SENTENCES[0]}"
+    assert meta_lines[1] == f"utt_0001|{voice_studio.SPEECH_SENTENCES[1]}"
+
+    # Direct pipeline call rejects empty speech transcript upfront
+    with pytest.raises(ValueError, match="transcript"):
+        train_voice.run_train_voice_pipeline(
+            job_id="job-empty-txt",
+            payload={
+                "handle": "harshal",
+                "version": 1,
+                "consent_take": payload["consent_take"],
+                "speech_takes": [{**payload["speech_takes"][0], "transcript": "   "}],
+                "singing_takes": [],
+            },
+            r2=r2,
+            embedder=lambda _p: [1.0, 0.0],
+            runner=_runner,
+            webhook_fn=lambda _u, _b: None,
+            workdir=tmp_path / "empty_txt",
+            weights_dir=tmp_path / "weights",
+        )
+
+
+@pytest.mark.asyncio
+async def test_train_deduplicates_duplicate_voice_takes_and_refs(monkeypatch):
+    from gpu import train_voice
+
+    _configure_clerk_jwks(monkeypatch)
+    monkeypatch.setenv("MODAL_BUDGET_CENTS", "2500")
+    persona = _make_persona()
+    headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_owner_1')}"}
+
+    # Re-confirming speech_001 (200s earlier, 160s latest) must count 160s, NOT 360s
+    db_dupes = _FakeDB(
+        personas=[persona],
+        voice_takes=[
+            _make_take(persona["id"], "harshal", "consent", "consent_1", 10.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_001", 200.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_001", 160.0),
+        ],
+    )
+    mgr = _FakeJobManager()
+    async with AsyncClient(
+        transport=ASGITransport(app=_build_test_app(db_dupes, manager=mgr)),
+        base_url="http://test",
+    ) as client:
+        r = await client.post("/api/voice/train", headers=headers, json={"handle": "harshal"})
+        assert r.status_code == 422
+        assert "160.0s" in r.text
+        assert mgr.spawned == []
+
+    # rank_speech_takes must never duplicate the same clip into ref_1..ref_3
+    ranked = train_voice.rank_speech_takes(
+        [
+            {"prompt_id": "speech_001", "r2_key": "voice/h/takes/speech/speech_001.wav", "duration_s": 12.0, "rms_db": -16.0, "noise_floor_db": -60.0},
+            {"prompt_id": "speech_001", "r2_key": "voice/h/takes/speech/speech_001.wav", "duration_s": 12.0, "rms_db": -16.0, "noise_floor_db": -60.0},
+            {"prompt_id": "speech_002", "r2_key": "voice/h/takes/speech/speech_001.wav", "duration_s": 12.0, "rms_db": -16.0, "noise_floor_db": -60.0},
+            {"prompt_id": "speech_003", "r2_key": "voice/h/takes/speech/speech_003.wav", "duration_s": 12.0, "rms_db": -18.0, "noise_floor_db": -55.0},
+        ],
+        limit=3,
+    )
+    assert [t["prompt_id"] for t in ranked] == ["speech_001", "speech_003"]
+
+
+def test_train_voice_trims_sing_ref_over_20s(tmp_path):
+    from gpu import train_voice
+
+    handle = "harshal"
+    objects = {
+        ("parame-private", f"voice/{handle}/takes/consent/c1.wav"): b"RIFFconsent",
+        ("parame-private", f"voice/{handle}/takes/speech/speech_001.wav"): b"RIFFspeech",
+        ("parame-private", f"voice/{handle}/takes/singing/singing_001.wav"): b"RIFFsing_full_45s",
+    }
+    r2 = _MemoryR2(objects)
+    commands: list[list[str]] = []
+
+    def _runner(cmd: list[str], cwd: Path | None = None) -> None:
+        commands.append(list(cmd))
+        joined = " ".join(cmd)
+        if cmd[0] == "ffmpeg":
+            out_path = Path(cmd[-1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"RIFFsing_trimmed_20s" if "-t" in cmd else b"RIFF22050")
+        elif "piper.train" in joined and "fit" in cmd:
+            ckpt = Path(cmd[cmd.index("--default_root_dir") + 1]) / "last.ckpt"
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            ckpt.write_bytes(b"ckpt")
+        elif "export_onnx" in joined:
+            out = Path(cmd[cmd.index("--output-file") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"onnx")
+            out.with_suffix(".onnx.json").write_text("{}")
+
+    payload = {
+        "handle": handle,
+        "version": 1,
+        "consent_take": {"prompt_id": "c1", "r2_key": f"voice/{handle}/takes/consent/c1.wav", "duration_s": 8.0},
+        "speech_takes": [
+            {
+                "prompt_id": "speech_001",
+                "r2_key": f"voice/{handle}/takes/speech/speech_001.wav",
+                "duration_s": 320.0,
+                "transcript": "Morning sunlight spilled across the wooden kitchen table.",
+            }
+        ],
+        "singing_takes": [
+            {
+                "prompt_id": "singing_001",
+                "r2_key": f"voice/{handle}/takes/singing/singing_001.wav",
+                "duration_s": 45.0,
+                "rms_db": -16.0,
+                "noise_floor_db": -60.0,
+            }
+        ],
+    }
+
+    train_voice.run_train_voice_pipeline(
+        job_id="job-trim-sing",
+        payload=payload,
+        r2=r2,
+        embedder=lambda _p: [1.0, 0.0],
+        runner=_runner,
+        webhook_fn=lambda _u, _b: None,
+        base_checkpoint_downloader=lambda dest: (
+            dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_bytes(b"base") or True
+        ),
+        workdir=tmp_path / "trim",
+        weights_dir=tmp_path / "weights",
+    )
+
+    trim_cmds = [c for c in commands if c[0] == "ffmpeg" and "-t" in c and c[c.index("-t") + 1] == "20"]
+    assert len(trim_cmds) == 1
+    assert r2.store[("parame-private", f"voice/{handle}/refs/sing_ref.wav")] == b"RIFFsing_trimmed_20s"
+
+
+def test_default_embedder_downmixes_stereo_and_resamples_to_16k(monkeypatch, tmp_path):
+    import types
+    from gpu import train_voice
+
+    calls: dict[str, Any] = {}
+
+    class _FakeTensor:
+        def __init__(self, data: list[list[float]]) -> None:
+            self._data = data
+
+        @property
+        def ndim(self) -> int:
+            return 2
+
+        @property
+        def shape(self) -> tuple[int, int]:
+            return (len(self._data), len(self._data[0]))
+
+        def mean(self, dim: int = 0, keepdim: bool = False) -> "_FakeTensor":
+            calls["downmixed"] = (dim, keepdim, self.shape)
+            assert dim == 0 and keepdim is True
+            cols = len(self._data[0])
+            avg = [sum(row[c] for row in self._data) / len(self._data) for c in range(cols)]
+            return _FakeTensor([avg])
+
+        def squeeze(self) -> "_FakeEmb":
+            return _FakeEmb(self._data[0])
+
+    class _FakeEmb:
+        def __init__(self, values: list[float]) -> None:
+            self._values = values
+
+        def tolist(self) -> list[float]:
+            return list(self._values)
+
+    fake_sb = types.ModuleType("speechbrain")
+    fake_sb_inf = types.ModuleType("speechbrain.inference")
+    fake_sb_spk = types.ModuleType("speechbrain.inference.speaker")
+
+    class _FakeClassifier:
+        @classmethod
+        def from_hparams(cls, source: str, savedir: str) -> "_FakeClassifier":
+            return cls()
+
+        def encode_batch(self, sig: _FakeTensor) -> _FakeTensor:
+            calls["encoded_shape"] = sig.shape
+            assert sig.shape[0] == 1
+            return _FakeTensor([[0.25, 0.5, 0.75]])
+
+    fake_sb_spk.EncoderClassifier = _FakeClassifier  # type: ignore[attr-defined]
+
+    fake_ta = types.ModuleType("torchaudio")
+    fake_ta.load = lambda _path: (_FakeTensor([[0.2, 0.4, 0.6], [0.6, 0.8, 1.0]]), 48000)  # type: ignore[attr-defined]
+
+    def _fake_resample(sig: _FakeTensor, orig_sr: int, new_sr: int) -> _FakeTensor:
+        calls["resampled"] = (orig_sr, new_sr, sig.shape)
+        return sig
+
+    fake_ta.functional = SimpleNamespace(resample=_fake_resample)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "speechbrain", fake_sb)
+    monkeypatch.setitem(sys.modules, "speechbrain.inference", fake_sb_inf)
+    monkeypatch.setitem(sys.modules, "speechbrain.inference.speaker", fake_sb_spk)
+    monkeypatch.setitem(sys.modules, "torchaudio", fake_ta)
+
+    embedder = train_voice._make_default_embedder(tmp_path / "weights")
+    vec = embedder(tmp_path / "stereo.wav")
+    assert vec == [0.25, 0.5, 0.75]
+    assert calls["downmixed"] == (0, True, (2, 3))
+    assert calls["resampled"] == (48000, 16000, (1, 3))
+    assert calls["encoded_shape"] == (1, 3)
+
+
+@pytest.mark.asyncio
+async def test_confirm_take_rejects_missing_r2_object_422(monkeypatch):
+    _configure_clerk_jwks(monkeypatch)
+    persona = _make_persona()
+    headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_owner_1')}"}
+    key = "voice/harshal/takes/speech/speech_001.wav"
+    body = {
+        "handle": "harshal",
+        "prompt_id": "speech_001",
+        "kind": "speech",
+        "r2_key": key,
+        "duration_s": 5.0,
+        "rms_db": -18.0,
+        "peak_db": -3.0,
+        "noise_floor_db": -55.0,
+    }
+
+    db_missing = _FakeDB(personas=[persona])
+    storage_missing = _FakeStorage(missing_keys={key})
+    async with AsyncClient(
+        transport=ASGITransport(app=_build_test_app(db_missing, storage=storage_missing)),
+        base_url="http://test",
+    ) as client:
+        r = await client.post("/api/voice/takes/confirm", headers=headers, json=body)
+        assert r.status_code == 422
+        assert "not found" in r.text.lower()
+        assert storage_missing.head_checks == [("private", key)]
+        assert db_missing.voice_takes == []
+
+    db_err = _FakeDB(personas=[persona])
+    storage_err = _FakeStorage(head_fail_with=RuntimeError("R2 unconfigured"))
+    async with AsyncClient(
+        transport=ASGITransport(app=_build_test_app(db_err, storage=storage_err)),
+        base_url="http://test",
+    ) as client:
+        r = await client.post("/api/voice/takes/confirm", headers=headers, json=body)
+        assert r.status_code == 503
+        assert db_err.voice_takes == []

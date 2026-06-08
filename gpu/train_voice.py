@@ -53,6 +53,7 @@ SPEECHBRAIN_COMMIT_SHA = "c672b6607d195b1fd2bf6e66c4b1eb281798bc02"
 SPEECHBRAIN_LICENSE = "Apache-2.0"
 
 ECAPA_MODEL_ID = "speechbrain/spkrec-ecapa-voxceleb"
+ECAPA_SAMPLE_RATE = 16000
 PIPER_PYTHON_BIN = "/opt/piper-venv/bin/python"
 APPLIO_CORE_PATH = "/opt/applio/core.py"
 
@@ -68,6 +69,7 @@ MODAL_L4_CENTS_PER_SECOND = MODAL_L4_CENTS_PER_HOUR / 3600.0
 CONSENT_COSINE_THRESHOLD = 0.65
 CONSENT_SAMPLE_COUNT = 5
 TOP_SPEECH_REFS = 3
+SING_REF_MAX_SECONDS = 20.0
 MIN_SINGING_SECONDS_FOR_RVC = 180.0
 PIPER_SAMPLE_RATE = 22050
 TARGET_LUFS = -20.0
@@ -147,12 +149,23 @@ def _take_snr_db(take: dict[str, Any]) -> float:
     return snr if math.isfinite(snr) else 0.0
 
 
+def _dedupe_takes(takes: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the latest entry per prompt_id (or r2_key if prompt_id is absent)."""
+    deduped: dict[str, dict[str, Any]] = {}
+    for take in takes:
+        prompt_id = str(take.get("prompt_id") or "").strip()
+        r2_key = str(take.get("r2_key") or "").strip()
+        identity = f"p:{prompt_id}" if prompt_id else f"k:{r2_key}"
+        deduped[identity] = take
+    return list(deduped.values())
+
+
 def rank_speech_takes(
     takes: Sequence[dict[str, Any]],
     *,
     limit: int = TOP_SPEECH_REFS,
 ) -> list[dict[str, Any]]:
-    """Rank speech takes by SNR, neutral pitch variance, and 10-15 s duration fit."""
+    """Rank unique speech takes by SNR, neutral pitch variance, and 10-15 s duration fit."""
 
     def _score(take: dict[str, Any]) -> tuple[float, float, float]:
         snr = _take_snr_db(take)
@@ -167,7 +180,22 @@ def rank_speech_takes(
         composite = snr - (pitch_penalty * 10.0) + (dur_score * 5.0)
         return (composite, snr, -pitch_penalty)
 
-    return sorted(takes, key=_score, reverse=True)[:limit]
+    selected: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    seen_prompts: set[str] = set()
+    for take in sorted(takes, key=_score, reverse=True):
+        r2_key = str(take.get("r2_key") or "").strip()
+        prompt_id = str(take.get("prompt_id") or "").strip()
+        if (r2_key and r2_key in seen_keys) or (prompt_id and prompt_id in seen_prompts):
+            continue
+        selected.append(take)
+        if r2_key:
+            seen_keys.add(r2_key)
+        if prompt_id:
+            seen_prompts.add(prompt_id)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def rank_singing_takes(takes: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -207,6 +235,20 @@ def _default_runner(cmd: Sequence[str], cwd: Path | None = None) -> subprocess.C
     return proc
 
 
+def _prepare_ecapa_signal(signal: Any, sample_rate: int, torchaudio_mod: Any) -> Any:
+    """Downmix multi-channel audio to mono (1, N) and resample to 16 kHz for ECAPA-TDNN."""
+    if signal.ndim == 1:
+        signal = signal.unsqueeze(0)
+    elif signal.ndim == 2 and signal.shape[0] > 1:
+        signal = signal.mean(dim=0, keepdim=True)
+    elif signal.ndim != 2:
+        raise ValueError(f"Unsupported audio tensor shape for ECAPA-TDNN: {tuple(signal.shape)}")
+
+    if int(sample_rate) != ECAPA_SAMPLE_RATE:
+        signal = torchaudio_mod.functional.resample(signal, int(sample_rate), ECAPA_SAMPLE_RATE)
+    return signal
+
+
 def _make_default_embedder(weights_dir: Path, volume: Any | None = None) -> EmbedderFn:
     cached: dict[str, Any] = {}
 
@@ -229,9 +271,13 @@ def _make_default_embedder(weights_dir: Path, volume: Any | None = None) -> Embe
 
         import torchaudio  # type: ignore[import-not-found]
 
-        signal, _sample_rate = torchaudio.load(str(audio_path))
-        emb = classifier.encode_batch(signal)
-        return [float(x) for x in emb.squeeze().tolist()]
+        signal, sample_rate = torchaudio.load(str(audio_path))
+        mono_16k = _prepare_ecapa_signal(signal, sample_rate, torchaudio)
+        emb = classifier.encode_batch(mono_16k)
+        raw_list = emb.squeeze().tolist()
+        if not isinstance(raw_list, list) or any(isinstance(x, list) for x in raw_list):
+            raise RuntimeError("ECAPA-TDNN returned unexpected non-1D embedding shape")
+        return [float(x) for x in raw_list]
 
     return _embed
 
@@ -297,10 +343,36 @@ def _preprocess_wav_for_piper(src: Path, dst: Path, runner: RunnerFn) -> None:
     )
 
 
+def _trim_sing_ref_wav(src: Path, dst: Path, duration_s: float, runner: RunnerFn) -> Path:
+    """Trim singing reference to 20 s via ffmpeg when longer than SING_REF_MAX_SECONDS."""
+    if duration_s <= SING_REF_MAX_SECONDS:
+        return src
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    runner(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-t",
+            str(int(SING_REF_MAX_SECONDS)),
+            "-ac",
+            "1",
+            str(dst),
+        ],
+        None,
+    )
+    return dst
+
+
 def _write_piper_metadata(takes: Sequence[dict[str, Any]], wav_paths: Sequence[Path], meta_path: Path) -> None:
     lines: list[str] = []
     for take, wav_path in zip(takes, wav_paths):
         transcript = str(take.get("transcript") or "").replace("|", " ").replace("\n", " ").strip()
+        if not transcript:
+            raise ValueError(f"Missing transcript for speech take {take.get('prompt_id', wav_path.stem)}")
         lines.append(f"{wav_path.stem}|{transcript}")
     meta_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -335,14 +407,21 @@ def run_train_voice_pipeline(
     handle = validate_handle(payload["handle"])
     version = validate_version(int(payload.get("version", 1)))
     consent_take = payload.get("consent_take")
-    speech_takes = list(payload.get("speech_takes") or [])
-    singing_takes = list(payload.get("singing_takes") or [])
+    speech_takes = _dedupe_takes(list(payload.get("speech_takes") or []))
+    singing_takes = _dedupe_takes(list(payload.get("singing_takes") or []))
     webhook_base_url = str(payload.get("webhook_base_url") or "").strip() or None
 
     if not isinstance(consent_take, dict):
         raise ValueError("consent_take is required")
     if not speech_takes:
         raise ValueError("At least 1 speech take is required")
+
+    # Fail fast before downloading or burning GPU if any speech take lacks a transcript.
+    for take in speech_takes:
+        if not str(take.get("transcript") or "").strip():
+            raise ValueError(
+                f"Speech take {take.get('prompt_id', '<unknown>')} is missing a non-empty transcript"
+            )
 
     # Validate all R2 keys upfront to block cross-persona reads or path traversal.
     consent_key = _validate_take_key(handle, consent_take)
@@ -450,11 +529,19 @@ def run_train_voice_pipeline(
         seed_vc_ref_key: str | None = None
         if singing_takes:
             best_sing = rank_singing_takes(singing_takes)[0]
+            best_sing_src = downloaded_singing[best_sing["r2_key"]]
+            best_sing_dur = float(best_sing.get("duration_s") or 0.0)
+            sing_ref_path = _trim_sing_ref_wav(
+                best_sing_src,
+                root_dir / "sing_ref_trimmed.wav",
+                best_sing_dur,
+                exec_runner,
+            )
             seed_vc_ref_key = validate_r2_key(f"voice/{handle}/refs/sing_ref.wav")
             storage.put_bytes(
                 storage.private_bucket,
                 seed_vc_ref_key,
-                downloaded_singing[best_sing["r2_key"]].read_bytes(),
+                sing_ref_path.read_bytes(),
                 content_type="audio/wav",
             )
 

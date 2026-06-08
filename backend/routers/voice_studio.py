@@ -324,6 +324,13 @@ SINGING_PROMPTS: tuple[str, ...] = (
     "Sing your favorite sixteen-second melody a cappella with clear lyrics and expressive dynamics.",
 )
 
+SPEECH_PROMPT_MAP: dict[str, str] = {
+    f"speech_{idx:03d}": prompt for idx, prompt in enumerate(SPEECH_SENTENCES, start=1)
+}
+SINGING_PROMPT_MAP: dict[str, str] = {
+    f"singing_{idx:03d}": prompt for idx, prompt in enumerate(SINGING_PROMPTS, start=1)
+}
+
 
 _default_job_manager = JobManager()
 
@@ -504,9 +511,26 @@ async def confirm_take_upload(
     req: TakeConfirmRequest,
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
+    storage: R2Storage = Depends(get_storage),
 ):
-    """Validate audio QC metrics and persist an accepted voice_takes row."""
+    """Verify uploaded object exists in R2, validate QC metrics, and persist voice_takes row."""
     persona = await require_persona_owner(db, req.handle, user)
+
+    try:
+        obj_meta = await asyncio.to_thread(storage.head_object, "private", req.r2_key)
+    except RuntimeError as exc:
+        logger.warning("R2 head_object unavailable: %s", exc)
+        raise HTTPException(status_code=503, detail="Storage service unavailable") from exc
+    except ClientError as exc:
+        logger.exception("R2 head_object failed for key=%s", req.r2_key)
+        raise HTTPException(status_code=502, detail="Failed to verify uploaded object") from exc
+
+    if obj_meta is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Uploaded take object not found in storage.",
+        )
+
     take_id = uuid.uuid4()
 
     result = await db.execute(
@@ -555,16 +579,47 @@ async def confirm_take_upload(
     }
 
 
-def _serialize_take_for_job(row: Any) -> dict[str, Any]:
+def _resolve_transcript(row: Any, persona: Any) -> str:
+    kind = str(row.kind)
+    prompt_id = str(row.prompt_id)
+    if kind == "speech":
+        transcript = SPEECH_PROMPT_MAP.get(prompt_id)
+        if not transcript:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown speech prompt_id: {prompt_id}",
+            )
+        return transcript
+    if kind == "singing":
+        return SINGING_PROMPT_MAP.get(prompt_id, "")
+    if kind == "consent":
+        created_at = getattr(row, "created_at", None)
+        date_str = created_at.date().isoformat() if hasattr(created_at, "date") else "recorded"
+        name = str(getattr(persona, "display_name", None) or getattr(persona, "handle", ""))
+        handle = str(getattr(persona, "handle", ""))
+        return CONSENT_TEMPLATE.format(name=name, date=date_str, handle=handle)
+    return ""
+
+
+def _serialize_take_for_job(row: Any, persona: Any) -> dict[str, Any]:
     return {
         "prompt_id": str(row.prompt_id),
         "kind": str(row.kind),
         "r2_key": str(row.r2_key),
+        "transcript": _resolve_transcript(row, persona),
         "duration_s": float(row.duration_s or 0.0),
         "rms_db": float(row.rms_db) if row.rms_db is not None else None,
         "peak_db": float(row.peak_db) if row.peak_db is not None else None,
         "noise_floor_db": float(row.noise_floor_db) if row.noise_floor_db is not None else None,
     }
+
+
+def _dedupe_latest_takes(takes: list[Any]) -> list[Any]:
+    """Keep only the latest accepted row per (kind, prompt_id) in ascending order."""
+    latest: dict[tuple[str, str], Any] = {}
+    for row in takes:
+        latest[(str(row.kind), str(row.prompt_id))] = row
+    return list(latest.values())
 
 
 @router.post("/train")
@@ -580,16 +635,17 @@ async def start_voice_training(
     takes_result = await db.execute(
         text(
             """
-            SELECT id, prompt_id, kind, r2_key, duration_s, rms_db, peak_db, noise_floor_db, accepted
+            SELECT id, prompt_id, kind, r2_key, duration_s, rms_db, peak_db,
+                   noise_floor_db, accepted, created_at
             FROM voice_takes
             WHERE persona_id = :persona_id
               AND accepted = true
-            ORDER BY created_at ASC
+            ORDER BY created_at ASC, id ASC
             """
         ),
         {"persona_id": persona.id},
     )
-    takes = takes_result.fetchall()
+    takes = _dedupe_latest_takes(list(takes_result.fetchall()))
 
     consent_takes = [t for t in takes if t.kind == "consent"]
     speech_takes = [t for t in takes if t.kind == "speech"]
@@ -647,9 +703,9 @@ async def start_voice_training(
         "persona_id": str(persona.id),
         "handle": req.handle,
         "version": next_version,
-        "consent_take": _serialize_take_for_job(consent_takes[-1]),
-        "speech_takes": [_serialize_take_for_job(t) for t in speech_takes],
-        "singing_takes": [_serialize_take_for_job(t) for t in singing_takes],
+        "consent_take": _serialize_take_for_job(consent_takes[-1], persona),
+        "speech_takes": [_serialize_take_for_job(t, persona) for t in speech_takes],
+        "singing_takes": [_serialize_take_for_job(t, persona) for t in singing_takes],
         "speech_duration_s": round(speech_duration_s, 2),
         "singing_duration_s": round(singing_duration_s, 2),
         "rvc_eligible": rvc_eligible,
