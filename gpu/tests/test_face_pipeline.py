@@ -270,9 +270,9 @@ def test_build_face_runs_splat_transform_only_when_over_6mb(tmp_path):
     )
     assert len(big_cmds) == 1
     assert big_cmds[0][0] == "splat-transform"
-    assert "-N" in big_cmds[0]
-    assert "-H" in big_cmds[0]
-    assert "-V" in big_cmds[0]
+    assert big_cmds[0][1].endswith("offset.ply")
+    assert big_cmds[0][2:-1] == ["-N", "-H", "1", "-V", "opacity,gte,0.05"]
+    assert big_cmds[0][-1].endswith("pruned_p1.ply")
     assert res_big["pruned"] is True
     assert res_big["raw_bytes"] > SIX_MIB
     assert res_big["bytes"] <= SIX_MIB
@@ -306,7 +306,14 @@ def test_build_face_runs_splat_transform_only_when_over_6mb(tmp_path):
             workdir=tmp_path / "work-over",
         )
     assert len(over_cmds) == 3
-    assert "-d" in over_cmds[-1]
+    assert [c[0] for c in over_cmds] == ["splat-transform"] * 3
+    assert all(c[1].endswith("offset.ply") for c in over_cmds)
+    assert [c[2:-1] for c in over_cmds] == [
+        ["-N", "-H", "1", "-V", "opacity,gte,0.05"],
+        ["-N", "-H", "0", "-V", "opacity,gte,0.10"],
+        ["-N", "-H", "0", "-V", "opacity,gte,0.15", "-d", "70%"],
+    ]
+    assert [Path(c[-1]).name for c in over_cmds] == ["pruned_p1.ply", "pruned_p2.ply", "pruned_p3.ply"]
     assert put_calls_over == []
     assert over_hooks[-1][0] == "https://api.example.test/internal/jobs/job-over/complete"
     assert over_hooks[-1][1]["status"] == "failed"
@@ -579,27 +586,75 @@ def test_missing_or_invalid_iris_and_preview_fail_with_webhook(tmp_path):
         assert hooks_bad_iris[-1]["status"] == "failed"
         assert hooks_bad_iris[-1]["error"] == "invalid_iris_occlusion"
 
-    # 3. Wrong preview dimensions (256x256 instead of 512x640) and non-WebP bytes
-    for idx, bad_prev in enumerate((_make_fake_webp(256, 256), b"not-a-webp")):
-        s3_bad_prev, _, puts_bad_prev = _make_fake_r2({("parame-private", photo_key): _make_fake_png()})
-        hooks_bad_prev: list[dict[str, Any]] = []
-        with pytest.raises(ValueError):
-            run_build_face_pipeline(
-                job_id=f"j-bad-prev-{idx}",
-                handle="harshal",
-                photo_key=photo_key,
-                version=1,
-                webhook_base_url="https://api.example.test",
-                r2=R2Client(client=s3_bad_prev),
-                photo_validator=_default_photo_validator,
-                lam_runner=_make_fake_lam_runner(preview_bytes=bad_prev),
-                webhook_fn=lambda _u, b: hooks_bad_prev.append(b),
-                weights_dir=weights_dir,
-                workdir=tmp_path / f"w-bad-prev-{idx}",
-            )
-        assert puts_bad_prev == []
-        assert hooks_bad_prev[-1]["status"] == "failed"
-        assert hooks_bad_prev[-1]["error"] == "invalid_preview"
+    # 3. Valid non-512x640 WebP preview IS routed through preview_renderer to resize cleanly.
+    s3_resize, store_resize, _ = _make_fake_r2({("parame-private", photo_key): _make_fake_png()})
+    resize_calls: list[tuple[Path, int, int]] = []
+
+    def _resize_preview(_zip: Path, src_img: Path, out_img: Path, w: int, h: int) -> None:
+        resize_calls.append((src_img, w, h))
+        out_img.write_bytes(_make_fake_webp(w, h))
+
+    res_resized = run_build_face_pipeline(
+        job_id="j-resize-prev",
+        handle="harshal",
+        photo_key=photo_key,
+        version=2,
+        webhook_base_url="https://api.example.test",
+        r2=R2Client(client=s3_resize),
+        photo_validator=_default_photo_validator,
+        lam_runner=_make_fake_lam_runner(preview_bytes=_make_fake_webp(256, 256)),
+        preview_renderer=_resize_preview,
+        webhook_fn=lambda _u, _b: None,
+        weights_dir=weights_dir,
+        workdir=tmp_path / "w-resize-prev",
+    )
+    assert len(resize_calls) == 1
+    assert resize_calls[0][1:] == (512, 640)
+    assert res_resized["preview_size"] == [512, 640]
+    assert ("parame-public", "avatars/harshal/v2/preview.webp") in store_resize
+
+    # 4. Renderer leaving wrong dimensions (256x256) and corrupt non-WebP bytes both fail loudly.
+    s3_still_wrong, _, puts_still_wrong = _make_fake_r2({("parame-private", photo_key): _make_fake_png()})
+    hooks_still_wrong: list[dict[str, Any]] = []
+    with pytest.raises(ValueError, match="512x640"):
+        run_build_face_pipeline(
+            job_id="j-bad-prev-dim",
+            handle="harshal",
+            photo_key=photo_key,
+            version=1,
+            webhook_base_url="https://api.example.test",
+            r2=R2Client(client=s3_still_wrong),
+            photo_validator=_default_photo_validator,
+            lam_runner=_make_fake_lam_runner(preview_bytes=_make_fake_webp(256, 256)),
+            preview_renderer=lambda _z, _s, out, _w, _h: out.write_bytes(_make_fake_webp(256, 256)),
+            webhook_fn=lambda _u, b: hooks_still_wrong.append(b),
+            weights_dir=weights_dir,
+            workdir=tmp_path / "w-bad-prev-dim",
+        )
+    assert puts_still_wrong == []
+    assert hooks_still_wrong[-1]["status"] == "failed"
+    assert hooks_still_wrong[-1]["error"] == "invalid_preview"
+
+    s3_corrupt, _, puts_corrupt = _make_fake_r2({("parame-private", photo_key): _make_fake_png()})
+    hooks_corrupt: list[dict[str, Any]] = []
+    with pytest.raises(ValueError):
+        run_build_face_pipeline(
+            job_id="j-bad-prev-corrupt",
+            handle="harshal",
+            photo_key=photo_key,
+            version=1,
+            webhook_base_url="https://api.example.test",
+            r2=R2Client(client=s3_corrupt),
+            photo_validator=_default_photo_validator,
+            lam_runner=_make_fake_lam_runner(preview_bytes=b"not-a-webp"),
+            preview_renderer=lambda *_args: pytest.fail("corrupt preview must fail before renderer"),
+            webhook_fn=lambda _u, b: hooks_corrupt.append(b),
+            weights_dir=weights_dir,
+            workdir=tmp_path / "w-bad-prev-corrupt",
+        )
+    assert puts_corrupt == []
+    assert hooks_corrupt[-1]["status"] == "failed"
+    assert hooks_corrupt[-1]["error"] == "invalid_preview"
 
 
 def test_lam_weights_sentinel_and_volume_commit(tmp_path):
@@ -655,7 +710,61 @@ def test_zip_slip_member_rejected(tmp_path):
         optimize_zip_if_oversized(evil_zip, tmp_path / "out.zip", max_bytes=10)
 
 
-def test_app_registration_and_pinned_upstream_metadata():
+def test_ensure_symlink_and_select_preview_candidate(tmp_path):
+    from gpu.build_face import ensure_symlink, select_preview_candidate
+
+    src_a = tmp_path / "src_a"
+    src_b = tmp_path / "src_b"
+    src_a.mkdir()
+    src_b.mkdir()
+    link = tmp_path / "lam" / "assets"
+
+    # 1. Missing source fails loudly
+    with pytest.raises(FileNotFoundError):
+        ensure_symlink(tmp_path / "missing", link)
+
+    # 2. Fresh symlink creation and idempotent valid re-check
+    ensure_symlink(src_a, link)
+    assert link.is_symlink() and link.resolve() == src_a.resolve()
+    ensure_symlink(src_a, link)
+    assert link.is_symlink() and link.resolve() == src_a.resolve()
+
+    # 3. Wrong-target symlink is replaced
+    ensure_symlink(src_b, link)
+    assert link.is_symlink() and link.resolve() == src_b.resolve()
+
+    # 4. Broken symlink is unlinked and relinked (no FileExistsError)
+    broken = tmp_path / "lam" / "broken_link"
+    broken.symlink_to(tmp_path / "does_not_exist")
+    ensure_symlink(src_a, broken)
+    assert broken.is_symlink() and broken.resolve() == src_a.resolve()
+
+    # 5. Real directory collision fails loudly instead of silently skipping or deleting
+    real_dir = tmp_path / "lam" / "real_assets"
+    real_dir.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="non-symlink"):
+        ensure_symlink(src_a, real_dir)
+
+    # 6. select_preview_candidate ignores nested textures/debug/non-canonical files
+    out_dir = tmp_path / "lam_out"
+    (out_dir / "textures").mkdir(parents=True)
+    (out_dir / "debug").mkdir(parents=True)
+    (out_dir / "textures" / "albedo.png").write_bytes(_make_fake_png())
+    (out_dir / "debug" / "preview.png").write_bytes(_make_fake_png())
+    (out_dir / "intermediate_001.png").write_bytes(_make_fake_png())
+    assert select_preview_candidate(out_dir) is None
+
+    (out_dir / "render.png").write_bytes(_make_fake_png())
+    assert select_preview_candidate(out_dir) == out_dir / "render.png"
+
+    (out_dir / "front.webp").write_bytes(_make_fake_webp(512, 640))
+    assert select_preview_candidate(out_dir) == out_dir / "front.webp"
+
+    (out_dir / "preview.png").write_bytes(_make_fake_png())
+    assert select_preview_candidate(out_dir) == out_dir / "preview.png"
+
+
+def test_app_registration_and_pinned_upstream_metadata(monkeypatch):
     from gpu import app as gpu_app
     from gpu.build_face import (
         BUILD_FACE_RESOURCE_CONFIG,
@@ -666,6 +775,8 @@ def test_app_registration_and_pinned_upstream_metadata():
         SPLAT_TRANSFORM_LICENSE,
         SPLAT_TRANSFORM_PACKAGE,
         SPLAT_TRANSFORM_VERSION,
+        build_face_image,
+        build_lam_export_script,
         register_build_face_fn,
     )
 
@@ -679,6 +790,14 @@ def test_app_registration_and_pinned_upstream_metadata():
     assert HEX40_RE.match(SPLAT_TRANSFORM_COMMIT_SHA)
     assert SPLAT_TRANSFORM_LICENSE == "MIT"
 
+    # Export wrapper must compile cleanly and reference OAC export steps (never fake iris JSON).
+    wrapper_src = build_lam_export_script()
+    compile(wrapper_src, "_export_lam_oac.py", "exec")
+    assert "generate_glb" in wrapper_src
+    assert "offset.ply" in wrapper_src
+    assert "head.zip" in wrapper_src
+    assert "iris_occlusion.json" not in wrapper_src
+
     third_party = (REPO_ROOT / "gpu" / "THIRD_PARTY.md").read_text(encoding="utf-8")
     assert "aigc3d/LAM" in third_party
     assert LAM_COMMIT_SHA in third_party
@@ -688,14 +807,16 @@ def test_app_registration_and_pinned_upstream_metadata():
     assert SPLAT_TRANSFORM_COMMIT_SHA in third_party
     assert "MIT" in third_party
 
-    # Verify lazy registration passes expected Modal decorator args without Modal SDK installed.
+    # Verify lazy registration + pinned Node 22 / CUDA 12.1 LAM / Blender / FBX guard.
     captured_decorator: dict[str, Any] = {}
+    captured_commands: list[str] = []
 
     class _FakeImage:
         def apt_install(self, *_args: Any) -> _FakeImage:
             return self
 
-        def run_commands(self, *_args: Any) -> _FakeImage:
+        def run_commands(self, *args: str) -> _FakeImage:
+            captured_commands.extend(args)
             return self
 
         def add_local_python_source(self, *_args: Any) -> _FakeImage:
@@ -712,6 +833,14 @@ def test_app_registration_and_pinned_upstream_metadata():
             captured_decorator.update(kwargs)
             return lambda fn: fn
 
+    # Fail loudly if proprietary FBX_SDK_WHEEL_URL is unset or insecure.
+    monkeypatch.delenv("FBX_SDK_WHEEL_URL", raising=False)
+    with pytest.raises(RuntimeError, match="FBX_SDK_WHEEL_URL"):
+        build_face_image(_FakeModal())
+    with pytest.raises(RuntimeError, match="FBX_SDK_WHEEL_URL"):
+        build_face_image(_FakeModal(), fbx_wheel_url="http://insecure.example.test/fbx.whl")
+
+    monkeypatch.setenv("FBX_SDK_WHEEL_URL", "https://example.test/fbx-2020.3.4-cp310.whl")
     fake_vol = object()
     fake_sec = object()
     fn = register_build_face_fn(_FakeApp(), _FakeModal(), fake_vol, fake_sec)
@@ -720,3 +849,14 @@ def test_app_registration_and_pinned_upstream_metadata():
     assert captured_decorator["timeout"] == 600
     assert captured_decorator["volumes"] == {"/weights": fake_vol}
     assert captured_decorator["secrets"] == [fake_sec]
+
+    joined_cmds = "\n".join(captured_commands)
+    assert "deb.nodesource.com/setup_22.x" in joined_cmds
+    assert f"{SPLAT_TRANSFORM_PACKAGE}@{SPLAT_TRANSFORM_VERSION}" in joined_cmds
+    assert "blender-4.0.2-linux-x64.tar.xz" in joined_cmds
+    assert "torch==2.3.0" in joined_cmds
+    assert "xformers==0.0.26.post1" in joined_cmds
+    assert "requirements.txt" in joined_cmds
+    assert "FaceBoxesV2/utils && sh make.sh" in joined_cmds
+    assert "/opt/lam_oac_template" in joined_cmds
+    assert "https://example.test/fbx-2020.3.4-cp310.whl" in joined_cmds

@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -50,8 +51,15 @@ LAM_ASSETS_SENTINEL = ".ready"
 LAM_MODEL_SENTINEL = "model.safetensors"
 LAM_ROOT_DIR = "/opt/lam"
 LAM_CONFIG_PATH = "configs/inference/lam-20k-8gpu.yaml"
+LAM_OAC_TEMPLATE_DIR = "/opt/lam_oac_template"
+LAM_BLENDER_BIN = "/usr/local/bin/blender"
+LAM_BLENDER_VERSION = "4.0.2"
+LAM_BLENDER_URL = f"https://download.blender.org/release/Blender4.0/blender-{LAM_BLENDER_VERSION}-linux-x64.tar.xz"
+LAM_SAMPLE_OAC_URL = "https://virutalbuy-public.oss-cn-hangzhou.aliyuncs.com/share/aigc3d/data/LAM/sample_oac.tar"
+NODE_MAJOR_VERSION = 22
 
-# Resolved via `npm view @playcanvas/splat-transform` and `git ls-remote` tag v3.13.1^{} on 2026-12-20.
+# Resolved via `npm view @playcanvas/splat-transform` (`engines: { node: '>=22.0.0' }`)
+# and `git ls-remote` tag v3.13.1^{} on 2026-12-20.
 SPLAT_TRANSFORM_PACKAGE = "@playcanvas/splat-transform"
 SPLAT_TRANSFORM_VERSION = "3.13.1"
 SPLAT_TRANSFORM_REPO_URL = "https://github.com/playcanvas/splat-transform.git"
@@ -84,6 +92,8 @@ _PRUNE_PASSES: tuple[tuple[str, ...], ...] = (
 )
 
 _PLY_VERTEX_RE = re.compile(rb"^element vertex (\d+)\r?$", re.MULTILINE)
+_PREVIEW_CANDIDATE_STEMS: tuple[str, ...] = ("preview", "front", "render")
+_PREVIEW_CANDIDATE_EXTS: tuple[str, ...] = (".webp", ".png", ".jpg", ".jpeg")
 
 PIPELINE_STAGES: tuple[str, ...] = (
     "downloading_photo",
@@ -262,7 +272,10 @@ def _default_runner(cmd: Sequence[str], cwd: Path | None = None) -> subprocess.C
 
 
 def _default_photo_validator(photo_path: Path, aligned_path: Path) -> dict[str, Any]:
-    """Validate resolution/EXIF orientation and export an aligned RGB PNG using Pillow."""
+    """Validate resolution/EXIF orientation, check frontal face via OpenCV if installed, and save PNG.
+
+    Note: `aigc3d/LAM`'s `FlameTrackingSingleImage` performs the final 68-keypoint FLAME alignment.
+    """
     from PIL import Image, ImageOps  # type: ignore[import-not-found]
 
     try:
@@ -273,13 +286,41 @@ def _default_photo_validator(photo_path: Path, aligned_path: Path) -> dict[str, 
                 raise PhotoValidationError(
                     f"Photo dimensions {width}x{height} are below minimum {MIN_FACE_SIDE_PX}px"
                 )
-            aligned_path.parent.mkdir(parents=True, exist_ok=True)
-            transposed.save(aligned_path, format="PNG")
-            return {"width": width, "height": height, "format": (img.format or "unknown").lower()}
+            src_format = (img.format or "unknown").lower()
     except PhotoValidationError:
         raise
     except Exception as exc:
         raise PhotoValidationError("Uploaded photo could not be decoded") from exc
+
+    face_detected: bool | None = None
+    try:
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        logger.warning("OpenCV not installed; skipping pre-LAM frontal face check")
+    else:
+        gray = cv2.cvtColor(np.asarray(transposed), cv2.COLOR_RGB2GRAY)
+        cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        )
+        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80))
+        if len(faces) == 0:
+            raise PhotoValidationError("No frontal face detected in uploaded photo")
+        face_detected = True
+        x, y, w, h = max(faces, key=lambda rect: int(rect[2]) * int(rect[3]))
+        cx, cy = x + (w / 2.0), y + (h / 2.0)
+        half = max(w, h) * 1.1
+        left = max(0, int(round(cx - half)))
+        top = max(0, int(round(cy - half)))
+        right = min(width, int(round(cx + half)))
+        bottom = min(height, int(round(cy + half)))
+        if min(right - left, bottom - top) >= MIN_FACE_SIDE_PX:
+            transposed = transposed.crop((left, top, right, bottom))
+            width, height = transposed.size
+
+    aligned_path.parent.mkdir(parents=True, exist_ok=True)
+    transposed.save(aligned_path, format="PNG")
+    return {"width": width, "height": height, "format": src_format, "face_detected": face_detected}
 
 
 def _default_weights_downloader(assets_dir: Path, model_dir: Path) -> None:
@@ -327,52 +368,234 @@ def ensure_lam_weights(
     return (assets_dir, model_dir)
 
 
+def ensure_symlink(src: Path, dst: Path) -> None:
+    """Ensure `dst` is a valid symlink pointing to `src`; fail loudly on real-path collisions."""
+    if not src.exists():
+        raise FileNotFoundError(f"Required asset source does not exist: {src}")
+    if dst.is_symlink():
+        if dst.resolve(strict=False) == src.resolve(strict=False) and dst.exists():
+            return
+        dst.unlink()
+    elif dst.exists():
+        raise RuntimeError(
+            f"Refusing to overwrite existing non-symlink path {dst} when linking to {src}"
+        )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.symlink_to(src)
+
+
+def select_preview_candidate(out_dir: Path) -> Path | None:
+    """Select only canonical top-level preview image files, ignoring nested textures/debug dirs."""
+    if not out_dir.exists():
+        return None
+    for stem in _PREVIEW_CANDIDATE_STEMS:
+        for ext in _PREVIEW_CANDIDATE_EXTS:
+            candidate = out_dir / f"{stem}{ext}"
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def build_lam_export_script() -> str:
+    """Return the headless Python export wrapper mirroring `aigc3d/LAM` `app_lam.py` OAC export.
+
+    Runs `FlameTrackingSingleImage` (with `detect_iris_landmarks=True`), `ModelLAM.infer_single_view`,
+    writes `offset.ply`, converts shaped FLAME mesh to `skin.glb` via Blender/FBX SDK, copies
+    `animation.glb` from `sample_oac`, packages `head.zip`, and saves the neutral first-frame
+    render as `preview.png`. Does NOT fabricate `iris_occlusion.json`; upstream `aigc3d/LAM` and
+    `aigc3d/LAM_WebRender` do not include an `iris_occlusion.json` exporter.
+    """
+    return """
+import os
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import torch
+from omegaconf import OmegaConf
+from PIL import Image
+from safetensors.torch import load_file
+
+from lam.models import ModelLAM
+from lam.runners.infer.head_utils import prepare_motion_seqs, preprocess_image
+from tools.flame_tracking_single_image import FlameTrackingSingleImage
+from tools.generateARKITGLBWithBlender import generate_glb
+
+config_path, model_dir, image_raw, out_dir_s, template_dir_s, blender_exec = sys.argv[1:7]
+out_dir = Path(out_dir_s)
+template_dir = Path(template_dir_s)
+out_dir.mkdir(parents=True, exist_ok=True)
+
+cfg_train = OmegaConf.load(config_path)
+cfg = OmegaConf.create({
+    "source_size": cfg_train.dataset.source_image_res,
+    "render_size": cfg_train.dataset.render_image.high,
+    "model_name": model_dir,
+})
+cfg.merge_with(cfg_train)
+
+model = ModelLAM(**cfg.model)
+ckpt = load_file(os.path.join(model_dir, "model.safetensors"), device="cpu")
+state_dict = model.state_dict()
+for k, v in ckpt.items():
+    if k in state_dict and state_dict[k].shape == v.shape:
+        state_dict[k].copy_(v)
+model.to("cuda").eval()
+
+tracking_root = out_dir / "tracking"
+flametracking = FlameTrackingSingleImage(
+    output_dir=str(tracking_root),
+    alignment_model_path="./model_zoo/flame_tracking_models/68_keypoints_model.pkl",
+    vgghead_model_path="./model_zoo/flame_tracking_models/vgghead/vgg_heads_l.trcd",
+    human_matting_path="./model_zoo/flame_tracking_models/matting/stylematte_synth.pt",
+    facebox_model_path="./model_zoo/flame_tracking_models/FaceBoxesV2.pth",
+    detect_iris_landmarks=True,
+    args=cfg,
+)
+assert flametracking.preprocess(image_raw) == 0, "flametracking preprocess failed"
+assert flametracking.optimize() == 0, "flametracking optimize failed"
+rc, tracking_export_dir = flametracking.export()
+assert rc == 0, "flametracking export failed"
+
+image_path = os.path.join(tracking_export_dir, "images/00000_00.png")
+mask_path = os.path.join(tracking_export_dir, "fg_masks/00000_00.png")
+image, _, _, shape_param = preprocess_image(
+    image_path,
+    mask_path=mask_path,
+    intr=None,
+    pad_ratio=0,
+    bg_color=1.0,
+    max_tgt_size=None,
+    aspect_standard=1.0,
+    enlarge_ratio=[1.0, 1.0],
+    render_tgt_size=cfg.source_size,
+    multiply=14,
+    need_mask=True,
+    get_shape_param=True,
+)
+
+motion_seqs_dir = os.environ.get(
+    "LAM_MOTION_SEQ_DIR",
+    "./assets/sample_motion/export/Look_In_My_Eyes/",
+)
+motion_seq = prepare_motion_seqs(
+    motion_seqs_dir,
+    None,
+    save_root=str(out_dir / "motion_tmp"),
+    fps=30,
+    bg_color=1.0,
+    aspect_standard=1.0,
+    enlarge_ratio=[1.0, 1.0],
+    render_image_res=cfg.render_size,
+    multiply=16,
+    need_mask=False,
+    vis_motion=False,
+    shape_param=shape_param,
+    test_sample=False,
+    cross_id=False,
+    src_driven=["src", "driven"],
+)
+motion_seq["flame_params"]["betas"] = shape_param.unsqueeze(0)
+
+with torch.no_grad():
+    res = model.infer_single_view(
+        image.unsqueeze(0).to("cuda", torch.float32),
+        None,
+        None,
+        render_c2ws=motion_seq["render_c2ws"].to("cuda"),
+        render_intrs=motion_seq["render_intrs"].to("cuda"),
+        render_bg_colors=motion_seq["render_bg_colors"].to("cuda"),
+        flame_params={k: v.to("cuda") for k, v in motion_seq["flame_params"].items()},
+    )
+
+oac_dir = out_dir / "oac"
+oac_dir.mkdir(parents=True, exist_ok=True)
+saved_head_path = model.renderer.flame_model.save_shaped_mesh(
+    shape_param.unsqueeze(0).cuda(),
+    fd=str(oac_dir),
+)
+res["cano_gs_lst"][0].save_ply(str(oac_dir / "offset.ply"), rgb2sh=False, offset2xyz=True)
+generate_glb(
+    input_mesh=Path(saved_head_path),
+    template_fbx=template_dir / "template_file.fbx",
+    output_glb=oac_dir / "skin.glb",
+    blender_exec=Path(blender_exec),
+)
+shutil.copy(src=str(template_dir / "animation.glb"), dst=str(oac_dir / "animation.glb"))
+os.remove(saved_head_path)
+
+zip_path = out_dir / "head.zip"
+with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for item in sorted(oac_dir.rglob("*")):
+        if item.is_file():
+            zf.write(item, arcname=str(item.relative_to(oac_dir)))
+
+if "comp_rgb" in res:
+    rgb = res["comp_rgb"].detach().cpu().numpy()
+    frame = (np.clip(rgb[0], 0.0, 1.0) * 255).astype(np.uint8)
+    Image.fromarray(frame).save(out_dir / "preview.png", format="PNG")
+""".lstrip()
+
+
 def _default_lam_runner(
     aligned_photo: Path,
     out_dir: Path,
     model_dir: Path,
     assets_dir: Path,
 ) -> dict[str, Path]:
-    """Run pinned `aigc3d/LAM` inference inside `/opt/lam` via subprocess."""
+    """Run pinned `aigc3d/LAM` OAC export wrapper inside `/opt/lam` via subprocess."""
     out_dir.mkdir(parents=True, exist_ok=True)
     lam_root = Path(LAM_ROOT_DIR)
-    env_assets = lam_root / "assets"
-    if assets_dir.exists() and not env_assets.exists():
-        env_assets.symlink_to(assets_dir)
+    # Extracted `LAM_assets.tar` / `thirdparty_models.tar` create `assets/` and/or `model_zoo/`
+    # under `assets_dir`; link whichever layout is present without silently skipping broken links.
+    nested_assets = assets_dir / "assets"
+    ensure_symlink(nested_assets if nested_assets.exists() else assets_dir, lam_root / "assets")
+    nested_model_zoo = assets_dir / "model_zoo"
+    if nested_model_zoo.exists():
+        ensure_symlink(nested_model_zoo, lam_root / "model_zoo")
+
+    wrapper_path = out_dir / "_export_lam_oac.py"
+    wrapper_path.write_text(build_lam_export_script(), encoding="utf-8")
 
     _default_runner(
         [
             "python",
-            "-m",
-            "lam.launch",
-            "infer.lam",
-            "--config",
+            str(wrapper_path),
             LAM_CONFIG_PATH,
-            f"model_name={model_dir}",
-            f"image_input={aligned_photo}",
-            "export_mesh=true",
-            "export_video=false",
-            "save_ply=true",
-            "save_img=true",
-            f"save_tmp_dump={out_dir}",
+            str(model_dir),
+            str(aligned_photo),
+            str(out_dir),
+            LAM_OAC_TEMPLATE_DIR,
+            LAM_BLENDER_BIN,
         ],
         cwd=lam_root,
     )
 
-    zips = sorted(out_dir.rglob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not zips:
-        raise RuntimeError("aigc3d/LAM finished without exporting a .zip archive")
-    artifacts: dict[str, Path] = {"zip_path": zips[0]}
+    zip_path = out_dir / "head.zip"
+    if not zip_path.exists():
+        raise RuntimeError("aigc3d/LAM OAC export wrapper finished without writing head.zip")
+
     iris_path = out_dir / "iris_occlusion.json"
+    iris_exporter = os.environ.get("LAM_IRIS_OCCLUSION_EXPORTER", "").strip()
+    if not iris_path.exists() and iris_exporter:
+        _default_runner(
+            [*shlex.split(iris_exporter), str(out_dir / "tracking"), str(iris_path)],
+            cwd=lam_root,
+        )
+    elif not iris_path.exists():
+        logger.warning(
+            "Upstream aigc3d/LAM and LAM_WebRender do not emit iris_occlusion.json; "
+            "configure LAM_IRIS_OCCLUSION_EXPORTER to generate it."
+        )
+
+    artifacts: dict[str, Path] = {"zip_path": zip_path}
     if iris_path.exists():
         artifacts["iris_path"] = iris_path
-    preview_candidates = sorted(
-        list(out_dir.rglob("*.webp")) + list(out_dir.rglob("*.png")),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if preview_candidates:
-        artifacts["preview_path"] = preview_candidates[0]
+    preview_candidate = select_preview_candidate(out_dir)
+    if preview_candidate is not None:
+        artifacts["preview_path"] = preview_candidate
     return artifacts
 
 
@@ -424,7 +647,8 @@ def optimize_zip_if_oversized(
         final_size = raw_bytes
         for pass_idx, flags in enumerate(_PRUNE_PASSES, start=1):
             pruned_ply = tmp_dir / f"pruned_p{pass_idx}.ply"
-            cmd = [SPLAT_TRANSFORM_BIN, *flags, str(src_ply), str(pruned_ply)]
+            # playcanvas/splat-transform CLI order: splat-transform input [ACTIONS] output
+            cmd = [SPLAT_TRANSFORM_BIN, str(src_ply), *flags, str(pruned_ply)]
             runner(cmd, None)
             if not pruned_ply.exists():
                 raise RuntimeError("splat-transform exited without writing pruned .ply output")
@@ -640,14 +864,20 @@ def run_build_face_pipeline(
         lam_preview_raw = lam_artifacts.get("preview_path")
         if lam_preview_raw is not None and Path(lam_preview_raw).exists():
             lam_preview_path = Path(lam_preview_raw)
-            lam_preview_fmt = detect_image_format(lam_preview_path.read_bytes())
+            with lam_preview_path.open("rb") as fh:
+                lam_preview_fmt = detect_image_format(fh.read(16))
             if lam_preview_fmt == "webp":
-                shutil.copy2(lam_preview_path, preview_out_path)
+                cur_w, cur_h = parse_webp_dimensions(lam_preview_path.read_bytes())
+                if (cur_w, cur_h) == (PREVIEW_WIDTH, PREVIEW_HEIGHT):
+                    shutil.copy2(lam_preview_path, preview_out_path)
+                else:
+                    render_preview(final_zip_path, lam_preview_path, preview_out_path, PREVIEW_WIDTH, PREVIEW_HEIGHT)
             elif lam_preview_fmt in ("png", "jpeg"):
                 render_preview(final_zip_path, lam_preview_path, preview_out_path, PREVIEW_WIDTH, PREVIEW_HEIGHT)
             else:
                 raise ValueError("LAM preview artifact is not a supported image format")
         else:
+            # Fallback to aligned portrait only when LAM did not emit a neutral studio render preview.
             render_preview(final_zip_path, aligned_photo_path, preview_out_path, PREVIEW_WIDTH, PREVIEW_HEIGHT)
 
         if not preview_out_path.exists():
@@ -725,28 +955,71 @@ def run_build_face_pipeline(
             shutil.rmtree(root_dir, ignore_errors=True)
 
 
-def build_face_image(modal_mod: Any):
-    """Build Modal L4 image with pinned `aigc3d/LAM` and `@playcanvas/splat-transform`."""
+def build_face_image(modal_mod: Any, *, fbx_wheel_url: str | None = None):
+    """Build Modal L4 image with Node 22+, `@playcanvas/splat-transform`, Blender, FBX SDK, and LAM.
+
+    Requires `FBX_SDK_WHEEL_URL` (env var or argument) pointing to an authorized Autodesk FBX SDK
+    `cp310` Linux wheel (see `aigc3d/LAM` `tools/AVATAR_EXPORT_GUIDE.md`); fails loudly at build
+    time if omitted because the proprietary wheel cannot be silently skipped.
+    """
+    resolved_fbx_wheel = (
+        fbx_wheel_url.strip()
+        if isinstance(fbx_wheel_url, str) and fbx_wheel_url.strip()
+        else os.environ.get("FBX_SDK_WHEEL_URL", "").strip()
+    )
+    if not resolved_fbx_wheel or not resolved_fbx_wheel.startswith("https://"):
+        raise RuntimeError(
+            "FBX_SDK_WHEEL_URL must be set to an authorized https:// Autodesk FBX SDK cp310 wheel URL "
+            "(see aigc3d/LAM tools/AVATAR_EXPORT_GUIDE.md and gpu/THIRD_PARTY.md)."
+        )
+
     return (
         modal_mod.Image.debian_slim(python_version="3.10")
         .apt_install(
             "git",
             "ffmpeg",
-            "nodejs",
-            "npm",
+            "build-essential",
+            "cmake",
+            "ninja-build",
+            "xz-utils",
             "libgl1",
             "libglib2.0-0",
+            "libx11-6",
+            "libxrender1",
+            "libxkbcommon0",
+            "libxi6",
+            "libsm6",
+            "libxext6",
+            "libgomp1",
             "wget",
             "curl",
+            "ca-certificates",
+            "gnupg",
             "unzip",
             "zip",
             "tar",
         )
         .run_commands(
+            # @playcanvas/splat-transform@3.13.1 requires engines.node >= 22.0.0.
+            f"curl -fsSL https://deb.nodesource.com/setup_{NODE_MAJOR_VERSION}.x | bash -",
+            "apt-get install -y --no-install-recommends nodejs",
+            f"node -e \"if (Number(process.versions.node.split('.')[0]) < {NODE_MAJOR_VERSION}) process.exit(1)\"",
             f"npm install -g {SPLAT_TRANSFORM_PACKAGE}@{SPLAT_TRANSFORM_VERSION}",
+            # Blender >= 4.0.0 headless binary for LAM GLB export (tools/AVATAR_EXPORT_GUIDE.md).
+            f"wget -q {LAM_BLENDER_URL} -O /tmp/blender.tar.xz",
+            f"mkdir -p /opt/blender && tar -xf /tmp/blender.tar.xz --strip-components=1 -C /opt/blender && rm /tmp/blender.tar.xz",
+            f"ln -sf /opt/blender/blender {LAM_BLENDER_BIN}",
+            # OpenAvatarChat template assets kept outside /opt/lam/assets so volume symlink stays clean.
+            f"wget -q {LAM_SAMPLE_OAC_URL} -O /tmp/sample_oac.tar",
+            f"mkdir -p {LAM_OAC_TEMPLATE_DIR} && tar -xf /tmp/sample_oac.tar --strip-components=1 -C {LAM_OAC_TEMPLATE_DIR} && rm /tmp/sample_oac.tar",
+            # Pinned Apache-2.0 aigc3d/LAM + scripts/install/install_cu121.sh dependencies.
             f"git clone {LAM_REPO_URL} {LAM_ROOT_DIR}",
             f"git -C {LAM_ROOT_DIR} checkout {LAM_COMMIT_SHA}",
-            "pip install --no-cache-dir boto3 httpx huggingface_hub Pillow",
+            "pip install --no-cache-dir torch==2.3.0 torchvision==0.18.0 torchaudio==2.3.0 --index-url https://download.pytorch.org/whl/cu121",
+            "pip install --no-cache-dir -U xformers==0.0.26.post1 --index-url https://download.pytorch.org/whl/cu121",
+            f"pip install --no-cache-dir -r {LAM_ROOT_DIR}/requirements.txt",
+            f"cd {LAM_ROOT_DIR}/external/landmark_detection/FaceBoxesV2/utils && sh make.sh",
+            f"pip install --no-cache-dir {shlex.quote(resolved_fbx_wheel)} patool boto3 httpx Pillow",
         )
         .add_local_python_source("gpu")
     )

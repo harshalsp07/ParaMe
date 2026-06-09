@@ -53,12 +53,12 @@ commercial deployment.
 - **Model weights:** `3DAIGC/LAM-20K` (`model.safetensors`) + `3DAIGC/LAM-assets` (cached on Modal Volume `parame-weights`)
 - **License:** **Apache-2.0** (verified in upstream `LICENSE` at pinned SHA)
 - **Service module:** `gpu/build_face.py` (`build_face` Modal function: `gpu="L4", timeout=600`)
-- **Integration boundary:** Invoked headless via subprocess (`python -m lam.launch infer.lam`) so exported native `.zip` assets plug directly into `aigc3d/LAM_WebRender` (`gaussian-splat-renderer-for-lam`).
+- **Integration boundary:** Invoked headless via an OAC export wrapper mirroring `app_lam.py` (`FlameTrackingSingleImage` -> `ModelLAM.infer_single_view` -> `offset.ply` + Blender `4.0.2` / FBX SDK `skin.glb` + `animation.glb` -> `head.zip` + `preview.png`). `FBX_SDK_WHEEL_URL` must be supplied explicitly for the proprietary Autodesk FBX SDK `cp310` wheel; upstream `aigc3d/LAM` and `aigc3d/LAM_WebRender` do not emit `iris_occlusion.json` (configure `LAM_IRIS_OCCLUSION_EXPORTER` when deploying).
 
 ## 7. `@playcanvas/splat-transform` (Gaussian Splat Pruning CLI)
 
 - **Repository:** `https://github.com/playcanvas/splat-transform.git`
-- **npm package / version:** `@playcanvas/splat-transform@3.13.1` (resolved via `npm view` on **2026-12-20**)
+- **npm package / version:** `@playcanvas/splat-transform@3.13.1` (resolved via `npm view` on **2026-12-20**; requires `node >= 22.0.0`)
 - **Pinned tag commit SHA (`v3.13.1^{}`):** `6a750f9a468ec3560a86a37d137d4132f6167938` (resolved via `git ls-remote` on **2026-12-20**)
 - **License:** **MIT** (verified via `npm view @playcanvas/splat-transform license`)
-- **Service module:** `gpu/build_face.py` (invoked solely via subprocess CLI `splat-transform` when exported `head.zip` strictly exceeds 6 MiB).
+- **Service module:** `gpu/build_face.py` (invoked solely via subprocess CLI `splat-transform <input.ply> [ACTIONS] <output.ply>` when exported `head.zip` strictly exceeds 6 MiB).
