@@ -45,3 +45,20 @@ commercial deployment.
 ## 5. `OHF-Voice/piper1-gpl` Training Isolation Note
 
 - In `gpu/train_voice.py`, `OHF-Voice/piper1-gpl` (`cb32f9bd2cbb308aa01bb2c5503190654d22641d`, **GPL-3.0-or-later**) is installed into an isolated virtualenv (`/opt/piper-venv`) and invoked solely via subprocess CLI (`piper.train fit` and `piper.train.export_onnx`). It is never imported in-process by `gpu/train_voice.py`, `backend/`, `frontend/`, or `agent/`.
+
+## 6. `aigc3d/LAM` (One-Shot 3D Gaussian Head Builder)
+
+- **Repository:** `https://github.com/aigc3d/LAM.git`
+- **Pinned commit SHA:** `339573649dd93df4cba8093a964e85a80d1b61f3` (resolved via `git ls-remote` on **2026-12-20**)
+- **Model weights:** `3DAIGC/LAM-20K` (`model.safetensors`) + `3DAIGC/LAM-assets` (cached on Modal Volume `parame-weights`)
+- **License:** **Apache-2.0** (verified in upstream `LICENSE` at pinned SHA)
+- **Service module:** `gpu/build_face.py` (`build_face` Modal function: `gpu="L4", timeout=600`)
+- **Integration boundary:** Invoked headless via subprocess (`python -m lam.launch infer.lam`) so exported native `.zip` assets plug directly into `aigc3d/LAM_WebRender` (`gaussian-splat-renderer-for-lam`).
+
+## 7. `@playcanvas/splat-transform` (Gaussian Splat Pruning CLI)
+
+- **Repository:** `https://github.com/playcanvas/splat-transform.git`
+- **npm package / version:** `@playcanvas/splat-transform@3.13.1` (resolved via `npm view` on **2026-12-20**)
+- **Pinned tag commit SHA (`v3.13.1^{}`):** `6a750f9a468ec3560a86a37d137d4132f6167938` (resolved via `git ls-remote` on **2026-12-20**)
+- **License:** **MIT** (verified via `npm view @playcanvas/splat-transform license`)
+- **Service module:** `gpu/build_face.py` (invoked solely via subprocess CLI `splat-transform` when exported `head.zip` strictly exceeds 6 MiB).
