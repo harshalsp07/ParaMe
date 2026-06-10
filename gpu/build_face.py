@@ -829,12 +829,11 @@ def run_build_face_pipeline(
         if not raw_zip_path.exists():
             raise FileNotFoundError(f"Missing LAM output zip at {raw_zip_path}")
 
+        iris_bytes: bytes | None = None
         iris_path_raw = lam_artifacts.get("iris_path")
-        if iris_path_raw is None or not Path(iris_path_raw).exists():
-            failure_code = "missing_iris_occlusion"
-            raise FileNotFoundError("LAM output is missing iris_occlusion.json")
-        failure_code = "invalid_iris_occlusion"
-        iris_bytes = validate_iris_occlusion(Path(iris_path_raw))
+        if iris_path_raw is not None and Path(iris_path_raw).exists():
+            failure_code = "invalid_iris_occlusion"
+            iris_bytes = validate_iris_occlusion(Path(iris_path_raw))
 
         # 4. Run @playcanvas/splat-transform ONLY when exported zip > 6 MiB
         _report_stage("optimizing_splats")
@@ -899,13 +898,16 @@ def run_build_face_pipeline(
             content_type="application/zip",
             cache_control=IMMUTABLE_CACHE_CONTROL,
         )
-        storage.put_bytes(
-            storage.public_bucket,
-            iris_key,
-            iris_bytes,
-            content_type="application/json",
-            cache_control=IMMUTABLE_CACHE_CONTROL,
-        )
+        uploaded_iris_key: str | None = None
+        if iris_bytes is not None:
+            storage.put_bytes(
+                storage.public_bucket,
+                iris_key,
+                iris_bytes,
+                content_type="application/json",
+                cache_control=IMMUTABLE_CACHE_CONTROL,
+            )
+            uploaded_iris_key = iris_key
         storage.put_bytes(
             storage.public_bucket,
             preview_key,
@@ -921,7 +923,7 @@ def run_build_face_pipeline(
             "version": clean_version,
             "kind": "splat",
             "r2_key": head_zip_key,
-            "iris_key": iris_key,
+            "iris_key": uploaded_iris_key,
             "preview_key": preview_key,
             "n_splats": n_splats,
             "bytes": opt_stats["bytes"],
@@ -958,20 +960,25 @@ def run_build_face_pipeline(
 def build_face_image(modal_mod: Any, *, fbx_wheel_url: str | None = None):
     """Build Modal L4 image with Node 22+, `@playcanvas/splat-transform`, Blender, FBX SDK, and LAM.
 
-    Requires `FBX_SDK_WHEEL_URL` (env var or argument) pointing to an authorized Autodesk FBX SDK
-    `cp310` Linux wheel (see `aigc3d/LAM` `tools/AVATAR_EXPORT_GUIDE.md`); fails loudly at build
-    time if omitted because the proprietary wheel cannot be silently skipped.
+    Import-safe when `FBX_SDK_WHEEL_URL` is unset or non-HTTPS: defers validation into the image
+    build `run_commands` shell guard so `gpu.app` and sibling Modal services still import cleanly,
+    while the `build_face` image build itself fails loudly with an actionable error.
     """
     resolved_fbx_wheel = (
         fbx_wheel_url.strip()
         if isinstance(fbx_wheel_url, str) and fbx_wheel_url.strip()
         else os.environ.get("FBX_SDK_WHEEL_URL", "").strip()
     )
-    if not resolved_fbx_wheel or not resolved_fbx_wheel.startswith("https://"):
-        raise RuntimeError(
-            "FBX_SDK_WHEEL_URL must be set to an authorized https:// Autodesk FBX SDK cp310 wheel URL "
-            "(see aigc3d/LAM tools/AVATAR_EXPORT_GUIDE.md and gpu/THIRD_PARTY.md)."
-        )
+    quoted_fbx_wheel = shlex.quote(resolved_fbx_wheel)
+    fbx_install_cmd = (
+        f"FBX_URL={quoted_fbx_wheel}; "
+        'if [ -z "$FBX_URL" ] || [ "${FBX_URL#https://}" = "$FBX_URL" ]; then '
+        'echo "ERROR: FBX_SDK_WHEEL_URL must be set to an authorized https:// Autodesk FBX SDK cp310 wheel URL '
+        '(see aigc3d/LAM tools/AVATAR_EXPORT_GUIDE.md and gpu/THIRD_PARTY.md)." >&2; '
+        "exit 1; "
+        "fi; "
+        'pip install --no-cache-dir "$FBX_URL" patool boto3 httpx Pillow'
+    )
 
     return (
         modal_mod.Image.debian_slim(python_version="3.10")
@@ -1019,7 +1026,7 @@ def build_face_image(modal_mod: Any, *, fbx_wheel_url: str | None = None):
             "pip install --no-cache-dir -U xformers==0.0.26.post1 --index-url https://download.pytorch.org/whl/cu121",
             f"pip install --no-cache-dir -r {LAM_ROOT_DIR}/requirements.txt",
             f"cd {LAM_ROOT_DIR}/external/landmark_detection/FaceBoxesV2/utils && sh make.sh",
-            f"pip install --no-cache-dir {shlex.quote(resolved_fbx_wheel)} patool boto3 httpx Pillow",
+            fbx_install_cmd,
         )
         .add_local_python_source("gpu")
     )

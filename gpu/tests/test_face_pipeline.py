@@ -543,26 +543,30 @@ def test_missing_or_invalid_iris_and_preview_fail_with_webhook(tmp_path):
     photo_key = "avatars/harshal/uploads/front.png"
     weights_dir = _ready_weights(tmp_path)
 
-    # 1. Missing iris_occlusion.json
+    # 1. Missing iris_occlusion.json is optional: succeeds with iris_key=None and skips R2 upload.
     s3_no_iris, _, puts_no_iris = _make_fake_r2({("parame-private", photo_key): _make_fake_png()})
     hooks_no_iris: list[dict[str, Any]] = []
-    with pytest.raises(FileNotFoundError, match="iris_occlusion"):
-        run_build_face_pipeline(
-            job_id="j-no-iris",
-            handle="harshal",
-            photo_key=photo_key,
-            version=1,
-            webhook_base_url="https://api.example.test",
-            r2=R2Client(client=s3_no_iris),
-            photo_validator=_default_photo_validator,
-            lam_runner=_make_fake_lam_runner(write_iris=False),
-            webhook_fn=lambda _u, b: hooks_no_iris.append(b),
-            weights_dir=weights_dir,
-            workdir=tmp_path / "w-no-iris",
-        )
-    assert puts_no_iris == []
-    assert hooks_no_iris[-1]["status"] == "failed"
-    assert hooks_no_iris[-1]["error"] == "missing_iris_occlusion"
+    res_no_iris = run_build_face_pipeline(
+        job_id="j-no-iris",
+        handle="harshal",
+        photo_key=photo_key,
+        version=1,
+        webhook_base_url="https://api.example.test",
+        r2=R2Client(client=s3_no_iris),
+        photo_validator=_default_photo_validator,
+        lam_runner=_make_fake_lam_runner(write_iris=False),
+        webhook_fn=lambda _u, b: hooks_no_iris.append(b),
+        weights_dir=weights_dir,
+        workdir=tmp_path / "w-no-iris",
+    )
+    uploaded_keys = {call["Key"] for call in puts_no_iris}
+    assert uploaded_keys == {
+        "avatars/harshal/v1/head.zip",
+        "avatars/harshal/v1/preview.webp",
+    }
+    assert res_no_iris["iris_key"] is None
+    assert hooks_no_iris[-1]["status"] == "completed"
+    assert hooks_no_iris[-1]["result"]["iris_key"] is None
 
     # 2. Invalid iris_occlusion.json (NaN / empty dict)
     for idx, bad_json in enumerate(('{"left_eye": NaN}', "{}")):
@@ -833,16 +837,29 @@ def test_app_registration_and_pinned_upstream_metadata(monkeypatch):
             captured_decorator.update(kwargs)
             return lambda fn: fn
 
-    # Fail loudly if proprietary FBX_SDK_WHEEL_URL is unset or insecure.
-    monkeypatch.delenv("FBX_SDK_WHEEL_URL", raising=False)
-    with pytest.raises(RuntimeError, match="FBX_SDK_WHEEL_URL"):
-        build_face_image(_FakeModal())
-    with pytest.raises(RuntimeError, match="FBX_SDK_WHEEL_URL"):
-        build_face_image(_FakeModal(), fbx_wheel_url="http://insecure.example.test/fbx.whl")
+    import subprocess
 
-    monkeypatch.setenv("FBX_SDK_WHEEL_URL", "https://example.test/fbx-2020.3.4-cp310.whl")
+    # Import/registration safety: unset or non-HTTPS FBX_SDK_WHEEL_URL must NOT crash registration,
+    # while the generated image-build shell command MUST fail loudly with an actionable error.
     fake_vol = object()
     fake_sec = object()
+    monkeypatch.delenv("FBX_SDK_WHEEL_URL", raising=False)
+    fn_unset = register_build_face_fn(_FakeApp(), _FakeModal(), fake_vol, fake_sec)
+    assert callable(fn_unset)
+    unset_fbx_cmd = captured_commands[-1]
+    unset_proc = subprocess.run(["sh", "-c", unset_fbx_cmd], capture_output=True, text=True, check=False)
+    assert unset_proc.returncode != 0
+    assert "FBX_SDK_WHEEL_URL" in unset_proc.stderr
+
+    captured_commands.clear()
+    build_face_image(_FakeModal(), fbx_wheel_url="http://insecure.example.test/fbx.whl")
+    http_fbx_cmd = captured_commands[-1]
+    http_proc = subprocess.run(["sh", "-c", http_fbx_cmd], capture_output=True, text=True, check=False)
+    assert http_proc.returncode != 0
+    assert "FBX_SDK_WHEEL_URL" in http_proc.stderr
+
+    captured_commands.clear()
+    monkeypatch.setenv("FBX_SDK_WHEEL_URL", "https://example.test/fbx-2020.3.4-cp310.whl")
     fn = register_build_face_fn(_FakeApp(), _FakeModal(), fake_vol, fake_sec)
     assert callable(fn)
     assert captured_decorator["gpu"] == "L4"
