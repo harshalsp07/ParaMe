@@ -62,3 +62,43 @@ commercial deployment.
 - **Pinned tag commit SHA (`v3.13.1^{}`):** `6a750f9a468ec3560a86a37d137d4132f6167938` (resolved via `git ls-remote` on **2026-12-20**)
 - **License:** **MIT** (verified via `npm view @playcanvas/splat-transform license`)
 - **Service module:** `gpu/build_face.py` (invoked solely via subprocess CLI `splat-transform <input.ply> [ACTIONS] <output.ply>` when exported `head.zip` strictly exceeds 6 MiB).
+
+## 8. `ACE-Music/ACE-Step-1.5` (Song Composition)
+
+- **Repository:** `https://github.com/ACE-Music/ACE-Step-1.5.git`
+- **Pinned commit SHA:** `2e59c9d00d62c86ddb3d3b779203a20663f001f7` (resolved via `git ls-remote` on **2026-12-20**)
+- **License:** **MIT** (verified in upstream `LICENSE` at pinned SHA)
+- **Service module:** `gpu/sing.py` (`sing` Modal function: `gpu="L4", timeout=600`; duration clamped `20..90` s, resampled to 48 kHz stereo `raw_song.wav`).
+
+## 9. `facebookresearch/demucs` (Vocal / Accompaniment Stem Separation)
+
+- **Repository:** `https://github.com/facebookresearch/demucs.git`
+- **Pinned commit SHA:** `e976d93ecc3865e5757426930257e200846a520a` (resolved via `git ls-remote` on **2026-12-20**)
+- **License:** **MIT** (verified in upstream `LICENSE` at pinned SHA)
+- **Service module:** `gpu/sing.py` (invoked via subprocess CLI `demucs -n htdemucs --two-stems=vocals`).
+
+## 10. `Plachtaa/seed-vc` (Zero-Shot Singing Voice Conversion Fallback)
+
+- **Repository:** `https://github.com/Plachtaa/seed-vc.git` (archived late 2025)
+- **Pinned commit SHA:** `51383efd921027683c89e5348211d93ff12ac2a8` (resolved via `git ls-remote` on **2026-12-20**)
+- **License:** **GPL-3.0** (verified in upstream `LICENSE` at pinned SHA)
+- **Service module:** `gpu/sing.py` (fallback only when `rvc_key` is absent or missing in R2 while `seed_vc_ref_key` is available; primary converter reuses MIT `IAHispano/Applio` at pinned SHA `f6d1a022940899db60174b05acac7970300cfdee` via headless `infer` CLI).
+- **Isolation boundary:**
+  - Installed into an isolated virtualenv (`/opt/seed-vc-venv`) and invoked solely as a subprocess (`inference.py --f0-condition true --auto-f0-adjust true`).
+  - Never imported in-process by `gpu/sing.py`, `backend/`, `frontend/`, or `agent/`.
+
+## 11. `aigc3d/LAM_Audio2Expression` (Neural Audio-to-ARKit-52 Facial Animation)
+
+- **Repository:** `https://github.com/aigc3d/LAM_Audio2Expression.git`
+- **Pinned commit SHA:** `02a703c3ea7d8e360eb43098eca85ee98a083529` (resolved via `git ls-remote` on **2026-12-20**)
+- **Model weights:** `3DAIGC/LAM_audio2exp` (`lam_audio2exp_streaming.tar`, cached on Modal Volume `parame-weights` or default path)
+- **License:** **Apache-2.0** (verified in upstream `LICENSE` at pinned SHA)
+- **Service module:** `gpu/sing.py` (invoked headless via `inference.py`; output remapped and quantized to compact 30 fps ARKit-52 `expressions.json` compatible with `twin-core::ExpressionTimeline`).
+
+## 12. `SYSTRAN/faster-whisper` (Lyric Word Alignment)
+
+- **Repository:** `https://github.com/SYSTRAN/faster-whisper.git`
+- **Pinned commit SHA:** `a2c9cae2717c23cc62daf01c0975b9b8e4ce4445` (resolved via `git ls-remote` on **2026-12-20**)
+- **Model:** `small` (word timestamps enabled)
+- **License:** **MIT** (verified in upstream `LICENSE` at pinned SHA)
+- **Service module:** `gpu/sing.py` (lazily imported in `aligning` stage to align word timestamps back onto original lyrics lines).
