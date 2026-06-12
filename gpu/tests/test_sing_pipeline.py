@@ -82,12 +82,17 @@ def _make_fake_r2(objects: dict[tuple[str, str], bytes] | None = None):
     return _FakeS3(), store, put_calls
 
 
-def _make_fake_runner(recorded_cmds: list[list[str]]):
+def _make_fake_runner(
+    recorded_cmds: list[list[str]],
+    recorded_cwds: list[Path | None] | None = None,
+):
     """Simulate demucs, Applio, seed-vc, and ffmpeg subprocesses writing valid non-empty outputs."""
 
-    def _run(cmd: Any, _cwd: Path | None = None) -> None:
+    def _run(cmd: Any, cwd: Path | None = None) -> None:
         args = [str(part) for part in cmd]
         recorded_cmds.append(args)
+        if recorded_cwds is not None:
+            recorded_cwds.append(cwd)
         exe = args[0]
 
         if exe == "demucs":
@@ -237,6 +242,7 @@ def test_prefers_applio_rvc_falls_back_to_seed_vc(tmp_path):
         }
     )
     cmds_rvc: list[list[str]] = []
+    cwds_rvc: list[Path | None] = []
     composer, _ = _make_fake_composer()
     res_rvc = run_sing_pipeline(
         job_id="job-rvc",
@@ -249,7 +255,7 @@ def test_prefers_applio_rvc_falls_back_to_seed_vc(tmp_path):
         seed_vc_ref_key=seed_key,
         r2=R2Client(client=s3_rvc),
         composer=composer,
-        runner=_make_fake_runner(cmds_rvc),
+        runner=_make_fake_runner(cmds_rvc, cwds_rvc),
         expression_runner=_make_fake_expressions(),
         word_transcriber=lambda _wav: _default_words(),
         f0_estimator=lambda path: 260.0 if "vocals" in path.name else 130.0,
@@ -258,12 +264,96 @@ def test_prefers_applio_rvc_falls_back_to_seed_vc(tmp_path):
     )
     assert res_rvc["converter_used"] == "applio_rvc"
     assert res_rvc["pitch_shift_semitones"] == -12
-    applio_cmds = [c for c in cmds_rvc if len(c) >= 3 and c[1].endswith("/core.py") and c[2] == "infer"]
-    assert len(applio_cmds) == 1
-    assert "--f0-method" in applio_cmds[0] and applio_cmds[0][applio_cmds[0].index("--f0-method") + 1] == "rmvpe"
-    assert "--pitch" in applio_cmds[0] and applio_cmds[0][applio_cmds[0].index("--pitch") + 1] == "-12"
-    assert "--index-path" in applio_cmds[0] and applio_cmds[0][applio_cmds[0].index("--index-path") + 1].endswith("added.index")
+    applio_pairs = [
+        (c, cwd)
+        for c, cwd in zip(cmds_rvc, cwds_rvc)
+        if len(c) >= 3 and c[1].endswith("/core.py") and c[2] == "infer"
+    ]
+    assert len(applio_pairs) == 1
+    applio_cmd, applio_cwd = applio_pairs[0]
+    assert applio_cwd == Path("/opt/applio")
+    assert "--f0-method" in applio_cmd and applio_cmd[applio_cmd.index("--f0-method") + 1] == "rmvpe"
+    assert "--pitch" in applio_cmd and applio_cmd[applio_cmd.index("--pitch") + 1] == "-12"
+    assert "--index-path" in applio_cmd and applio_cmd[applio_cmd.index("--index-path") + 1].endswith("added.index")
     assert not any("seed-vc" in part for c in cmds_rvc for part in c)
+
+    # 1b. RVC-only (seed_vc_ref_key=None, no added.index) with explicit target_median_f0_hz
+    s3_rvc_only, _, _ = _make_fake_r2({("parame-private", rvc_key): b"fake-pth"})
+    cmds_rvc_only: list[list[str]] = []
+    cwds_rvc_only: list[Path | None] = []
+    res_rvc_only = run_sing_pipeline(
+        job_id="job-rvc-only",
+        song_id="song-rvc-only",
+        handle="harshal",
+        lyrics="We rise tonight",
+        style_tags="rock",
+        duration_s=45,
+        rvc_key=rvc_key,
+        seed_vc_ref_key=None,
+        target_median_f0_hz=130.0,
+        r2=R2Client(client=s3_rvc_only),
+        composer=composer,
+        runner=_make_fake_runner(cmds_rvc_only, cwds_rvc_only),
+        expression_runner=_make_fake_expressions(),
+        word_transcriber=lambda _wav: _default_words(),
+        f0_estimator=lambda path: 260.0 if "vocals" in path.name else pytest.fail("unexpected ref probe"),
+        webhook_fn=lambda _url, _body: None,
+        workdir=tmp_path / "work-rvc-only",
+    )
+    assert res_rvc_only["converter_used"] == "applio_rvc"
+    assert res_rvc_only["pitch_shift_semitones"] == -12
+    only_pairs = [
+        (c, cwd)
+        for c, cwd in zip(cmds_rvc_only, cwds_rvc_only)
+        if len(c) >= 3 and c[1].endswith("/core.py") and c[2] == "infer"
+    ]
+    assert only_pairs[0][1] == Path("/opt/applio")
+    assert only_pairs[0][0][only_pairs[0][0].index("--index-path") + 1] == ""
+
+    # 1c. RVC-only without target_median_f0_hz probes voice/{handle}/refs/ref_1.wav fallback
+    ref1_key = "voice/harshal/refs/ref_1.wav"
+    s3_probe, _, _ = _make_fake_r2(
+        {
+            ("parame-private", rvc_key): b"fake-pth",
+            ("parame-private", ref1_key): b"fake-ref-1",
+        }
+    )
+    cmds_probe: list[list[str]] = []
+    res_probe = run_sing_pipeline(
+        job_id="job-rvc-probe",
+        song_id="song-rvc-probe",
+        handle="harshal",
+        lyrics="We rise tonight",
+        style_tags="rock",
+        duration_s=45,
+        rvc_key=rvc_key,
+        seed_vc_ref_key=None,
+        r2=R2Client(client=s3_probe),
+        composer=composer,
+        runner=_make_fake_runner(cmds_probe),
+        expression_runner=_make_fake_expressions(),
+        word_transcriber=lambda _wav: _default_words(),
+        f0_estimator=lambda path: 110.0 if "vocals" in path.name else 220.0,
+        webhook_fn=lambda _url, _body: None,
+        workdir=tmp_path / "work-rvc-probe",
+    )
+    assert res_probe["converter_used"] == "applio_rvc"
+    assert res_probe["pitch_shift_semitones"] == 12
+
+    for bad_f0 in (True, False, 0, -110.0, float("nan"), float("inf"), "130"):
+        with pytest.raises(ValueError, match="target_median_f0_hz"):
+            run_sing_pipeline(
+                job_id="job-bad-f0",
+                song_id="song-bad-f0",
+                handle="harshal",
+                lyrics="We rise tonight",
+                style_tags="rock",
+                duration_s=30,
+                rvc_key=rvc_key,
+                seed_vc_ref_key=None,
+                target_median_f0_hz=bad_f0,  # type: ignore[arg-type]
+                r2=R2Client(client=s3_rvc_only),
+            )
 
     # 2. rvc_key is None -> isolated seed-vc subprocess with f0-condition
     s3_seed, _, _ = _make_fake_r2({("parame-private", seed_key): b"fake-seed-ref"})
@@ -590,8 +680,16 @@ def test_upload_headers_and_opus_encoding_commands(tmp_path):
     mix_cmd = next(c for c in ffmpeg_cmds if c[-1].endswith("mix.opus"))
     vocals_cmd = next(c for c in ffmpeg_cmds if c[-1].endswith("vocals.opus"))
     assert "128k" in mix_cmd and mix_cmd[mix_cmd.index("-ac") + 1] == "2"
-    assert "loudnorm=I=-14" in mix_cmd[mix_cmd.index("-filter_complex") + 1]
-    assert "acompressor=" in mix_cmd[mix_cmd.index("-filter_complex") + 1]
+    mix_filter = mix_cmd[mix_cmd.index("-filter_complex") + 1]
+    vox_branch, inst_branch = mix_filter.split("[vox];", 1)
+    assert "aresample=48000,aformat=channel_layouts=stereo" in vox_branch
+    assert "asetpts=PTS-STARTPTS" in vox_branch
+    assert "acompressor=" in vox_branch
+    inst_part = inst_branch.split("[inst];", 1)[0]
+    assert "aresample=48000,aformat=channel_layouts=stereo" in inst_part
+    assert "asetpts=PTS-STARTPTS" in inst_part
+    assert "amix=inputs=2:duration=first:normalize=0" in mix_filter
+    assert "loudnorm=I=-14" in mix_filter
     assert "64k" in vocals_cmd and vocals_cmd[vocals_cmd.index("-ac") + 1] == "1"
     assert "loudnorm=I=-14" in vocals_cmd[vocals_cmd.index("-af") + 1]
 

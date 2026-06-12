@@ -61,7 +61,8 @@ DEMUCS_MODEL = "htdemucs"
 APPLIO_REPO_URL = "https://github.com/IAHispano/Applio.git"
 APPLIO_COMMIT_SHA = "f6d1a022940899db60174b05acac7970300cfdee"
 APPLIO_LICENSE = "MIT"
-APPLIO_CORE_PATH = "/opt/applio/core.py"
+APPLIO_ROOT_DIR = "/opt/applio"
+APPLIO_CORE_PATH = f"{APPLIO_ROOT_DIR}/core.py"
 
 # Archived GPL-3.0 repo kept strictly inside its own isolated virtualenv subprocess.
 SEED_VC_REPO_URL = "https://github.com/Plachtaa/seed-vc.git"
@@ -481,8 +482,11 @@ def build_mix_command(
 ) -> list[str]:
     """Build ffmpeg command mixing vocals + accompaniment with compression and -14 LUFS."""
     filter_complex = (
-        f"[0:a]acompressor=threshold=-18dB:ratio=3:attack=5:release=60,apad,atrim=0:{duration_s}[vox];"
-        f"[1:a]apad,atrim=0:{duration_s}[inst];"
+        f"[0:a]aresample={AUDIO_SAMPLE_RATE},aformat=channel_layouts=stereo,"
+        f"acompressor=threshold=-18dB:ratio=3:attack=5:release=60,"
+        f"apad,atrim=0:{duration_s},asetpts=PTS-STARTPTS[vox];"
+        f"[1:a]aresample={AUDIO_SAMPLE_RATE},aformat=channel_layouts=stereo,"
+        f"apad,atrim=0:{duration_s},asetpts=PTS-STARTPTS[inst];"
         "[vox][inst]amix=inputs=2:duration=first:normalize=0,"
         "loudnorm=I=-14:TP=-1.5:LRA=11[out]"
     )
@@ -723,6 +727,7 @@ def run_sing_pipeline(
     seed_vc_ref_key: str | None = None,
     *,
     rvc_index_key: str | None = None,
+    target_median_f0_hz: float | None = None,
     webhook_base_url: str | None = None,
     r2: R2Client | None = None,
     composer: ComposerFn | None = None,
@@ -757,6 +762,17 @@ def run_sing_pipeline(
     )
     if clean_rvc_key is None and clean_seed_vc_ref_key is None:
         raise ValueError("At least one of rvc_key or seed_vc_ref_key is required")
+
+    clean_target_f0_hz: float | None = None
+    if target_median_f0_hz is not None:
+        if (
+            isinstance(target_median_f0_hz, bool)
+            or not isinstance(target_median_f0_hz, (int, float))
+            or not math.isfinite(float(target_median_f0_hz))
+            or float(target_median_f0_hz) <= 0.0
+        ):
+            raise ValueError("target_median_f0_hz must be a finite positive number")
+        clean_target_f0_hz = float(target_median_f0_hz)
 
     resolved_webhook_url = (
         webhook_base_url.strip()
@@ -856,13 +872,21 @@ def run_sing_pipeline(
             has_index = storage.download_file(storage.private_bucket, inferred_index_key, rvc_index_path)
 
             src_f0 = estimate_f0(vocals_wav)
-            tgt_f0: float | None = None
-            if clean_seed_vc_ref_key is not None and storage.download_file(
-                storage.private_bucket, clean_seed_vc_ref_key, seed_vc_ref_path
-            ):
-                tgt_f0 = estimate_f0(seed_vc_ref_path)
+            tgt_f0: float | None = clean_target_f0_hz
+            if tgt_f0 is None and clean_seed_vc_ref_key is not None:
+                if storage.download_file(storage.private_bucket, clean_seed_vc_ref_key, seed_vc_ref_path):
+                    tgt_f0 = estimate_f0(seed_vc_ref_path)
+            elif tgt_f0 is None:
+                for probe_name in ("sing_ref.wav", "ref_1.wav"):
+                    probe_key = validate_r2_key(f"voice/{clean_handle}/refs/{probe_name}")
+                    probe_path = root_dir / f"f0_probe_{probe_name}"
+                    if storage.download_file(storage.private_bucket, probe_key, probe_path):
+                        tgt_f0 = estimate_f0(probe_path)
+                        break
             pitch_shift = compute_octave_pitch_shift(src_f0, tgt_f0)
 
+            # Applio core.py `infer` declares --index-path as required=True in Click at
+            # pinned SHA f6d1a022940899db60174b05acac7970300cfdee; pass "" when absent.
             exec_runner(
                 [
                     "python",
@@ -885,7 +909,7 @@ def run_sing_pipeline(
                     "--embedder-model",
                     "contentvec",
                 ],
-                None,
+                Path(APPLIO_ROOT_DIR),
             )
         elif clean_seed_vc_ref_key is not None and storage.download_file(
             storage.private_bucket, clean_seed_vc_ref_key, seed_vc_ref_path
@@ -1081,6 +1105,7 @@ def register_sing_fn(app: Any, modal_mod: Any, weights_volume: Any, secret: Any)
         duration_s: int,
         rvc_key: str | None = None,
         seed_vc_ref_key: str | None = None,
+        target_median_f0_hz: float | None = None,
         webhook_base_url: str | None = None,
     ) -> dict[str, Any]:
         return run_sing_pipeline(
@@ -1092,6 +1117,7 @@ def register_sing_fn(app: Any, modal_mod: Any, weights_volume: Any, secret: Any)
             duration_s=duration_s,
             rvc_key=rvc_key,
             seed_vc_ref_key=seed_vc_ref_key,
+            target_median_f0_hz=target_median_f0_hz,
             webhook_base_url=webhook_base_url,
         )
 
