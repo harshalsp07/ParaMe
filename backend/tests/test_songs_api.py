@@ -107,11 +107,22 @@ class _FakeDB:
         self.committed = False
         self.rolled_back = False
 
-    def _persona_handle_for(self, persona_id: Any) -> str | None:
+    def _persona_for(self, persona_id: Any) -> dict[str, Any] | None:
         for persona in self.personas:
             if persona["id"] == persona_id:
-                return persona["handle"]
+                return persona
         return None
+
+    def _persona_handle_for(self, persona_id: Any) -> str | None:
+        persona = self._persona_for(persona_id)
+        return persona["handle"] if persona is not None else None
+
+    def _persona_is_public(self, persona_id: Any) -> bool:
+        persona = self._persona_for(persona_id)
+        if persona is None:
+            return False
+        is_pub = persona.get("is_public")
+        return True if is_pub is None else bool(is_pub)
 
     async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> _FakeResult:
         sql = " ".join(str(stmt).split())
@@ -141,10 +152,12 @@ class _FakeDB:
 
         # Persona lookup by handle
         if "FROM personas" in sql and "WHERE handle = :handle" in sql:
+            require_public = "COALESCE(is_public, true) IS TRUE" in sql
             matches = [
                 SimpleNamespace(**row)
                 for row in self.personas
                 if row["handle"] == p["handle"]
+                and (not require_public or (True if row.get("is_public") is None else bool(row.get("is_public"))))
             ]
             return _FakeResult(matches[:1])
 
@@ -275,28 +288,35 @@ class _FakeDB:
             return _FakeResult([])
 
         # Atomic play increment
-        if "UPDATE songs SET plays = COALESCE(plays, 0) + 1" in sql:
+        if "UPDATE songs s SET plays = COALESCE(s.plays, 0) + 1" in sql:
+            require_public = "COALESCE(p.is_public, true) IS TRUE" in sql
             for row in self.songs:
                 if row["id"] == p["song_id"]:
+                    if require_public and not self._persona_is_public(row["persona_id"]):
+                        return _FakeResult([])
                     row["plays"] = int(row.get("plays") or 0) + 1
                     return _FakeResult([SimpleNamespace(id=row["id"], plays=row["plays"])])
             return _FakeResult([])
 
         # Song detail by id
         if "FROM songs s" in sql and "WHERE s.id = :song_id" in sql:
+            require_public = "COALESCE(p.is_public, true) IS TRUE" in sql
             matches = [
                 SimpleNamespace(**{**row, "persona_handle": self._persona_handle_for(row["persona_id"])})
                 for row in self.songs
                 if row["id"] == p["song_id"]
+                and (not require_public or self._persona_is_public(row["persona_id"]))
             ]
             return _FakeResult(matches[:1])
 
         # Gallery list
         if "FROM songs s" in sql and "WHERE s.status = 'ready'" in sql:
+            require_public = "COALESCE(p.is_public, true) IS TRUE" in sql
             rows = [
                 dict(row, persona_handle=self._persona_handle_for(row["persona_id"]))
                 for row in self.songs
                 if row.get("status") == "ready"
+                and (not require_public or self._persona_is_public(row["persona_id"]))
             ]
             if "persona_id" in p:
                 rows = [r for r in rows if r["persona_id"] == p["persona_id"]]
@@ -320,13 +340,14 @@ def _make_persona(
     handle: str = "harshal",
     active_voice_version: int = 2,
     persona_id: uuid.UUID | None = None,
+    is_public: bool = True,
 ) -> dict[str, Any]:
     return {
         "id": persona_id or uuid.uuid4(),
         "handle": handle,
         "display_name": "Harshal",
         "active_voice_version": active_voice_version,
-        "is_public": True,
+        "is_public": is_public,
     }
 
 
@@ -913,13 +934,25 @@ async def test_duration_clamped_and_sing_payload_contract(monkeypatch: pytest.Mo
     assert high_resp.status_code == 200
     assert len(manager.calls) == 2
 
+    import ast
+
+    sing_source = (REPO_ROOT / "gpu" / "sing.py").read_text(encoding="utf-8")
+    sing_tree = ast.parse(sing_source, filename=str(REPO_ROOT / "gpu" / "sing.py"))
+    sing_params: set[str] | None = None
+    for node in ast.walk(sing_tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "sing":
+            sing_params = {arg.arg for arg in node.args.args}
+            break
+    assert sing_params is not None, "Could not locate def sing(...) in gpu/sing.py"
+
     low_call = manager.calls[0]
     assert low_call["job_type"] == "sing"
     assert low_call["modal_fn_ref"] == "parame-voice:sing"
+    assert set(low_call["payload"].keys()) <= sing_params
+    assert "rvc_index_key" not in low_call["payload"]
     assert low_call["payload"]["duration_s"] == 20
     assert low_call["payload"]["handle"] == "harshal"
     assert low_call["payload"]["rvc_key"] == "voice/harshal/v2/model.pth"
-    assert low_call["payload"]["rvc_index_key"] == "voice/harshal/v2/model.index"
     assert low_call["payload"]["seed_vc_ref_key"] == "voice/harshal/refs/sing_ref.wav"
     assert low_call["payload"]["target_median_f0_hz"] == 132.5
     assert "song_id" in low_call["payload"]
@@ -927,6 +960,56 @@ async def test_duration_clamped_and_sing_payload_contract(monkeypatch: pytest.Mo
     assert "style_tags" in low_call["payload"]
 
     assert manager.calls[1]["payload"]["duration_s"] == 90
+
+
+@pytest.mark.asyncio
+async def test_private_persona_returns_404_across_all_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("VISITOR_COOKIE_SECRET", "test-secret-key")
+    monkeypatch.setenv("MUSIC_PROVIDER", "modal_acestep")
+    monkeypatch.setenv("MODAL_BUDGET_CENTS", "1000")
+
+    public_persona = _make_persona(handle="public_twin", is_public=True)
+    private_persona = _make_persona(handle="private_twin", is_public=False)
+    public_song = _make_song_row(public_persona["id"], title="Public Song", status="ready", plays=3)
+    private_song = _make_song_row(private_persona["id"], title="Private Song", status="ready", plays=7)
+
+    db = _FakeDB(personas=[public_persona, private_persona], songs=[public_song, private_song])
+    manager = _FakeJobManager()
+    app = _build_test_app(db, manager=manager)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # create_song rejects private persona with 404 and spawns nothing
+        create_resp = await client.post(
+            "/api/songs",
+            json={
+                "persona_handle": "private_twin",
+                "mood": "calm",
+                "genre": "indie",
+                "topic": "secret garden",
+            },
+        )
+        assert create_resp.status_code == 404
+        assert manager.calls == []
+
+        # list_songs filtered by private persona returns 404
+        filtered_resp = await client.get("/api/songs?persona=private_twin")
+        assert filtered_resp.status_code == 404
+
+        # list_songs unfiltered excludes private persona's song
+        gallery_resp = await client.get("/api/songs")
+        assert gallery_resp.status_code == 200
+        assert [s["title"] for s in gallery_resp.json()["songs"]] == ["Public Song"]
+
+        # get_song rejects private persona's song with 404
+        detail_resp = await client.get(f"/api/songs/{private_song['id']}")
+        assert detail_resp.status_code == 404
+
+        # record_song_play rejects private persona's song with 404 without incrementing plays
+        play_resp = await client.post(f"/api/songs/{private_song['id']}/play")
+        assert play_resp.status_code == 404
+        assert private_song["plays"] == 7
 
 
 @pytest.mark.asyncio

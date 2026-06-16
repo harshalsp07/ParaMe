@@ -469,7 +469,6 @@ async def _lookup_active_voice_keys(
 ) -> dict[str, Any]:
     keys: dict[str, Any] = {
         "rvc_key": None,
-        "rvc_index_key": None,
         "seed_vc_ref_key": None,
         "target_median_f0_hz": None,
     }
@@ -494,11 +493,6 @@ async def _lookup_active_voice_keys(
         metrics = row.metrics if isinstance(getattr(row, "metrics", None), dict) else {}
         if tier == "rvc" and getattr(row, "r2_key", None):
             keys["rvc_key"] = str(row.r2_key)
-            for idx_field in ("index_key", "rvc_index_key"):
-                candidate = metrics.get(idx_field)
-                if isinstance(candidate, str) and candidate.strip():
-                    keys["rvc_index_key"] = candidate.strip()
-                    break
             for f0_field in ("median_f0_hz", "target_median_f0_hz"):
                 raw_f0 = metrics.get(f0_field)
                 if (
@@ -545,6 +539,7 @@ async def create_song(
             SELECT id, handle, display_name, active_voice_version, is_public
             FROM personas
             WHERE handle = :handle
+              AND COALESCE(is_public, true) IS TRUE
             LIMIT 1
             """
         ),
@@ -789,7 +784,6 @@ async def create_song(
         "style_tags": f"{req.genre}, {req.mood}",
         "duration_s": req.duration_s,
         "rvc_key": voice_keys["rvc_key"],
-        "rvc_index_key": voice_keys["rvc_index_key"],
         "seed_vc_ref_key": voice_keys["seed_vc_ref_key"],
         "target_median_f0_hz": voice_keys["target_median_f0_hz"],
     }
@@ -836,7 +830,15 @@ async def list_songs(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         persona_res = await db.execute(
-            text("SELECT id, handle FROM personas WHERE handle = :handle LIMIT 1"),
+            text(
+                """
+                SELECT id, handle
+                FROM personas
+                WHERE handle = :handle
+                  AND COALESCE(is_public, true) IS TRUE
+                LIMIT 1
+                """
+            ),
             {"handle": clean_handle},
         )
         persona_row = persona_res.fetchone()
@@ -851,8 +853,9 @@ async def list_songs(
                        s.expressions_key, s.cover_key, s.duration_s, s.provider,
                        s.status, s.plays, s.created_at
                 FROM songs s
-                LEFT JOIN personas p ON p.id = s.persona_id
+                JOIN personas p ON p.id = s.persona_id
                 WHERE s.status = 'ready'
+                  AND COALESCE(p.is_public, true) IS TRUE
                   AND s.persona_id = :persona_id
                 {order_clause}
                 LIMIT :limit
@@ -869,8 +872,9 @@ async def list_songs(
                        s.expressions_key, s.cover_key, s.duration_s, s.provider,
                        s.status, s.plays, s.created_at
                 FROM songs s
-                LEFT JOIN personas p ON p.id = s.persona_id
+                JOIN personas p ON p.id = s.persona_id
                 WHERE s.status = 'ready'
+                  AND COALESCE(p.is_public, true) IS TRUE
                 {order_clause}
                 LIMIT :limit
                 """
@@ -897,8 +901,9 @@ async def get_song(
                    s.expressions_key, s.cover_key, s.duration_s, s.provider,
                    s.status, s.plays, s.created_at
             FROM songs s
-            LEFT JOIN personas p ON p.id = s.persona_id
+            JOIN personas p ON p.id = s.persona_id
             WHERE s.id = :song_id
+              AND COALESCE(p.is_public, true) IS TRUE
             LIMIT 1
             """
         ),
@@ -915,14 +920,17 @@ async def record_song_play(
     song_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ):
-    """Atomically increment a song's play counter."""
+    """Atomically increment a song's play counter for a public persona."""
     result = await db.execute(
         text(
             """
-            UPDATE songs
-            SET plays = COALESCE(plays, 0) + 1
-            WHERE id = :song_id
-            RETURNING id, plays
+            UPDATE songs s
+            SET plays = COALESCE(s.plays, 0) + 1
+            FROM personas p
+            WHERE s.id = :song_id
+              AND p.id = s.persona_id
+              AND COALESCE(p.is_public, true) IS TRUE
+            RETURNING s.id, s.plays
             """
         ),
         {"song_id": song_id},
