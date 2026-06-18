@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
@@ -229,6 +230,18 @@ async def trigger_avatar_build(
             detail="Monthly GPU budget limit reached; avatar build not started.",
         )
 
+    await db.execute(
+        text(
+            """
+            SELECT id
+            FROM personas
+            WHERE id = :persona_id
+            FOR UPDATE
+            """
+        ),
+        {"persona_id": persona.id},
+    )
+
     ver_result = await db.execute(
         text(
             """
@@ -245,22 +258,29 @@ async def trigger_avatar_build(
     avatar_id = uuid.uuid4()
     r2_key = f"avatars/{req.handle}/v{next_version}/head.zip"
 
-    await db.execute(
-        text(
-            """
-            INSERT INTO avatars (id, persona_id, kind, r2_key, version, status, metrics)
-            VALUES (:id, :persona_id, 'splat', :r2_key, :version, 'queued', CAST(:metrics AS jsonb))
-            """
-        ),
-        {
-            "id": avatar_id,
-            "persona_id": persona.id,
-            "r2_key": r2_key,
-            "version": next_version,
-            "metrics": json.dumps({}),
-        },
-    )
-    await db.commit()
+    try:
+        await db.execute(
+            text(
+                """
+                INSERT INTO avatars (id, persona_id, kind, r2_key, version, status, metrics)
+                VALUES (:id, :persona_id, 'splat', :r2_key, :version, 'queued', CAST(:metrics AS jsonb))
+                """
+            ),
+            {
+                "id": avatar_id,
+                "persona_id": persona.id,
+                "r2_key": r2_key,
+                "version": next_version,
+                "metrics": json.dumps({}),
+            },
+        )
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="An avatar build is already starting for this persona; please retry.",
+        ) from exc
 
     webhook_base_url = (
         os.environ.get("BACKEND_PUBLIC_URL", "").strip()

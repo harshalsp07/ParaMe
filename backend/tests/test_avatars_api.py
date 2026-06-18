@@ -119,6 +119,14 @@ class _FakeDB:
         self.executed.append((sql, p))
 
         # --- personas ---
+        if "FROM personas" in sql and "FOR UPDATE" in sql:
+            matches = [
+                SimpleNamespace(id=row["id"])
+                for row in self.personas
+                if row["id"] == p["persona_id"]
+            ]
+            return _FakeResult(matches[:1])
+
         if "FROM personas" in sql and "WHERE handle = :handle" in sql:
             matches = [
                 SimpleNamespace(**row)
@@ -1309,3 +1317,58 @@ async def test_webhook_persistence_build_face_sing_and_train_voice(clerk_auth_en
         assert r_bad.status_code == 422
         assert len(db.voice_models) == 3
         assert db.rollbacks >= 1
+
+
+@pytest.mark.asyncio
+async def test_build_locks_persona_for_update_and_maps_integrity_error_to_409(clerk_auth_env):
+    from sqlalchemy.exc import IntegrityError
+    from services.jobs import JobManager
+
+    persona = _persona_row(handle="alice")
+    photo_key = "avatars/alice/uploads/photo.png"
+    storage = _FakeStorage({photo_key: {"ContentLength": 4096, "ContentType": "image/png"}})
+    headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_owner_1')}"}
+
+    class _ConflictDB(_FakeDB):
+        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> _FakeResult:
+            sql = str(stmt)
+            if "INSERT INTO avatars" in sql:
+                self.executed.append((sql, dict(params or {})))
+                raise IntegrityError(sql, params or {}, Exception("duplicate key value"))
+            return await super().execute(stmt, params)
+
+    db = _ConflictDB(personas=[persona])
+    spawn_called = False
+
+    async def _fake_spawn(fn_ref, job_id, payload):
+        nonlocal spawn_called
+        spawn_called = True
+        return "fc_should_not_run"
+
+    app = _build_app(db, storage, JobManager(modal_spawn_fn=_fake_spawn))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/api/avatars/build",
+            json={"handle": "alice", "photo_key": photo_key},
+            headers=headers,
+        )
+
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == "An avatar build is already starting for this persona; please retry."
+    assert db.rollbacks == 1
+    assert db.avatars == []
+    assert db.jobs == []
+    assert spawn_called is False
+
+    lock_idx = next(
+        i
+        for i, (sql, params) in enumerate(db.executed)
+        if "FROM personas" in sql and "FOR UPDATE" in sql and params.get("persona_id") == persona["id"]
+    )
+    max_idx = next(
+        i
+        for i, (sql, _params) in enumerate(db.executed)
+        if "COALESCE(MAX(version), 0)" in sql and "FROM avatars" in sql
+    )
+    insert_idx = next(i for i, (sql, _params) in enumerate(db.executed) if "INSERT INTO avatars" in sql)
+    assert lock_idx < max_idx < insert_idx
