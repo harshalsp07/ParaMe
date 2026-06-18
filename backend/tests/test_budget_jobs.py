@@ -982,7 +982,7 @@ async def test_default_modal_spawn_offloads_sync_spawn_and_prefers_aio(monkeypat
         tick_ran_during_sync = True
 
     call_id, _ = await asyncio.gather(
-        _default_modal_spawn("parame-audio:sing", "job-1", {"k": "v"}),
+        _default_modal_spawn("parame-voice:train_voice", "job-1", {"k": "v"}),
         _ticker(),
     )
     assert call_id == "fc-sync-job-1"
@@ -1005,6 +1005,6 @@ async def test_default_modal_spawn_offloads_sync_spawn_and_prefers_aio(monkeypat
     )
     monkeypatch.setitem(sys.modules, "modal", fake_aio_modal)
 
-    aio_call_id = await _default_modal_spawn("parame-audio:sing", "job-2", {"k": "v"})
+    aio_call_id = await _default_modal_spawn("parame-voice:train_voice", "job-2", {"k": "v"})
     assert aio_call_id == "fc-aio-job-2"
     assert aio_thread_ids == [loop_thread_id]
