@@ -13,6 +13,7 @@ from typing import Any, Literal, TypeVar
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import AsyncSessionLocal, get_db
@@ -33,6 +34,279 @@ internal_router = APIRouter(prefix="/internal/jobs", tags=["Internal Jobs"])
 
 SSE_POLL_INTERVAL_SECONDS = 1.0
 PUBLIC_JOB_TYPES = frozenset({"sing"})
+_SING_PROGRESS_STAGES = frozenset(
+    {"composing", "separating", "converting", "mixing", "animating"}
+)
+_VOICE_MODEL_TIERS = frozenset({"t1_ref", "t2_piper", "rvc", "seed_vc_ref"})
+_AVATAR_KINDS = frozenset({"splat", "glb"})
+_BUILD_FACE_METRIC_KEYS = (
+    "n_splats",
+    "bytes",
+    "raw_bytes",
+    "pruned",
+    "build_s",
+    "est_cost_cents",
+    "preview_size",
+)
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            return {}
+    return {}
+
+
+def _parse_optional_uuid(value: Any, label: str) -> uuid.UUID | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError):
+        logger.warning("Ignoring invalid UUID for %s in job payload", label)
+        return None
+
+
+async def _persist_job_progress(
+    db: AsyncSession,
+    job: dict[str, Any],
+    stage: str,
+) -> None:
+    job_type = job.get("type")
+    persona_id = job.get("persona_id")
+    if persona_id is None:
+        return
+    payload = _as_dict(job.get("payload"))
+
+    if job_type == "build_face":
+        avatar_id = _parse_optional_uuid(payload.get("avatar_id"), "avatar_id")
+        if avatar_id is not None:
+            await db.execute(
+                text(
+                    """
+                    UPDATE avatars
+                    SET status = 'building'
+                    WHERE id = :avatar_id
+                      AND persona_id = :persona_id
+                      AND status IN ('queued', 'building')
+                    """
+                ),
+                {"avatar_id": avatar_id, "persona_id": persona_id},
+            )
+    elif job_type == "sing" and stage in _SING_PROGRESS_STAGES:
+        song_id = _parse_optional_uuid(payload.get("song_id"), "song_id")
+        if song_id is not None:
+            await db.execute(
+                text(
+                    """
+                    UPDATE songs
+                    SET status = :stage
+                    WHERE id = :song_id
+                      AND persona_id = :persona_id
+                      AND status NOT IN ('ready', 'failed')
+                    """
+                ),
+                {"song_id": song_id, "persona_id": persona_id, "stage": stage},
+            )
+
+
+async def _persist_job_completion(
+    db: AsyncSession,
+    job: dict[str, Any],
+    *,
+    status: Literal["completed", "failed"],
+    result: dict[str, Any] | None,
+) -> None:
+    job_type = job.get("type")
+    persona_id = job.get("persona_id")
+    if persona_id is None:
+        return
+    payload = _as_dict(job.get("payload"))
+    res = result if isinstance(result, dict) else {}
+
+    if job_type == "build_face":
+        avatar_id = _parse_optional_uuid(payload.get("avatar_id"), "avatar_id")
+        if avatar_id is None:
+            return
+        if status == "failed":
+            await db.execute(
+                text(
+                    """
+                    UPDATE avatars
+                    SET status = 'failed'
+                    WHERE id = :avatar_id
+                      AND persona_id = :persona_id
+                      AND status NOT IN ('ready', 'failed')
+                    """
+                ),
+                {"avatar_id": avatar_id, "persona_id": persona_id},
+            )
+            return
+
+        kind = res.get("kind") or "splat"
+        if kind not in _AVATAR_KINDS:
+            raise ValueError(f"Unsupported avatar kind: {kind!r}")
+        raw_metrics = res.get("metrics")
+        if isinstance(raw_metrics, dict):
+            metrics = raw_metrics
+        else:
+            metrics = {k: res[k] for k in _BUILD_FACE_METRIC_KEYS if k in res}
+        await db.execute(
+            text(
+                """
+                UPDATE avatars
+                SET status = 'ready',
+                    kind = :kind,
+                    r2_key = COALESCE(:r2_key, r2_key),
+                    iris_key = :iris_key,
+                    preview_key = :preview_key,
+                    metrics = CAST(:metrics AS jsonb)
+                WHERE id = :avatar_id
+                  AND persona_id = :persona_id
+                """
+            ),
+            {
+                "avatar_id": avatar_id,
+                "persona_id": persona_id,
+                "kind": kind,
+                "r2_key": res.get("r2_key"),
+                "iris_key": res.get("iris_key"),
+                "preview_key": res.get("preview_key"),
+                "metrics": json.dumps(metrics),
+            },
+        )
+    elif job_type == "sing":
+        song_id = _parse_optional_uuid(payload.get("song_id"), "song_id")
+        if song_id is None:
+            return
+        if status == "failed":
+            await db.execute(
+                text(
+                    """
+                    UPDATE songs
+                    SET status = 'failed'
+                    WHERE id = :song_id
+                      AND persona_id = :persona_id
+                      AND status NOT IN ('ready', 'failed')
+                    """
+                ),
+                {"song_id": song_id, "persona_id": persona_id},
+            )
+            return
+
+        lyric_timings = res.get("lyric_timings")
+        if not isinstance(lyric_timings, list):
+            lyric_timings = []
+        raw_duration = res.get("duration_s")
+        duration_s: float | None = None
+        if (
+            raw_duration is not None
+            and not isinstance(raw_duration, bool)
+            and isinstance(raw_duration, (int, float))
+            and math.isfinite(float(raw_duration))
+        ):
+            duration_s = float(raw_duration)
+        await db.execute(
+            text(
+                """
+                UPDATE songs
+                SET status = 'ready',
+                    mix_key = :mix_key,
+                    vocals_key = :vocals_key,
+                    expressions_key = :expressions_key,
+                    lyric_timings = CAST(:lyric_timings AS jsonb),
+                    duration_s = COALESCE(:duration_s, duration_s),
+                    provider = COALESCE(provider, 'modal_acestep')
+                WHERE id = :song_id
+                  AND persona_id = :persona_id
+                """
+            ),
+            {
+                "song_id": song_id,
+                "persona_id": persona_id,
+                "mix_key": res.get("mix_key"),
+                "vocals_key": res.get("vocals_key"),
+                "expressions_key": res.get("expressions_key"),
+                "lyric_timings": json.dumps(lyric_timings),
+                "duration_s": duration_s,
+            },
+        )
+    elif job_type == "train_voice" and status == "completed":
+        raw_models = res.get("voice_models") or []
+        if not isinstance(raw_models, list):
+            raise ValueError("voice_models must be a list")
+        default_version = res.get("version", payload.get("version"))
+        for item in raw_models:
+            if not isinstance(item, dict):
+                raise ValueError("voice_models entry must be an object")
+            tier = item.get("tier")
+            if tier not in _VOICE_MODEL_TIERS:
+                raise ValueError(f"Unsupported voice model tier: {tier!r}")
+            provider = item.get("provider")
+            r2_key = item.get("r2_key")
+            version = item.get("version", default_version)
+            if not isinstance(provider, str) or not provider.strip():
+                raise ValueError("voice model provider must be a non-empty string")
+            if not isinstance(r2_key, str) or not r2_key.strip():
+                raise ValueError("voice model r2_key must be a non-empty string")
+            if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                raise ValueError("voice model version must be a positive integer")
+            metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO voice_models (
+                        id, persona_id, tier, provider, version, r2_key,
+                        transcript, ref_id, status, metrics
+                    )
+                    VALUES (
+                        :id, :persona_id, :tier, :provider, :version, :r2_key,
+                        :transcript, :ref_id, :status, CAST(:metrics AS jsonb)
+                    )
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "persona_id": persona_id,
+                    "tier": tier,
+                    "provider": provider.strip(),
+                    "version": version,
+                    "r2_key": r2_key.strip(),
+                    "transcript": item.get("transcript"),
+                    "ref_id": item.get("ref_id"),
+                    "status": item.get("status") or "ready",
+                    "metrics": json.dumps(metrics),
+                },
+            )
+
+        consent_key = res.get("consent_embedding_key")
+        if (
+            isinstance(consent_key, str)
+            and consent_key.strip()
+            and res.get("consent_verified", True) is not False
+        ):
+            await db.execute(
+                text(
+                    """
+                    UPDATE personas
+                    SET consent_verified_at = NOW(),
+                        consent_embedding_key = :consent_embedding_key
+                    WHERE id = :persona_id
+                    """
+                ),
+                {
+                    "persona_id": persona_id,
+                    "consent_embedding_key": consent_key.strip(),
+                },
+            )
 
 _default_manager = JobManager()
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
@@ -265,6 +539,7 @@ async def internal_job_progress(
                 "status": existing.get("status"),
                 "ignored": True,
             }
+        await _persist_job_progress(db, updated, req.stage)
         await db.commit()
     except HTTPException:
         raise
@@ -324,20 +599,27 @@ async def internal_job_complete(
             )
 
         duplicate = updated is None
-        if not duplicate and (req.units is not None or req.est_cost_cents is not None):
-            await budget.record(
+        if not duplicate:
+            await _persist_job_completion(
                 db,
-                req.provider,
-                req.units or 0.0,
-                req.est_cost_cents or 0.0,
-                job_id=job_id,
-                commit=False,
+                updated,
+                status=req.status,
+                result=req.result,
             )
+            if req.units is not None or req.est_cost_cents is not None:
+                await budget.record(
+                    db,
+                    req.provider,
+                    req.units or 0.0,
+                    req.est_cost_cents or 0.0,
+                    job_id=job_id,
+                    commit=False,
+                )
 
         await db.commit()
     except ValueError as exc:
         await db.rollback()
-        raise HTTPException(status_code=422, detail="Invalid usage values") from exc
+        raise HTTPException(status_code=422, detail="Invalid webhook completion values") from exc
     except HTTPException:
         raise
     except Exception as exc:

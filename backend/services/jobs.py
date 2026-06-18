@@ -146,6 +146,38 @@ class JobEventHub:
                     pass
 
 
+_MODAL_UNPACKED_KWARG_KEYS: dict[str, tuple[str, ...]] = {
+    "build_face": ("handle", "photo_key", "version", "webhook_base_url"),
+    "sing": (
+        "song_id",
+        "handle",
+        "lyrics",
+        "style_tags",
+        "duration_s",
+        "rvc_key",
+        "seed_vc_ref_key",
+        "target_median_f0_hz",
+        "webhook_base_url",
+    ),
+}
+
+
+def _build_modal_spawn_kwargs(
+    fn_name: str,
+    job_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Map job payload to Modal entrypoint kwargs without leaking extra metadata."""
+    allowed_keys = _MODAL_UNPACKED_KWARG_KEYS.get(fn_name)
+    if allowed_keys is None:
+        return {"job_id": job_id, "payload": payload}
+    kwargs: dict[str, Any] = {"job_id": job_id}
+    for key in allowed_keys:
+        if key in payload:
+            kwargs[key] = payload[key]
+    return kwargs
+
+
 async def _default_modal_spawn(
     modal_fn_ref: str | None,
     job_id: str,
@@ -168,12 +200,13 @@ async def _default_modal_spawn(
         fn = modal.Function.from_name(app_name, fn_name)
         spawn_attr = fn.spawn
         aio_spawn = getattr(spawn_attr, "aio", None)
+        spawn_kwargs = _build_modal_spawn_kwargs(fn_name, job_id, payload)
         if callable(aio_spawn):
-            call = await aio_spawn(job_id=job_id, payload=payload)
+            call = await aio_spawn(**spawn_kwargs)
         elif inspect.iscoroutinefunction(spawn_attr):
-            call = await spawn_attr(job_id=job_id, payload=payload)
+            call = await spawn_attr(**spawn_kwargs)
         else:
-            call = await asyncio.to_thread(spawn_attr, job_id=job_id, payload=payload)
+            call = await asyncio.to_thread(spawn_attr, **spawn_kwargs)
             if inspect.isawaitable(call):
                 call = await call
         return str(getattr(call, "object_id", call))
