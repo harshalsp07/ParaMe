@@ -1,0 +1,539 @@
+"""TDD tests for LiveKit Agents 1.x adapters, tools, worker config, and 1 GB VM infra."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import math
+import struct
+import sys
+import uuid
+import wave
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+from livekit import rtc
+from livekit.agents import llm, tts
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+class _FakeLocalParticipant:
+    def __init__(self) -> None:
+        self.published: list[dict[str, Any]] = []
+        self.published_tracks: list[Any] = []
+
+    async def publish_data(
+        self,
+        payload: bytes | str,
+        *,
+        reliable: bool = True,
+        destination_identities: list[str] | None = None,
+        topic: str = "",
+    ) -> None:
+        raw = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        self.published.append(
+            {
+                "data": json.loads(raw),
+                "reliable": reliable,
+                "topic": topic,
+                "destination_identities": destination_identities or [],
+            }
+        )
+
+    async def publish_track(self, track: Any, options: Any = None) -> Any:
+        self.published_tracks.append((track, options))
+        return track
+
+
+class _FakeRoom:
+    def __init__(self, name: str = "room_harshal_abc123") -> None:
+        self.name = name
+        self.local_participant = _FakeLocalParticipant()
+
+
+def _make_wav_bytes(sample_rate: int = 24000, duration_ms: int = 120) -> bytes:
+    """Create valid mono 16-bit PCM WAV bytes for codec-decode testing."""
+    num_samples = int(sample_rate * duration_ms / 1000)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        frames = bytearray()
+        for i in range(num_samples):
+            val = int(12000 * math.sin(2 * math.pi * 440.0 * i / sample_rate))
+            frames.extend(struct.pack("<h", val))
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def _make_ogg_opus_bytes(sample_rate: int = 48000, duration_ms: int = 120) -> bytes:
+    """Encode a short Ogg/Opus clip using PyAV (already bundled with livekit-agents)."""
+    import av
+
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="ogg") as container:
+        stream = container.add_stream("libopus", rate=sample_rate)
+        stream.layout = "mono"
+        total_samples = int(sample_rate * duration_ms / 1000)
+        chunk = 960
+        for start in range(0, total_samples, chunk):
+            count = min(chunk, total_samples - start)
+            pcm = bytearray()
+            for i in range(start, start + count):
+                val = int(10000 * math.sin(2 * math.pi * 440.0 * i / sample_rate))
+                pcm.extend(struct.pack("<h", val))
+            frame = av.AudioFrame(format="s16", layout="mono", samples=count)
+            frame.sample_rate = sample_rate
+            frame.planes[0].update(bytes(pcm))
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_twin_llm_parses_ndjson_and_strips_mood_from_speech():
+    from agent.twin_llm import TwinBrainLLM
+
+    captured_requests: list[httpx.Request] = []
+    events = [
+        {"type": "mood", "mood": "happy", "intensity": 0.85},
+        {
+            "type": "memory",
+            "id": "mem-1",
+            "image_url": "https://cdn.example.com/mem1.jpg",
+            "caption": "Hackathon win",
+            "date": "2025-05-01",
+        },
+        {"type": "token", "t": "[MOOD: happy] Hey "},
+        {"type": "token", "t": "there, <mood name=\"warm\" intensity=\"0.7\">glad</mood> to chat!"},
+        {"type": "sentence", "i": 0, "text": "Hey there, glad to chat!"},
+        {
+            "type": "done",
+            "session_id": "sess-1",
+            "provider": "gemini",
+            "timings_ms": {"ttft_ms": 142.5, "total_ms": 380.0},
+        },
+    ]
+    ndjson_body = "\n".join(json.dumps(e) for e in events) + "\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/x-ndjson"},
+            content=ndjson_body.encode("utf-8"),
+        )
+
+    room = _FakeRoom()
+    memory_cache: dict[str, dict[str, Any]] = {}
+    timings_seen: list[dict[str, float]] = []
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        brain_llm = TwinBrainLLM(
+            api_base_url="http://backend:8000/",
+            internal_secret="super-secret-token",
+            persona_handle="harshal",
+            session_id="sess-1",
+            room=room,
+            client=client,
+            memory_cache=memory_cache,
+            on_timings=timings_seen.append,
+        )
+
+        chat_ctx = llm.ChatContext()
+        chat_ctx.add_message(role="system", content="Ignored system prompt.")
+        chat_ctx.add_message(role="user", content="Previous question")
+        chat_ctx.add_message(role="assistant", content="Previous answer")
+        chat_ctx.add_message(role="user", content="Tell me about the hackathon!")
+
+        stream = brain_llm.chat(chat_ctx=chat_ctx)
+        chunks: list[str] = []
+        async for chunk in stream:
+            if chunk.delta and chunk.delta.content:
+                chunks.append(chunk.delta.content)
+        await stream.aclose()
+
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req.method == "POST"
+    assert str(req.url) == "http://backend:8000/internal/brain/stream"
+    assert req.headers.get("x-internal-secret") == "super-secret-token"
+    assert "/api/twin/chat" not in str(req.url)
+
+    payload = json.loads(req.content.decode("utf-8"))
+    assert payload == {
+        "persona_handle": "harshal",
+        "message": "Tell me about the hackathon!",
+        "history": [
+            {"role": "user", "content": "Previous question"},
+            {"role": "assistant", "content": "Previous answer"},
+        ],
+        "channel": "voice",
+        "session_id": "sess-1",
+    }
+
+    spoken = "".join(chunks)
+    assert "Hey there," in spoken
+    assert "glad to chat!" in spoken
+    assert "[MOOD:" not in spoken
+    assert "<mood" not in spoken
+    assert "</mood>" not in spoken
+
+    assert len(room.local_participant.published) == 2
+    assert room.local_participant.published[0]["topic"] == "twin.state"
+    assert room.local_participant.published[0]["data"] == {
+        "type": "mood",
+        "mood": "happy",
+        "intensity": 0.85,
+    }
+    assert room.local_participant.published[1]["topic"] == "twin.state"
+    assert room.local_participant.published[1]["data"] == {
+        "type": "memory",
+        "id": "mem-1",
+        "image_url": "https://cdn.example.com/mem1.jpg",
+        "caption": "Hackathon win",
+        "date": "2025-05-01",
+    }
+    assert "mem-1" in memory_cache
+    assert timings_seen == [{"ttft_ms": 142.5, "total_ms": 380.0}]
+
+
+@pytest.mark.asyncio
+async def test_twin_tts_locks_single_tier_per_session(tmp_path: Path):
+    from agent.twin_tts import TwinTTS, run_with_filler
+
+    opus_audio = _make_ogg_opus_bytes(sample_rate=48000, duration_ms=100)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    warm_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal warm_count
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append((request.url.path, body))
+        if request.url.path == "/api/voice/warm":
+            warm_count += 1
+            return httpx.Response(200, json={"tier": "t1", "warming": False})
+        if request.url.path == "/api/tts":
+            assert body["tier"] == "t1"
+            if body["text"] == "fail please":
+                return httpx.Response(502, json={"detail": "TTS synthesis failed"})
+            return httpx.Response(
+                200,
+                content=opus_audio,
+                headers={
+                    "content-type": "audio/ogg; codecs=opus",
+                    "X-TTS-Tier": "t1",
+                    "X-TTS-Cached": "false",
+                },
+            )
+        return httpx.Response(404)
+
+    ttfb_samples: list[float] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        twin_tts = TwinTTS(
+            api_base_url="http://backend:8000",
+            persona_handle="harshal",
+            client=client,
+            on_ttfb=ttfb_samples.append,
+        )
+
+        # Tier resolved exactly once and locked for the whole session.
+        assert await twin_tts.resolve_tier() == "t1"
+        assert await twin_tts.resolve_tier() == "t1"
+        assert warm_count == 1
+        assert twin_tts.locked_tier == "t1"
+
+        stream1 = twin_tts.synthesize("[MOOD: happy] Hello world.")
+        frames: list[rtc.AudioFrame] = []
+        async for ev in stream1:
+            frames.append(ev.frame)
+        await stream1.aclose()
+
+        assert len(frames) > 0
+        assert all(isinstance(f, rtc.AudioFrame) for f in frames)
+        assert all(f.sample_rate == twin_tts.sample_rate for f in frames)
+        assert all(f.num_channels == 1 for f in frames)
+        assert sum(f.samples_per_channel for f in frames) > 0
+        assert len(ttfb_samples) == 1 and ttfb_samples[0] >= 0.0
+
+        # A second turn must stay on t1 even after a failure (never switch tiers mid-call).
+        from livekit.agents.types import APIConnectOptions
+
+        stream2 = twin_tts.synthesize("fail please", conn_options=APIConnectOptions(max_retry=0))
+        with pytest.raises(Exception):
+            async for _ in stream2:
+                pass
+        await stream2.aclose()
+        assert twin_tts.locked_tier == "t1"
+
+    tts_calls = [body for path, body in calls if path == "/api/tts"]
+    assert len(tts_calls) == 2
+    assert all(c["tier"] == "t1" for c in tts_calls)
+    assert tts_calls[0]["text"] == "Hello world."
+    assert tts_calls[0]["persona_handle"] == "harshal"
+    assert tts_calls[0]["tier"] == "t1"
+    assert tts_calls[1]["tier"] == "t1"
+    assert warm_count == 1
+
+    # Filler clip plays when a tool call takes > 350 ms, and does NOT play when fast.
+    filler_dir = tmp_path / "fillers"
+    filler_dir.mkdir()
+    (filler_dir / "hmm.ogg").write_bytes(opus_audio)
+    played: list[str] = []
+
+    async def slow_tool() -> str:
+        await asyncio.sleep(0.45)
+        return "done"
+
+    async def fast_tool() -> str:
+        await asyncio.sleep(0.05)
+        return "quick"
+
+    async def record_filler(name: str) -> None:
+        played.append(name)
+
+    assert await run_with_filler(fast_tool(), filler_name="hmm", delay_s=0.35, play_filler=record_filler) == "quick"
+    assert played == []
+    assert await run_with_filler(slow_tool(), filler_name="hmm", delay_s=0.35, play_filler=record_filler) == "done"
+    assert played == ["hmm"]
+
+
+@pytest.mark.asyncio
+async def test_log_turn_posts_to_internal_logs_never_chat():
+    from agent.main import log_turn
+
+    captured: list[httpx.Request] = []
+    persona_id = str(uuid.uuid4())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"status": "logged", "id": str(uuid.uuid4())})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ok = await log_turn(
+            "http://backend:8000",
+            "secret-xyz",
+            persona_id=persona_id,
+            session_id="sess-42",
+            sender_type="persona",
+            message_text="Hey there!",
+            channel="voice",
+            is_audio=True,
+            client=client,
+        )
+
+    assert ok is True
+    assert len(captured) == 1
+    req = captured[0]
+    assert str(req.url) == "http://backend:8000/internal/logs"
+    assert "/api/twin/chat" not in str(req.url)
+    assert req.headers.get("x-internal-secret") == "secret-xyz"
+    assert json.loads(req.content.decode("utf-8")) == {
+        "persona_id": persona_id,
+        "channel": "voice",
+        "session_id": "sess-42",
+        "sender_type": "persona",
+        "message_text": "Hey there!",
+        "is_audio": True,
+        "audio_url": None,
+    }
+
+
+def _parse_mem_limit_mb(raw: str) -> float:
+    text = str(raw).strip().lower()
+    if text.endswith("g") or text.endswith("gb"):
+        return float(text.rstrip("gb")) * 1024.0
+    if text.endswith("m") or text.endswith("mb"):
+        return float(text.rstrip("mb"))
+    if text.endswith("k") or text.endswith("kb"):
+        return float(text.rstrip("kb")) / 1024.0
+    return float(text) / (1024.0 * 1024.0)
+
+
+def test_compose_has_no_db_or_livekit_by_default_and_memory_limits_under_560m():
+    compose_path = REPO_ROOT / "infra" / "docker-compose.yml"
+    selfhost_path = REPO_ROOT / "infra" / "docker-compose.selfhost-lk.yml"
+    prod_path = REPO_ROOT / "infra" / "docker-compose.prod.yml"
+
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    services = compose["services"]
+
+    assert set(services.keys()) == {"caddy", "backend", "agent"}
+    assert "db" not in services
+    assert "livekit" not in services
+
+    assert _parse_mem_limit_mb(services["caddy"]["mem_limit"]) == 64.0
+    assert _parse_mem_limit_mb(services["backend"]["mem_limit"]) == 200.0
+    assert _parse_mem_limit_mb(services["agent"]["mem_limit"]) == 280.0
+    total_mb = sum(_parse_mem_limit_mb(s["mem_limit"]) for s in services.values())
+    assert total_mb <= 550.0
+    assert total_mb < 560.0
+
+    # Ensure local turn-detector preload is disabled in container env.
+    agent_env = services["agent"].get("environment", {})
+    if isinstance(agent_env, list):
+        assert any("LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0" in item for item in agent_env)
+    else:
+        assert str(agent_env.get("LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE")) == "0"
+
+    selfhost = yaml.safe_load(selfhost_path.read_text(encoding="utf-8"))
+    assert "livekit" in selfhost["services"]
+    assert _parse_mem_limit_mb(selfhost["services"]["livekit"]["mem_limit"]) == 128.0
+    volumes = selfhost["services"]["livekit"].get("volumes", [])
+    assert any("livekit.yaml" in v for v in volumes)
+
+    prod = yaml.safe_load(prod_path.read_text(encoding="utf-8"))
+    assert set(prod["services"].keys()) == {"caddy", "backend", "agent"}
+
+
+def test_turn_handling_cloud_vs_selfhosted_never_loads_local_model(monkeypatch):
+    from livekit.agents import inference
+
+    from agent.main import build_turn_handling, parse_dispatch_metadata
+
+    monkeypatch.setenv("LIVEKIT_API_KEY", "lk-test-key")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "s" * 36)
+    cloud_cfg = build_turn_handling("cloud")
+    assert isinstance(cloud_cfg["turn_detection"], inference.TurnDetector)
+    assert cloud_cfg["turn_detection"]._model == "turn-detector-v1"
+    assert cloud_cfg["turn_detection"]._local_fallback is False
+    assert cloud_cfg["turn_detection"]._cloud_opts is not None
+
+    monkeypatch.delenv("LIVEKIT_API_KEY", raising=False)
+    monkeypatch.delenv("LIVEKIT_API_SECRET", raising=False)
+    monkeypatch.delenv("LIVEKIT_INFERENCE_API_KEY", raising=False)
+    monkeypatch.delenv("LIVEKIT_INFERENCE_API_SECRET", raising=False)
+    cloud_no_creds = build_turn_handling("cloud")
+    assert cloud_no_creds["turn_detection"] == "vad"
+    assert cloud_no_creds["min_endpointing_delay"] == 0.55
+
+    selfhosted_cfg = build_turn_handling("selfhosted")
+    assert selfhosted_cfg["turn_detection"] == "vad"
+    assert selfhosted_cfg["min_endpointing_delay"] == 0.55
+
+    assert parse_dispatch_metadata(
+        json.dumps({"persona_handle": "alice", "session_id": "sess-99"}),
+        default_handle="harshal",
+        default_session_id="room-1",
+    ) == ("alice", "sess-99")
+    assert parse_dispatch_metadata(
+        "bob",
+        default_handle="harshal",
+        default_session_id="room-1",
+    ) == ("bob", "room-1")
+
+
+@pytest.mark.asyncio
+async def test_twin_tools_execute_expected_contracts():
+    from agent.twin_tools import TwinToolContext, build_twin_tools
+
+    room = _FakeRoom()
+    announcements: list[str] = []
+    streamed_urls: list[str] = []
+    requests_seen: list[httpx.Request] = []
+    persona_id = str(uuid.uuid4())
+    song_id = str(uuid.uuid4())
+    poll_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_calls
+        requests_seen.append(request)
+        if request.url.path == "/api/spotify/now-playing":
+            return httpx.Response(200, json={"track": "Nights", "artist": "Frank Ocean", "isPlaying": True})
+        if request.url.path == "/api/songs" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"song": {"id": song_id, "status": "queued", "mix_url": None}, "cached": False},
+            )
+        if request.url.path == f"/api/songs/{song_id}" and request.method == "GET":
+            poll_calls += 1
+            if poll_calls < 2:
+                return httpx.Response(200, json={"id": song_id, "status": "running", "mix_url": None})
+            return httpx.Response(
+                200,
+                json={"id": song_id, "status": "ready", "mix_url": "https://cdn.example.com/mix.opus"},
+            )
+        if request.url.path == "/internal/logs":
+            return httpx.Response(200, json={"status": "logged", "id": str(uuid.uuid4())})
+        return httpx.Response(404)
+
+    async def announce(msg: str) -> None:
+        announcements.append(msg)
+
+    async def stream_url(url: str) -> None:
+        streamed_urls.append(url)
+
+    memory_cache = {
+        "mem-42": {
+            "id": "mem-42",
+            "image_url": "https://cdn.example.com/trip.jpg",
+            "caption": "Tokyo ramen late night",
+            "date": "2025-11-12",
+        }
+    }
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ctx = TwinToolContext(
+            api_base_url="http://backend:8000",
+            persona_handle="harshal",
+            persona_id=persona_id,
+            session_id="sess-tools",
+            internal_secret="sec",
+            memory_cache=memory_cache,
+            room=room,
+            http_client=client,
+            announce_fn=announce,
+            stream_audio_url_fn=stream_url,
+            poll_interval_s=0.01,
+            song_timeout_s=1.0,
+        )
+        tools = {t.info.name: t for t in build_twin_tools(ctx)}
+        assert set(tools.keys()) == {
+            "recall_memory",
+            "show_photo",
+            "now_playing",
+            "sing",
+            "request_human",
+        }
+
+        recalled = await tools["recall_memory"]("Tokyo ramen")
+        assert "mem-42" in recalled and "Tokyo ramen" in recalled
+
+        photo_res = await tools["show_photo"]("mem-42")
+        assert "mem-42" in photo_res
+        assert room.local_participant.published[-1] == {
+            "data": {
+                "type": "photo",
+                "id": "mem-42",
+                "image_url": "https://cdn.example.com/trip.jpg",
+                "caption": "Tokyo ramen late night",
+                "date": "2025-11-12",
+            },
+            "reliable": True,
+            "topic": "twin.state",
+            "destination_identities": [],
+        }
+
+        playing = await tools["now_playing"]()
+        assert "Nights" in playing and "Frank Ocean" in playing
+
+        sing_res = await tools["sing"](topic="midnight coding", genre="synthwave")
+        assert "ready" in sing_res.lower() or "playing" in sing_res.lower()
+        assert announcements == ["Give me a minute, warming up!"]
+        assert streamed_urls == ["https://cdn.example.com/mix.opus"]
+
+        human_res = await tools["request_human"]("Wants to hire for consulting")
+        assert "notified" in human_res.lower() or "requested" in human_res.lower()
+        assert room.local_participant.published[-1]["data"]["type"] == "human_takeover_requested"
+        log_req = [r for r in requests_seen if r.url.path == "/internal/logs"][-1]
+        assert log_req.headers.get("x-internal-secret") == "sec"
