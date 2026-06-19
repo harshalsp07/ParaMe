@@ -1,80 +1,139 @@
+"""LiveKit token minting supporting Cloud and self-hosted deployments with agent dispatch."""
+
+from __future__ import annotations
+
+import json
 import os
 import uuid
-from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel
+
+from fastapi import APIRouter, Depends, HTTPException
 from livekit import api
-from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from db.session import get_db
 
 router = APIRouter(prefix="/api/livekit", tags=["LiveKit WebRTC"])
+
+DEFAULT_AGENT_NAME = "parame-twin"
+DEFAULT_SELFHOST_URL = "ws://localhost:7880"
+
 
 class TokenRequest(BaseModel):
     handle: str
     room_name: str | None = None
     participant_name: str | None = None
+    session_id: str | None = None
+
 
 class TokenResponse(BaseModel):
     token: str
     room_name: str
+    session_id: str
     livekit_url: str
+    livekit_mode: str
     avatar_glb_url: str
     display_name: str
     bio: str | None = None
 
+
+def _resolve_livekit_config() -> tuple[str, str, str, str, str]:
+    api_key = os.environ.get("LIVEKIT_API_KEY", "").strip()
+    api_secret = os.environ.get("LIVEKIT_API_SECRET", "").strip()
+    if not api_key or not api_secret:
+        raise HTTPException(status_code=503, detail="LiveKit is not configured")
+
+    raw_url = (
+        os.environ.get("LIVEKIT_URL", "").strip()
+        or os.environ.get("NEXT_PUBLIC_LIVEKIT_URL", "").strip()
+    )
+    raw_mode = os.environ.get("LIVEKIT_MODE", "").strip().lower()
+    if raw_mode in ("cloud", "selfhosted"):
+        mode = raw_mode
+    elif raw_url.startswith("wss://") and ".livekit.cloud" in raw_url:
+        mode = "cloud"
+    else:
+        mode = "selfhosted"
+
+    if not raw_url:
+        if mode == "cloud":
+            raise HTTPException(status_code=503, detail="LIVEKIT_URL is not configured")
+        raw_url = DEFAULT_SELFHOST_URL
+
+    agent_name = os.environ.get("LIVEKIT_AGENT_NAME", "").strip() or DEFAULT_AGENT_NAME
+    return api_key, api_secret, raw_url, mode, agent_name
+
+
 @router.post("/token", response_model=TokenResponse)
 async def generate_livekit_token(req: TokenRequest, db: AsyncSession = Depends(get_db)):
-    """Generates an ephemeral WebRTC access token for a visitor to call a digital twin."""
-    livekit_api_key = os.environ.get("LIVEKIT_API_KEY")
-    livekit_api_secret = os.environ.get("LIVEKIT_API_SECRET")
-    if not livekit_api_key or not livekit_api_secret:
-        raise RuntimeError("LIVEKIT_API_KEY and LIVEKIT_API_SECRET must be set")
+    """Generate an ephemeral WebRTC token with explicit RoomConfiguration agent dispatch."""
+    api_key, api_secret, livekit_url, mode, agent_name = _resolve_livekit_config()
+    handle = req.handle.strip().lower()
 
-    # Look up the persona by handle (e.g. 'harshal')
-    query = text("""
-        SELECT id, handle, display_name, bio, avatar_glb_url, system_prompt
-        FROM personas 
-        WHERE handle = :handle
-        LIMIT 1
-    """)
-    result = await db.execute(query, {"handle": req.handle.lower()})
+    result = await db.execute(
+        text(
+            """
+            SELECT id, handle, display_name, bio, avatar_glb_url, system_prompt, is_public
+            FROM personas
+            WHERE handle = :handle AND is_public = true
+            LIMIT 1
+            """
+        ),
+        {"handle": handle},
+    )
     persona = result.fetchone()
-    
-    # Fallback to default demo persona if not yet in DB
-    avatar_url = "https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb"
-    display_name = req.handle.capitalize()
-    bio = f"Digital Twin of {display_name}"
-    persona_id = str(uuid.uuid4())
-    
-    if persona:
-        persona_id = str(persona.id)
-        avatar_url = persona.avatar_glb_url
-        display_name = persona.display_name
-        bio = persona.bio
+    if not persona:
+        raise HTTPException(status_code=404, detail="Persona not found")
 
-    room_name = req.room_name or f"room_{req.handle}_{uuid.uuid4().hex[:8]}"
-    participant_identity = req.participant_name or f"visitor_{uuid.uuid4().hex[:6]}"
-    
-    # Generate LiveKit JWT Token
-    token = api.AccessToken(livekit_api_key, livekit_api_secret) \
-        .with_identity(participant_identity) \
-        .with_name(participant_identity) \
-        .with_metadata(persona_id) \
-        .with_grants(api.VideoGrants(
-            room_join=True,
-            room=room_name,
-            can_publish=True,
-            can_subscribe=True,
-            can_publish_data=True
-        )).to_jwt()
+    persona_id = str(persona.id)
+    room_name = (req.room_name or "").strip() or f"room_{handle}_{uuid.uuid4().hex[:8]}"
+    session_id = (req.session_id or "").strip() or room_name
+    participant_identity = (
+        (req.participant_name or "").strip() or f"visitor_{uuid.uuid4().hex[:6]}"
+    )
 
-    livekit_public_url = os.environ.get("NEXT_PUBLIC_LIVEKIT_URL", "ws://localhost:7880")
+    dispatch_metadata = json.dumps(
+        {
+            "persona_handle": handle,
+            "persona_id": persona_id,
+            "session_id": session_id,
+        }
+    )
+    room_config = api.RoomConfiguration(
+        agents=[
+            api.RoomAgentDispatch(
+                agent_name=agent_name,
+                metadata=dispatch_metadata,
+            )
+        ]
+    )
+
+    token = (
+        api.AccessToken(api_key, api_secret)
+        .with_identity(participant_identity)
+        .with_name(participant_identity)
+        .with_metadata(persona_id)
+        .with_grants(
+            api.VideoGrants(
+                room_join=True,
+                room=room_name,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+            )
+        )
+        .with_room_config(room_config)
+        .to_jwt()
+    )
 
     return TokenResponse(
         token=token,
         room_name=room_name,
-        livekit_url=livekit_public_url,
-        avatar_glb_url=avatar_url,
-        display_name=display_name,
-        bio=bio
+        session_id=session_id,
+        livekit_url=livekit_url,
+        livekit_mode=mode,
+        avatar_glb_url=persona.avatar_glb_url,
+        display_name=persona.display_name,
+        bio=persona.bio,
     )
