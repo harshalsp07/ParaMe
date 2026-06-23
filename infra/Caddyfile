@@ -1,0 +1,36 @@
+{
+    email admin@harshalsp.com
+}
+
+api.harshalsp.com, parame.harshalsp.com {
+    # Never expose internal agent/webhook-only routes to the public internet.
+    @internal path /internal/* /metrics
+    handle @internal {
+        respond 404
+    }
+
+    @api path /api/* /webhooks/* /docs* /openapi.json
+    handle @api {
+        reverse_proxy backend:8000
+    }
+
+    handle /health {
+        reverse_proxy backend:8000
+    }
+}
+
+:80 {
+    @internal path /internal/* /metrics
+    handle @internal {
+        respond 404
+    }
+
+    @api path /api/* /webhooks/* /docs* /openapi.json
+    handle @api {
+        reverse_proxy backend:8000
+    }
+
+    handle /health {
+        reverse_proxy backend:8000
+    }
+}

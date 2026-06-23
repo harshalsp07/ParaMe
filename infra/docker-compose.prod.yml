@@ -1,0 +1,34 @@
+services:
+  caddy:
+    restart: always
+    mem_limit: 64m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backend:
+    restart: always
+    mem_limit: 200m
+    environment:
+      - PORT=8000
+      - ENVIRONMENT=production
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  agent:
+    restart: always
+    mem_limit: 280m
+    environment:
+      - PERSONA_HANDLE=${PERSONA_HANDLE:-harshal}
+      - API_BASE_URL=http://backend:8000
+      - LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

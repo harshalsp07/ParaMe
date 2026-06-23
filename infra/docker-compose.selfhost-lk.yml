@@ -1,0 +1,28 @@
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: parame_livekit
+    restart: unless-stopped
+    mem_limit: 128m
+    command: --config /etc/livekit.yaml
+    environment:
+      - "LIVEKIT_KEYS=${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    networks:
+      - parame_net
+
+  backend:
+    environment:
+      - LIVEKIT_MODE=selfhosted
+
+  agent:
+    environment:
+      - LIVEKIT_MODE=selfhosted
+    depends_on:
+      - backend
+      - livekit
