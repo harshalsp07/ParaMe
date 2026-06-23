@@ -61,3 +61,8 @@ caddy_config/
 .env.example.save
 twin-core/target/
 twin-core/pkg/
+frontend/public/wasm/
+frontend/public/headaudio/
+!frontend/lib/
+frontend/lib/*
+!frontend/lib/twin/

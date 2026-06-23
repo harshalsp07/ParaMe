@@ -1,0 +1,775 @@
+/**
+ * Unified audio-to-face playback bus routing every twin sound through a single
+ * 40 ms speaker DelayNode (so visual lips lead heard sound), `@met4citizen/headaudio`
+ * AudioWorklet viseme detection, and `twin-core::ExpressionTimeline` timelines.
+ */
+
+import {
+  ARKIT_COUNT,
+  HEADAUDIO_VISEME_TO_OCULUS_INDEX,
+  VISEME_COUNT,
+  loadTwinCore as defaultLoadTwinCore,
+  type TwinCoreExports,
+  type TwinExpressionTimeline,
+} from './wasm-loader';
+
+export const SPEAKER_DELAY_SECONDS = 0.04;
+export const HEADAUDIO_JS_URL = '/headaudio/headaudio.min.mjs';
+export const HEADWORKLET_URL = '/headaudio/headworklet.min.mjs';
+export const HEADAUDIO_MODEL_URL = '/headaudio/model-en-mixed.bin';
+
+export type PlaybackState = 'idle' | 'speaking' | 'singing';
+export type LipSyncSource = 'phonemes' | 'headaudio' | 'arkit';
+
+export interface PhonemeEvent {
+  t_ms: number;
+  dur_ms: number;
+  viseme: string;
+}
+
+export interface LipSyncFrame {
+  tMs: number;
+  source: LipSyncSource;
+  visemes: Float32Array;
+  arkit: Float32Array | null;
+  energy: number;
+}
+
+export interface SongHandle {
+  play(): Promise<void>;
+  pause(): void;
+  seek(timeMs: number): void;
+  getCurrentTimeMs(): number;
+  readonly durationMs: number;
+  dispose(): void;
+}
+
+export interface HeadAudioNodeLike extends AudioNode {
+  onvalue: ((key: string, value: number) => void) | null;
+  onended: (() => void) | null;
+  loadModel(url: string): Promise<void>;
+  start(): void;
+  stop(): void;
+  resetAll(): void;
+  update(dt: number): void;
+}
+
+export type HeadAudioConstructor = new (
+  audioCtx: AudioContext,
+  options?: Record<string, unknown>
+) => HeadAudioNodeLike;
+
+export interface VoiceBusOptions {
+  createAudioContext?: () => AudioContext;
+  loadHeadAudio?: () => Promise<HeadAudioConstructor>;
+  loadTwinCore?: () => Promise<TwinCoreExports>;
+  fetchFn?: typeof fetch;
+  nowMs?: () => number;
+  workletUrl?: string;
+  modelUrl?: string;
+  speakerDelaySeconds?: number;
+}
+
+interface QueuedSentence {
+  audio: ArrayBuffer;
+  mimeType: string;
+  phonemes?: PhonemeEvent[];
+  resolve: () => void;
+}
+
+interface ActiveSongController {
+  readonly handle: SongHandle;
+  getCurrentTimeMs(): number;
+  dispose(): void;
+}
+
+function clampUnit(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return value >= 1 ? 1 : value;
+}
+
+async function defaultLoadHeadAudio(): Promise<HeadAudioConstructor> {
+  const url: string = HEADAUDIO_JS_URL;
+  const mod = (await import(/* webpackIgnore: true */ url)) as {
+    HeadAudio: HeadAudioConstructor;
+  };
+  return mod.HeadAudio;
+}
+
+function defaultCreateAudioContext(): AudioContext {
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  return new Ctor();
+}
+
+export class VoiceBus {
+  private readonly createAudioContext: () => AudioContext;
+  private readonly loadHeadAudio: () => Promise<HeadAudioConstructor>;
+  private readonly loadTwinCoreFn: () => Promise<TwinCoreExports>;
+  private readonly fetchFn: typeof fetch;
+  private readonly nowMs: () => number;
+  private readonly workletUrl: string;
+  private readonly modelUrl: string;
+  private readonly speakerDelaySeconds: number;
+
+  private audioCtx: AudioContext | null = null;
+  private delayNode: DelayNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private analyserBuf: Float32Array<ArrayBuffer> = new Float32Array(256);
+  private headAudio: HeadAudioNodeLike | null = null;
+  private initPromise: Promise<void> | null = null;
+
+  private readonly headAudioVisemes = new Float32Array(VISEME_COUNT);
+  private readonly visemeScratch = new Float32Array(VISEME_COUNT);
+  private readonly arkitScratch = new Float32Array(ARKIT_COUNT);
+
+  private readonly frameListeners = new Set<(frame: LipSyncFrame) => void>();
+  private readonly stateListeners = new Set<(state: PlaybackState) => void>();
+  private state: PlaybackState = 'idle';
+
+  private rafId: number | null = null;
+  private lastRafMs = 0;
+  private activeSource: LipSyncSource | null = null;
+
+  // Sentence queue state
+  private sentenceQueue: QueuedSentence[] = [];
+  private sentenceLoopRunning = false;
+  private activeSentence: QueuedSentence | null = null;
+  private activeSentenceSource: AudioBufferSourceNode | null = null;
+  private activeSentenceTimeline: TwinExpressionTimeline | null = null;
+  private activeSentenceStartMs = 0;
+  private activeSentenceUsesHeadAudio = false;
+  private interruptEpoch = 0;
+
+  // Remote WebRTC track state
+  private remoteSource: MediaStreamAudioSourceNode | null = null;
+
+  // Song playback state
+  private activeSong: ActiveSongController | null = null;
+  private activeSongTimeline: TwinExpressionTimeline | null = null;
+
+  constructor(options: VoiceBusOptions = {}) {
+    this.createAudioContext = options.createAudioContext ?? defaultCreateAudioContext;
+    this.loadHeadAudio = options.loadHeadAudio ?? defaultLoadHeadAudio;
+    this.loadTwinCoreFn = options.loadTwinCore ?? defaultLoadTwinCore;
+    this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
+    this.nowMs = options.nowMs ?? (() => performance.now());
+    this.workletUrl = options.workletUrl ?? HEADWORKLET_URL;
+    this.modelUrl = options.modelUrl ?? HEADAUDIO_MODEL_URL;
+    this.speakerDelaySeconds = options.speakerDelaySeconds ?? SPEAKER_DELAY_SECONDS;
+  }
+
+  /**
+   * Resumes `AudioContext` on user gesture and registers the `HeadAudio`
+   * AudioWorklet + model exactly once.
+   */
+  async unlock(): Promise<void> {
+    if (!this.audioCtx) {
+      this.audioCtx = this.createAudioContext();
+    }
+    const ctx = this.audioCtx;
+
+    if (ctx.state !== 'running') {
+      await ctx.resume();
+    }
+
+    if (!this.initPromise) {
+      const pending = (async () => {
+        const delayNode = ctx.createDelay(1.0);
+        delayNode.delayTime.value = this.speakerDelaySeconds;
+        delayNode.connect(ctx.destination);
+        this.delayNode = delayNode;
+
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        this.analyser = analyser;
+        this.analyserBuf = new Float32Array(analyser.fftSize);
+        delayNode.connect(analyser);
+
+        await ctx.audioWorklet.addModule(this.workletUrl);
+        const HeadAudioCtor = await this.loadHeadAudio();
+        const headAudio = new HeadAudioCtor(ctx);
+        headAudio.onvalue = (key: string, value: number) => {
+          const idx = HEADAUDIO_VISEME_TO_OCULUS_INDEX[key];
+          if (idx !== undefined) {
+            this.headAudioVisemes[idx] = clampUnit(value);
+          }
+        };
+        await headAudio.loadModel(this.modelUrl);
+        this.headAudio = headAudio;
+      })();
+
+      this.initPromise = pending;
+      pending.catch(() => {
+        if (this.initPromise === pending) {
+          this.initPromise = null;
+        }
+      });
+    }
+
+    await this.initPromise;
+  }
+
+  /**
+   * Enqueues a TTS sentence for sequential gapless playback.
+   * When `phonemes` are provided, `ExpressionTimeline` drives visemes directly
+   * and audio routes solely through the 40 ms speaker DelayNode.
+   * Otherwise, audio feeds both `HeadAudio` and the 40 ms DelayNode.
+   */
+  async playSentence(
+    audio: ArrayBuffer,
+    mimeType: string,
+    phonemes?: PhonemeEvent[]
+  ): Promise<void> {
+    await this.unlock();
+
+    return new Promise<void>((resolve) => {
+      this.sentenceQueue.push({ audio, mimeType, phonemes, resolve });
+      if (!this.sentenceLoopRunning) {
+        void this.pumpSentenceQueue();
+      }
+    });
+  }
+
+  /**
+   * Aborts active and queued sentence playback immediately.
+   */
+  interrupt(): void {
+    this.interruptEpoch += 1;
+
+    const pending = this.sentenceQueue.splice(0, this.sentenceQueue.length);
+    const current = this.activeSentence;
+    this.activeSentence = null;
+
+    if (this.activeSentenceSource) {
+      try {
+        this.activeSentenceSource.onended = null;
+        this.activeSentenceSource.stop();
+      } catch {
+        // Source may have already stopped.
+      }
+      this.activeSentenceSource.disconnect();
+      this.activeSentenceSource = null;
+    }
+
+    if (this.activeSentenceUsesHeadAudio) {
+      this.headAudio?.stop();
+      this.headAudioVisemes.fill(0);
+      this.activeSentenceUsesHeadAudio = false;
+    }
+
+    this.releaseSentenceTimeline();
+
+    if (current) {
+      current.resolve();
+    }
+    for (const item of pending) {
+      item.resolve();
+    }
+
+    this.refreshPlaybackState();
+  }
+
+  /**
+   * Routes a LiveKit WebRTC remote audio track through `HeadAudio` and the
+   * 40 ms speaker DelayNode.
+   */
+  attachRemoteTrack(track: MediaStreamTrack): void {
+    if (!this.audioCtx || !this.delayNode || !this.headAudio) {
+      console.warn('VoiceBus.attachRemoteTrack called before unlock()');
+      return;
+    }
+
+    this.detachRemoteTrack();
+
+    const stream = new MediaStream([track]);
+    const mediaSource = this.audioCtx.createMediaStreamSource(stream);
+    mediaSource.connect(this.headAudio);
+    mediaSource.connect(this.delayNode);
+    this.remoteSource = mediaSource;
+
+    this.headAudioVisemes.fill(0);
+    this.headAudio.start();
+    this.activeSource = 'headaudio';
+    this.setPlaybackState('speaking');
+    this.startFrameLoop();
+  }
+
+  /**
+   * Disconnects the currently attached WebRTC remote audio track.
+   */
+  detachRemoteTrack(): void {
+    if (!this.remoteSource) {
+      return;
+    }
+
+    this.remoteSource.disconnect();
+    this.remoteSource = null;
+    this.headAudio?.stop();
+    this.headAudioVisemes.fill(0);
+
+    this.refreshPlaybackState();
+  }
+
+  /**
+   * Plays a song mix through the 40 ms speaker DelayNode.
+   * Prefers neural ARKit-52 `expressionsUrl` synced to `ctx.currentTime`,
+   * falling back to silent `vocalsUrl` routed solely into `HeadAudio`.
+   */
+  async playSong(
+    mixUrl: string,
+    vocalsUrl: string,
+    expressionsUrl?: string
+  ): Promise<SongHandle> {
+    await this.unlock();
+    const ctx = this.audioCtx!;
+    const delayNode = this.delayNode!;
+    const headAudio = this.headAudio!;
+
+    if (this.activeSong) {
+      this.activeSong.dispose();
+    }
+
+    const mixBuffer = await this.fetchAndDecodeAudio(ctx, mixUrl);
+
+    let arkitTimeline: TwinExpressionTimeline | null = null;
+    let vocalsBuffer: AudioBuffer | null = null;
+
+    if (expressionsUrl) {
+      try {
+        const res = await this.fetchFn(expressionsUrl);
+        if (!res.ok) {
+          throw new Error(`expressions fetch failed with status ${res.status}`);
+        }
+        const json = await res.text();
+        const twinCore = await this.loadTwinCoreFn();
+        const timeline = new twinCore.ExpressionTimeline();
+        timeline.load_arkit_frames_json(json);
+        arkitTimeline = timeline;
+      } catch (err) {
+        console.warn('VoiceBus: falling back to silent vocals for song lip-sync', err);
+      }
+    }
+
+    if (!arkitTimeline) {
+      vocalsBuffer = await this.fetchAndDecodeAudio(ctx, vocalsUrl);
+    }
+
+    const durationMs = Math.max(0, mixBuffer.duration * 1000);
+    const usesArkit = arkitTimeline !== null;
+    this.activeSongTimeline = arkitTimeline;
+
+    let mixSource: AudioBufferSourceNode | null = null;
+    let vocalsSource: AudioBufferSourceNode | null = null;
+    let offsetMs = 0;
+    let startedAtCtxMs = 0;
+    let playing = false;
+    let disposed = false;
+
+    const stopSources = () => {
+      if (mixSource) {
+        try {
+          mixSource.onended = null;
+          mixSource.stop();
+        } catch {
+          // Source may already be stopped.
+        }
+        mixSource.disconnect();
+        mixSource = null;
+      }
+      if (vocalsSource) {
+        try {
+          vocalsSource.onended = null;
+          vocalsSource.stop();
+        } catch {
+          // Source may already be stopped.
+        }
+        vocalsSource.disconnect();
+        vocalsSource = null;
+      }
+    };
+
+    const startSourcesFrom = (fromMs: number) => {
+      stopSources();
+      const clampedMs = Math.min(Math.max(0, fromMs), durationMs);
+      const offsetSec = clampedMs / 1000;
+
+      const nextMix = ctx.createBufferSource();
+      nextMix.buffer = mixBuffer;
+      nextMix.connect(delayNode);
+      nextMix.start(0, offsetSec);
+      mixSource = nextMix;
+
+      if (!usesArkit && vocalsBuffer) {
+        const nextVocals = ctx.createBufferSource();
+        nextVocals.buffer = vocalsBuffer;
+        // Silent vocals ONLY feed HeadAudio — never delayNode or destination.
+        nextVocals.connect(headAudio);
+        nextVocals.start(0, offsetSec);
+        vocalsSource = nextVocals;
+        headAudio.start();
+      }
+
+      offsetMs = clampedMs;
+      startedAtCtxMs = ctx.currentTime * 1000;
+      playing = true;
+    };
+
+    const getCurrentTimeMs = (): number => {
+      if (disposed) {
+        return 0;
+      }
+      if (!playing) {
+        return offsetMs;
+      }
+      const elapsed = Math.max(0, ctx.currentTime * 1000 - startedAtCtxMs);
+      return Math.min(durationMs, offsetMs + elapsed);
+    };
+
+    const controller: ActiveSongController = {
+      getCurrentTimeMs,
+      dispose: () => {
+        if (disposed) {
+          return;
+        }
+        disposed = true;
+        playing = false;
+        offsetMs = 0;
+        stopSources();
+
+        if (!usesArkit) {
+          headAudio.stop();
+          this.headAudioVisemes.fill(0);
+        }
+
+        if (arkitTimeline) {
+          arkitTimeline.free();
+          if (this.activeSongTimeline === arkitTimeline) {
+            this.activeSongTimeline = null;
+          }
+        }
+
+        if (this.activeSong === controller) {
+          this.activeSong = null;
+          this.refreshPlaybackState();
+        }
+      },
+      handle: {
+        durationMs,
+        getCurrentTimeMs,
+        play: async () => {
+          if (disposed || playing) {
+            return;
+          }
+          if (ctx.state !== 'running') {
+            await ctx.resume();
+          }
+          startSourcesFrom(offsetMs);
+          if (this.activeSong === controller) {
+            this.activeSource = usesArkit ? 'arkit' : 'headaudio';
+            this.setPlaybackState('singing');
+            this.startFrameLoop();
+          }
+        },
+        pause: () => {
+          if (disposed || !playing) {
+            return;
+          }
+          offsetMs = getCurrentTimeMs();
+          playing = false;
+          stopSources();
+          if (!usesArkit) {
+            headAudio.stop();
+          }
+        },
+        seek: (timeMs: number) => {
+          if (disposed) {
+            return;
+          }
+          const clampedMs = Math.min(Math.max(0, timeMs), durationMs);
+          offsetMs = clampedMs;
+          if (playing) {
+            startSourcesFrom(clampedMs);
+          }
+        },
+        dispose: () => {
+          controller.dispose();
+        },
+      },
+    };
+
+    this.activeSong = controller;
+    startSourcesFrom(0);
+    this.activeSource = usesArkit ? 'arkit' : 'headaudio';
+    this.setPlaybackState('singing');
+    this.startFrameLoop();
+
+    return controller.handle;
+  }
+
+  onFrame(cb: (frame: LipSyncFrame) => void): () => void {
+    this.frameListeners.add(cb);
+    return () => {
+      this.frameListeners.delete(cb);
+    };
+  }
+
+  onPlaybackState(cb: (state: PlaybackState) => void): () => void {
+    this.stateListeners.add(cb);
+    return () => {
+      this.stateListeners.delete(cb);
+    };
+  }
+
+  private async fetchAndDecodeAudio(ctx: AudioContext, url: string): Promise<AudioBuffer> {
+    const res = await this.fetchFn(url);
+    if (!res.ok) {
+      throw new Error(`Audio fetch failed for ${url} with status ${res.status}`);
+    }
+    const buf = await res.arrayBuffer();
+    return ctx.decodeAudioData(buf);
+  }
+
+  private async pumpSentenceQueue(): Promise<void> {
+    this.sentenceLoopRunning = true;
+
+    try {
+      while (this.sentenceQueue.length > 0) {
+        const epoch = this.interruptEpoch;
+        const item = this.sentenceQueue.shift()!;
+        this.activeSentence = item;
+
+        try {
+          await this.playOneSentence(item, epoch);
+        } catch (err) {
+          console.warn('VoiceBus: sentence playback failed', err);
+        } finally {
+          if (this.activeSentence === item) {
+            this.activeSentence = null;
+          }
+          item.resolve();
+        }
+      }
+    } finally {
+      this.sentenceLoopRunning = false;
+      this.refreshPlaybackState();
+    }
+  }
+
+  private async playOneSentence(item: QueuedSentence, epoch: number): Promise<void> {
+    const ctx = this.audioCtx!;
+    const delayNode = this.delayNode!;
+    const headAudio = this.headAudio!;
+
+    const decoded = await ctx.decodeAudioData(item.audio.slice(0));
+    if (epoch !== this.interruptEpoch) {
+      return;
+    }
+
+    const hasPhonemes = Array.isArray(item.phonemes) && item.phonemes.length > 0;
+    let timeline: TwinExpressionTimeline | null = null;
+
+    if (hasPhonemes) {
+      const twinCore = await this.loadTwinCoreFn();
+      if (epoch !== this.interruptEpoch) {
+        return;
+      }
+      timeline = new twinCore.ExpressionTimeline();
+      timeline.load_phonemes_json(JSON.stringify(item.phonemes));
+      this.releaseSentenceTimeline();
+      this.activeSentenceTimeline = timeline;
+    }
+
+    await new Promise<void>((resolve) => {
+      const source = ctx.createBufferSource();
+      source.buffer = decoded;
+      source.connect(delayNode);
+
+      if (hasPhonemes) {
+        this.activeSentenceUsesHeadAudio = false;
+        this.activeSource = 'phonemes';
+      } else {
+        source.connect(headAudio);
+        this.headAudioVisemes.fill(0);
+        headAudio.start();
+        this.activeSentenceUsesHeadAudio = true;
+        this.activeSource = 'headaudio';
+      }
+
+      this.activeSentenceSource = source;
+      this.activeSentenceStartMs = this.nowMs();
+      this.setPlaybackState('speaking');
+      this.startFrameLoop();
+
+      const finish = () => {
+        if (this.activeSentenceSource === source) {
+          source.onended = null;
+          source.disconnect();
+          this.activeSentenceSource = null;
+        }
+        if (this.activeSentenceUsesHeadAudio) {
+          headAudio.stop();
+          this.headAudioVisemes.fill(0);
+          this.activeSentenceUsesHeadAudio = false;
+        }
+        if (timeline && this.activeSentenceTimeline === timeline) {
+          this.releaseSentenceTimeline();
+        }
+        resolve();
+      };
+
+      // Tie interrupt cancellation to this sentence's promise resolution.
+      const prevResolve = item.resolve;
+      item.resolve = () => {
+        prevResolve();
+        resolve();
+      };
+
+      source.onended = finish;
+      source.start(0);
+    });
+  }
+
+  private releaseSentenceTimeline(): void {
+    if (this.activeSentenceTimeline) {
+      this.activeSentenceTimeline.free();
+      this.activeSentenceTimeline = null;
+    }
+  }
+
+  private refreshPlaybackState(): void {
+    if (this.activeSong) {
+      this.activeSource = this.activeSongTimeline ? 'arkit' : 'headaudio';
+      this.setPlaybackState('singing');
+      this.startFrameLoop();
+      return;
+    }
+    if (this.remoteSource) {
+      this.activeSource = 'headaudio';
+      this.setPlaybackState('speaking');
+      this.startFrameLoop();
+      return;
+    }
+    if (this.activeSentenceSource) {
+      this.activeSource = this.activeSentenceTimeline ? 'phonemes' : 'headaudio';
+      this.setPlaybackState('speaking');
+      this.startFrameLoop();
+      return;
+    }
+
+    this.activeSource = null;
+    this.stopFrameLoop();
+    this.setPlaybackState('idle');
+  }
+
+  private setPlaybackState(next: PlaybackState): void {
+    if (this.state === next) {
+      return;
+    }
+    this.state = next;
+    for (const cb of this.stateListeners) {
+      cb(next);
+    }
+  }
+
+  private startFrameLoop(): void {
+    if (this.rafId !== null) {
+      return;
+    }
+    this.lastRafMs = this.nowMs();
+    const tick = (frameTimeMs: number) => {
+      this.rafId = null;
+      if (!this.activeSource) {
+        return;
+      }
+
+      const now = Number.isFinite(frameTimeMs) ? frameTimeMs : this.nowMs();
+      const dtMs = Math.max(0, Math.min(100, now - this.lastRafMs));
+      this.lastRafMs = now;
+
+      this.emitFrame(now, dtMs);
+
+      if (this.activeSource) {
+        this.rafId = requestAnimationFrame(tick);
+      }
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  private stopFrameLoop(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private emitFrame(nowMs: number, dtMs: number): void {
+    const energy = this.measureEnergy();
+    const source = this.activeSource;
+    if (!source) {
+      return;
+    }
+
+    if (source === 'arkit' && this.activeSong && this.activeSongTimeline) {
+      const songMs = this.activeSong.getCurrentTimeMs();
+      this.activeSongTimeline.sample_arkit(songMs, this.arkitScratch);
+      const frame: LipSyncFrame = {
+        tMs: songMs,
+        source: 'arkit',
+        visemes: new Float32Array(VISEME_COUNT),
+        arkit: new Float32Array(this.arkitScratch),
+        energy,
+      };
+      this.broadcastFrame(frame);
+      return;
+    }
+
+    if (source === 'phonemes' && this.activeSentenceTimeline) {
+      const elapsedMs = Math.max(0, nowMs - this.activeSentenceStartMs);
+      this.activeSentenceTimeline.sample_visemes(elapsedMs, this.visemeScratch);
+      const frame: LipSyncFrame = {
+        tMs: elapsedMs,
+        source: 'phonemes',
+        visemes: new Float32Array(this.visemeScratch),
+        arkit: null,
+        energy,
+      };
+      this.broadcastFrame(frame);
+      return;
+    }
+
+    if (source === 'headaudio' && this.headAudio) {
+      this.headAudio.update(dtMs);
+      const frame: LipSyncFrame = {
+        tMs: nowMs,
+        source: 'headaudio',
+        visemes: new Float32Array(this.headAudioVisemes),
+        arkit: null,
+        energy,
+      };
+      this.broadcastFrame(frame);
+    }
+  }
+
+  private measureEnergy(): number {
+    if (!this.analyser) {
+      return 0;
+    }
+    this.analyser.getFloatTimeDomainData(this.analyserBuf);
+    let sumSq = 0;
+    for (let i = 0; i < this.analyserBuf.length; i += 1) {
+      const s = this.analyserBuf[i];
+      sumSq += s * s;
+    }
+    return clampUnit(Math.sqrt(sumSq / this.analyserBuf.length));
+  }
+
+  private broadcastFrame(frame: LipSyncFrame): void {
+    for (const cb of this.frameListeners) {
+      cb(frame);
+    }
+  }
+}
