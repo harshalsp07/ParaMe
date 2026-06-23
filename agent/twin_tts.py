@@ -26,6 +26,7 @@ DEFAULT_FRAME_MS = 20
 DEFAULT_EDGE_VOICE = "en-US-ChristopherNeural"
 FILLER_DELAY_S = 0.35
 FILLERS_DIR = Path(__file__).resolve().parent / "fillers"
+VALID_TIERS = frozenset({"t1", "t2", "t3", "fish_api"})
 
 _MOOD_STRIP_RE = re.compile(
     r"\[MOOD:\s*[^\]]*\]|<mood\b[^>]*/?>|</mood\s*>",
@@ -197,6 +198,9 @@ class TwinTTS(tts.TTS):
         self._persona_handle = persona_handle.strip().lower()
         self._voice = voice.strip() or DEFAULT_EDGE_VOICE
         self._locked_tier = locked_tier.strip() if locked_tier else None
+        # Only an explicitly provided tier or one confirmed by an actual /api/tts response
+        # is treated as final; /api/voice/warm may report a warming hint that downgrades on turn 1.
+        self._tier_confirmed = bool(self._locked_tier)
         self._tier_lock = asyncio.Lock()
         self._client = client
         self._on_ttfb = on_ttfb
@@ -205,6 +209,10 @@ class TwinTTS(tts.TTS):
     @property
     def locked_tier(self) -> str | None:
         return self._locked_tier
+
+    @property
+    def tier_confirmed(self) -> bool:
+        return self._tier_confirmed
 
     @property
     def model(self) -> str:
@@ -223,7 +231,7 @@ class TwinTTS(tts.TTS):
         )
 
     async def resolve_tier(self) -> str:
-        """Resolve and permanently lock a single TTS tier for this session via /api/voice/warm."""
+        """Fetch an initial TTS tier hint once via /api/voice/warm (locked on first /api/tts reply)."""
         if self._locked_tier is not None:
             return self._locked_tier
 
@@ -234,6 +242,7 @@ class TwinTTS(tts.TTS):
             owns_client = self._client is None
             client = self._client or httpx.AsyncClient(timeout=5.0)
             chosen = "t3"
+            warming = False
             try:
                 resp = await client.post(
                     f"{self._api_base_url}/api/voice/warm",
@@ -242,20 +251,32 @@ class TwinTTS(tts.TTS):
                 if resp.status_code == 200:
                     data = resp.json()
                     tier = data.get("tier")
-                    if isinstance(tier, str) and tier.strip():
+                    warming = bool(data.get("warming", False))
+                    if isinstance(tier, str) and tier.strip() in VALID_TIERS:
                         chosen = tier.strip()
             except Exception as exc:
-                logger.warning("Tier warm-up failed; locking t3 for session: %s", type(exc).__name__)
+                logger.warning("Tier warm-up failed; hinting t3 for turn 1: %s", type(exc).__name__)
             finally:
                 if owns_client:
                     await client.aclose()
 
             self._locked_tier = chosen
-            logger.info("Locked TTS tier '%s' for persona '%s'", chosen, self._persona_handle)
+            if warming:
+                logger.info(
+                    "Initial TTS tier hint '%s' is still warming for '%s'; will lock confirmed X-TTS-Tier on turn 1",
+                    chosen,
+                    self._persona_handle,
+                )
+            else:
+                logger.info(
+                    "Initial TTS tier hint '%s' for persona '%s'; will confirm on turn 1",
+                    chosen,
+                    self._persona_handle,
+                )
             return chosen
 
     async def synthesize_bytes(self, raw_text: str) -> tuple[bytes, str, str, bool]:
-        """Synthesize audio bytes on the locked tier without switching tiers on failure."""
+        """Synthesize audio bytes on the confirmed locked tier; fail loudly on mid-call mismatch."""
         clean_text = strip_mood_tags(raw_text)
         if not clean_text:
             return b"", "", self._locked_tier or "t3", False
@@ -274,15 +295,37 @@ class TwinTTS(tts.TTS):
             resp = await client.post(f"{self._api_base_url}/api/tts", json=payload)
             if resp.status_code != 200:
                 raise APIStatusError(
-                    f"TTS synthesis failed with HTTP {resp.status_code} on locked tier {tier}",
+                    f"TTS synthesis failed with HTTP {resp.status_code} on tier {tier}",
                     status_code=resp.status_code,
                     body=resp.text[:200],
                 )
             audio = resp.content
             if not audio:
-                raise APIConnectionError(f"TTS returned empty audio on locked tier {tier}")
+                raise APIConnectionError(f"TTS returned empty audio on tier {tier}")
             media_type = resp.headers.get("content-type", "audio/ogg; codecs=opus")
-            used_tier = resp.headers.get("x-tts-tier", tier)
+            raw_used_tier = resp.headers.get("x-tts-tier", "").strip()
+
+            if self._tier_confirmed:
+                if raw_used_tier and raw_used_tier != self._locked_tier:
+                    raise APIConnectionError(
+                        f"TTS tier mismatch mid-call: locked '{self._locked_tier}' but backend returned '{raw_used_tier}'",
+                        retryable=False,
+                    )
+                used_tier = self._locked_tier or tier
+            else:
+                if raw_used_tier in VALID_TIERS:
+                    if raw_used_tier != self._locked_tier:
+                        logger.info(
+                            "Confirmed TTS tier '%s' on turn 1 (warm-up hint was '%s'); locking for session",
+                            raw_used_tier,
+                            self._locked_tier,
+                        )
+                    self._locked_tier = raw_used_tier
+                else:
+                    self._locked_tier = tier
+                self._tier_confirmed = True
+                used_tier = self._locked_tier
+
             cached = resp.headers.get("x-tts-cached", "false").lower() == "true"
             return audio, media_type, used_tier, cached
         except (APIStatusError, APIConnectionError):

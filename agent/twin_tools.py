@@ -3,32 +3,38 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
+import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, BinaryIO
 
+import av
 import httpx
 from livekit import rtc
 from livekit.agents import function_tool
 
 from agent.twin_llm import TWIN_STATE_TOPIC
 from agent.twin_tts import (
+    DEFAULT_FRAME_MS,
     DEFAULT_NUM_CHANNELS,
     DEFAULT_SAMPLE_RATE,
     FILLER_DELAY_S,
     PlayFillerFn,
-    decode_audio_to_frames,
     run_with_filler,
 )
 
 logger = logging.getLogger(__name__)
 
+MAX_SONG_BYTES = 16 * 1024 * 1024
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_SENTINEL = object()
 
 AnnounceFn = Callable[[str], Awaitable[None]]
 StreamAudioUrlFn = Callable[[str], Awaitable[None]]
@@ -61,6 +67,83 @@ async def publish_twin_state(room: rtc.Room | None, payload: dict[str, Any]) -> 
         return False
 
 
+def _produce_frames_from_file(
+    file_obj: BinaryIO,
+    *,
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue[Any],
+    stop_event: threading.Event,
+    sample_rate: int,
+    num_channels: int,
+    frame_ms: int = DEFAULT_FRAME_MS,
+) -> None:
+    """Decode audio incrementally on one thread and push bounded 20 ms AudioFrames to queue."""
+    bytes_per_sample = 2 * num_channels
+    frame_samples = max(1, int(sample_rate * frame_ms / 1000))
+    frame_bytes = frame_samples * bytes_per_sample
+    layout = "mono" if num_channels == 1 else "stereo"
+    resampler = av.AudioResampler(format="s16", layout=layout, rate=sample_rate)
+    pending = bytearray()
+
+    def _enqueue(item: Any) -> bool:
+        while not stop_event.is_set():
+            fut = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+            while not stop_event.is_set():
+                try:
+                    fut.result(timeout=0.05)
+                    return True
+                except TimeoutError:
+                    continue
+                except Exception:
+                    return False
+            fut.cancel()
+        return False
+
+    try:
+        file_obj.seek(0)
+        with av.open(file_obj) as container:
+            audio_stream = next((s for s in container.streams if s.type == "audio"), None)
+            if audio_stream is None:
+                raise ValueError("Song audio contains no audio stream")
+
+            def _drain_resampled(resampled_frames: Any) -> bool:
+                for resampled in resampled_frames:
+                    pending.extend(bytes(resampled.planes[0]))
+                    while len(pending) >= frame_bytes:
+                        chunk = bytes(pending[:frame_bytes])
+                        del pending[:frame_bytes]
+                        frame = rtc.AudioFrame(
+                            data=chunk,
+                            sample_rate=sample_rate,
+                            num_channels=num_channels,
+                            samples_per_channel=frame_samples,
+                        )
+                        if not _enqueue(frame):
+                            return False
+                return True
+
+            for decoded in container.decode(audio_stream):
+                if stop_event.is_set() or not _drain_resampled(resampler.resample(decoded)):
+                    return
+            if not stop_event.is_set():
+                _drain_resampled(resampler.resample(None))
+            if not stop_event.is_set() and pending:
+                usable_len = (len(pending) // bytes_per_sample) * bytes_per_sample
+                if usable_len > 0:
+                    chunk = bytes(pending[:usable_len])
+                    frame = rtc.AudioFrame(
+                        data=chunk,
+                        sample_rate=sample_rate,
+                        num_channels=num_channels,
+                        samples_per_channel=usable_len // bytes_per_sample,
+                    )
+                    _enqueue(frame)
+    except Exception as exc:
+        _enqueue(exc)
+    finally:
+        _enqueue(_SENTINEL)
+
+
 async def stream_audio_url_to_room(
     url: str,
     room: rtc.Room | None,
@@ -68,37 +151,104 @@ async def stream_audio_url_to_room(
     client: httpx.AsyncClient | None = None,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     num_channels: int = DEFAULT_NUM_CHANNELS,
+    max_bytes: int = MAX_SONG_BYTES,
 ) -> None:
-    """Download a finished song mix (e.g. mix.opus) and stream PCM AudioFrames to the room."""
+    """Stream-download a finished song mix (bounded by max_bytes) and decode incrementally."""
     if room is None or getattr(room, "local_participant", None) is None:
         return
 
     owns_client = client is None
     http_client = client or httpx.AsyncClient(timeout=30.0)
+    tmp_file = tempfile.TemporaryFile()
+    total_bytes = 0
     try:
-        resp = await http_client.get(url)
-        resp.raise_for_status()
-        media_type = resp.headers.get("content-type", "audio/ogg; codecs=opus")
-        frames = await asyncio.to_thread(
-            decode_audio_to_frames,
-            resp.content,
-            media_type,
-            sample_rate=sample_rate,
-            num_channels=num_channels,
+        async with http_client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            content_length = resp.headers.get("content-length")
+            if content_length:
+                try:
+                    if int(content_length) > max_bytes:
+                        raise ValueError(f"Song download exceeds {max_bytes} byte limit")
+                except ValueError as exc:
+                    if "exceeds" in str(exc):
+                        raise
+            async for chunk in resp.aiter_bytes():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise ValueError(f"Song download exceeds {max_bytes} byte limit")
+                tmp_file.write(chunk)
+        if total_bytes == 0:
+            return
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=8)
+        stop_event = threading.Event()
+        producer = threading.Thread(
+            target=_produce_frames_from_file,
+            kwargs={
+                "file_obj": tmp_file,
+                "loop": loop,
+                "queue": queue,
+                "stop_event": stop_event,
+                "sample_rate": sample_rate,
+                "num_channels": num_channels,
+            },
+            daemon=True,
         )
+        producer.start()
+
+        source: rtc.AudioSource | None = None
+        pub_sid: str | None = None
+        try:
+            first_item = await queue.get()
+            if first_item is _SENTINEL:
+                return
+            if isinstance(first_item, Exception):
+                raise first_item
+
+            source = rtc.AudioSource(sample_rate, num_channels)
+            track = rtc.LocalAudioTrack.create_audio_track("twin-song", source)
+            publication = await room.local_participant.publish_track(track)
+            raw_sid = getattr(publication, "sid", None)
+            if isinstance(raw_sid, str) and raw_sid:
+                pub_sid = raw_sid
+
+            await source.capture_frame(first_item)
+            while True:
+                item = await queue.get()
+                if item is _SENTINEL:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                await source.capture_frame(item)
+            await source.wait_for_playout()
+        finally:
+            stop_event.set()
+            producer.join(timeout=2.0)
+            if pub_sid is not None:
+                unpublish = getattr(room.local_participant, "unpublish_track", None)
+                if callable(unpublish):
+                    try:
+                        res = unpublish(pub_sid)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:
+                        logger.warning("Failed to unpublish song track %s", pub_sid, exc_info=True)
+            if source is not None:
+                aclose = getattr(source, "aclose", None)
+                if callable(aclose):
+                    try:
+                        res = aclose()
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:
+                        logger.warning("Failed to close song audio source", exc_info=True)
     finally:
+        tmp_file.close()
         if owns_client:
             await http_client.aclose()
-
-    if not frames:
-        return
-
-    source = rtc.AudioSource(sample_rate, num_channels)
-    track = rtc.LocalAudioTrack.create_audio_track("twin-song", source)
-    await room.local_participant.publish_track(track)
-    for frame in frames:
-        await source.capture_frame(frame)
-    await source.wait_for_playout()
 
 
 @dataclass
@@ -210,9 +360,6 @@ def build_twin_tools(ctx: TwinToolContext) -> list[Any]:
     @function_tool(name="sing")
     async def sing(topic: str, genre: str = "indie pop") -> str:
         """Generate an original song via POST /api/songs and stream mix.opus into the call."""
-        if ctx.announce_fn is not None:
-            await ctx.announce_fn("Give me a minute, warming up!")
-
         resp = await ctx._request(
             "POST",
             "/api/songs",
@@ -238,6 +385,9 @@ def build_twin_tools(ctx: TwinToolContext) -> list[Any]:
         song_id = str(song["id"])
         status = str(song.get("status") or "")
         mix_url = song.get("mix_url")
+
+        if status != "ready" and ctx.announce_fn is not None:
+            await ctx.announce_fn("Give me a minute, warming up!")
 
         deadline = time.monotonic() + ctx.song_timeout_s
         while status not in ("ready", "failed") or (status == "ready" and not mix_url):

@@ -121,7 +121,7 @@ async def test_twin_llm_parses_ndjson_and_strips_mood_from_speech():
             "type": "done",
             "session_id": "sess-1",
             "provider": "gemini",
-            "timings_ms": {"ttft_ms": 142.5, "total_ms": 380.0},
+            "timings_ms": {"llm_ttft_ms": 142.5, "total_ms": 380.0},
         },
     ]
     ndjson_body = "\n".join(json.dumps(e) for e in events) + "\n"
@@ -205,7 +205,7 @@ async def test_twin_llm_parses_ndjson_and_strips_mood_from_speech():
         "date": "2025-05-01",
     }
     assert "mem-1" in memory_cache
-    assert timings_seen == [{"ttft_ms": 142.5, "total_ms": 380.0}]
+    assert timings_seen == [{"llm_ttft_ms": 142.5, "total_ms": 380.0}]
 
 
 @pytest.mark.asyncio
@@ -537,3 +537,228 @@ async def test_twin_tools_execute_expected_contracts():
         assert room.local_participant.published[-1]["data"]["type"] == "human_takeover_requested"
         log_req = [r for r in requests_seen if r.url.path == "/internal/logs"][-1]
         assert log_req.headers.get("x-internal-secret") == "sec"
+
+
+@pytest.mark.asyncio
+async def test_twin_tts_cold_start_locks_confirmed_tier_and_rejects_mid_call_change():
+    from livekit.agents import APIConnectionError
+    from livekit.agents.types import APIConnectOptions
+
+    from agent.twin_tts import TwinTTS
+
+    opus_audio = _make_ogg_opus_bytes(sample_rate=48000, duration_ms=60)
+    tts_requests: list[dict[str, Any]] = []
+    turn_idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn_idx
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path == "/api/voice/warm":
+            # Cold-start hint: t1 is still warming.
+            return httpx.Response(200, json={"tier": "t1", "warming": True})
+        if request.url.path == "/api/tts":
+            turn_idx += 1
+            tts_requests.append(body)
+            # Turn 1 actually falls back to t2; turn 2 maliciously/erroneously returns t1.
+            returned_tier = "t2" if turn_idx == 1 else "t1"
+            return httpx.Response(
+                200,
+                content=opus_audio,
+                headers={"content-type": "audio/ogg; codecs=opus", "X-TTS-Tier": returned_tier},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        twin_tts = TwinTTS(
+            api_base_url="http://backend:8000",
+            persona_handle="harshal",
+            client=client,
+        )
+        # Hint is not confirmed until turn 1 returns X-TTS-Tier.
+        assert await twin_tts.resolve_tier() == "t1"
+        assert twin_tts.tier_confirmed is False
+
+        stream1 = twin_tts.synthesize("First turn", conn_options=APIConnectOptions(max_retry=0))
+        frames = [ev.frame async for ev in stream1]
+        await stream1.aclose()
+        assert len(frames) > 0
+        assert tts_requests[0]["tier"] == "t1"
+        assert twin_tts.locked_tier == "t2"
+        assert twin_tts.tier_confirmed is True
+
+        # Turn 2 must request confirmed tier t2, and fail loudly when backend returns t1.
+        stream2 = twin_tts.synthesize("Second turn", conn_options=APIConnectOptions(max_retry=0))
+        with pytest.raises(APIConnectionError, match="tier mismatch"):
+            async for _ in stream2:
+                pass
+        await stream2.aclose()
+        assert tts_requests[1]["tier"] == "t2"
+        assert twin_tts.locked_tier == "t2"
+
+
+def test_brain_timings_key_and_zero_preserved():
+    from agent.main import extract_brain_ttft_ms, merge_turn_timings
+
+    assert extract_brain_ttft_ms({"llm_ttft_ms": 0.0}) == 0.0
+    assert extract_brain_ttft_ms({"llm_ttft_ms": 142.5}) == 142.5
+    assert extract_brain_ttft_ms({"ttft_ms": 99.0}) is None
+
+    e2e, stt, llm_ttft, tts_ttfb = merge_turn_timings(
+        {"e2e_latency": 0.0, "llm_node_ttft": 0.0, "tts_node_ttfb": 0.0},
+        {"llm_ttft_ms": 250.0, "tts_ttfb_ms": 300.0},
+    )
+    assert e2e == 0.0
+    assert stt is None
+    assert llm_ttft == 0.0
+    assert tts_ttfb == 0.0
+
+    e2e2, stt2, llm_ttft2, tts_ttfb2 = merge_turn_timings(
+        {},
+        {"llm_ttft_ms": 0.0, "tts_ttfb_ms": 12.3},
+    )
+    assert (e2e2, stt2, llm_ttft2, tts_ttfb2) == (None, None, 0.0, 12.3)
+
+
+@pytest.mark.asyncio
+async def test_sing_skips_announce_on_errors_cleans_track_and_caps_size(monkeypatch):
+    import agent.twin_tools as twin_tools
+    from agent.twin_tools import TwinToolContext, build_twin_tools, stream_audio_url_to_room
+
+    # (a) 402/429/400 never trigger announce_fn.
+    for status_code in (402, 429, 400):
+        announcements: list[str] = []
+
+        def err_handler(request: httpx.Request, code: int = status_code) -> httpx.Response:
+            return httpx.Response(code, json={"detail": "nope"})
+
+        async def _announce(msg: str, store: list[str] = announcements) -> None:
+            store.append(msg)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(err_handler)) as client:
+            ctx = TwinToolContext(
+                api_base_url="http://backend:8000",
+                persona_handle="harshal",
+                persona_id=str(uuid.uuid4()),
+                session_id="sess-err",
+                internal_secret="sec",
+                http_client=client,
+                announce_fn=_announce,
+            )
+            tools = {t.info.name: t for t in build_twin_tools(ctx)}
+            await tools["sing"](topic="rain", genre="lofi")
+        assert announcements == [], f"Unexpected announce on HTTP {status_code}"
+
+    # (b) unpublish_track and source.aclose always run even if capture_frame fails mid-stream.
+    opus_audio = _make_ogg_opus_bytes(sample_rate=48000, duration_ms=120)
+    unpublished: list[str] = []
+    closed_sources: list[bool] = []
+
+    class _Pub:
+        sid = "TR_song_123"
+
+    class _FailingSource:
+        def __init__(self, sample_rate: int, num_channels: int) -> None:
+            self.calls = 0
+
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            self.calls += 1
+            if self.calls >= 2:
+                raise RuntimeError("boom mid-stream")
+
+        async def wait_for_playout(self) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            closed_sources.append(True)
+
+    class _CleanupParticipant:
+        async def publish_track(self, track: Any, options: Any = None) -> Any:
+            return _Pub()
+
+        async def unpublish_track(self, sid: str) -> None:
+            unpublished.append(sid)
+
+    class _CleanupRoom:
+        local_participant = _CleanupParticipant()
+
+    monkeypatch.setattr(twin_tools.rtc, "AudioSource", _FailingSource)
+    monkeypatch.setattr(twin_tools.rtc.LocalAudioTrack, "create_audio_track", lambda name, src: object())
+
+    def audio_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=opus_audio, headers={"content-type": "audio/ogg; codecs=opus"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(audio_handler)) as client:
+        with pytest.raises(RuntimeError, match="boom mid-stream"):
+            await stream_audio_url_to_room(
+                "https://cdn.example.com/mix.opus",
+                _CleanupRoom(),
+                client=client,
+            )
+
+    assert unpublished == ["TR_song_123"]
+    assert closed_sources == [True]
+
+    # (c) oversized song payload is rejected cleanly (both Content-Length and streamed bytes).
+    def huge_header_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"1234", headers={"content-length": "9999"})
+
+    class _NoLenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"x" * 700
+            yield b"y" * 700
+
+        async def aclose(self) -> None:
+            pass
+
+    def huge_stream_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_NoLenStream())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(huge_header_handler)) as client:
+        with pytest.raises(ValueError, match="exceeds"):
+            await stream_audio_url_to_room(
+                "https://cdn.example.com/huge.opus",
+                _CleanupRoom(),
+                client=client,
+                max_bytes=1024,
+            )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(huge_stream_handler)) as client:
+        with pytest.raises(ValueError, match="exceeds"):
+            await stream_audio_url_to_room(
+                "https://cdn.example.com/huge-no-hdr.opus",
+                _CleanupRoom(),
+                client=client,
+                max_bytes=1024,
+            )
+
+
+@pytest.mark.asyncio
+async def test_twin_llm_warns_once_when_tools_passed(caplog):
+    import logging
+
+    from agent.twin_llm import TwinBrainLLM
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        brain_llm = TwinBrainLLM(
+            api_base_url="http://backend:8000",
+            internal_secret="sec",
+            persona_handle="harshal",
+            session_id="sess-warn",
+            client=client,
+        )
+        chat_ctx = llm.ChatContext()
+        with caplog.at_level(logging.WARNING, logger="agent.twin_llm"):
+            s1 = brain_llm.chat(chat_ctx=chat_ctx, tools=[object()])
+            async for _ in s1:
+                pass
+            await s1.aclose()
+            s2 = brain_llm.chat(chat_ctx=chat_ctx, tools=[object()])
+            async for _ in s2:
+                pass
+            await s2.aclose()
+
+    tool_warnings = [r for r in caplog.records if "does not yet forward tool calls" in r.message]
+    assert len(tool_warnings) == 1

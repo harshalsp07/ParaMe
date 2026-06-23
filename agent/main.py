@@ -215,6 +215,29 @@ def _sec_to_ms(value: Any) -> float | None:
     return None
 
 
+def extract_brain_ttft_ms(timings: dict[str, float]) -> float | None:
+    """Read TwinBrain's llm_ttft_ms key while preserving valid 0.0 values."""
+    val = timings.get("llm_ttft_ms")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def merge_turn_timings(
+    metrics: dict[str, Any] | None,
+    last_timings: dict[str, float | None],
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Combine LiveKit ChatMessage.metrics with callback timings using explicit None checks."""
+    data = metrics or {}
+    e2e_ms = _sec_to_ms(data.get("e2e_latency"))
+    stt_ms = _sec_to_ms(data.get("transcription_delay"))
+    metric_llm = _sec_to_ms(data.get("llm_node_ttft"))
+    metric_tts = _sec_to_ms(data.get("tts_node_ttfb"))
+    llm_ttft_ms = metric_llm if metric_llm is not None else last_timings.get("llm_ttft_ms")
+    tts_ttfb_ms = metric_tts if metric_tts is not None else last_timings.get("tts_ttfb_ms")
+    return e2e_ms, stt_ms, llm_ttft_ms, tts_ttfb_ms
+
+
 def prewarm(proc: JobProcess) -> None:
     """Load Silero VAD once inside the single worker process."""
     proc.userdata["vad"] = silero.VAD.load()
@@ -241,8 +264,9 @@ async def entrypoint(ctx: JobContext) -> None:
     last_timings: dict[str, float | None] = {"llm_ttft_ms": None, "tts_ttfb_ms": None}
 
     def _on_brain_timings(timings: dict[str, float]) -> None:
-        if "ttft_ms" in timings:
-            last_timings["llm_ttft_ms"] = timings["ttft_ms"]
+        ttft = extract_brain_ttft_ms(timings)
+        if ttft is not None:
+            last_timings["llm_ttft_ms"] = ttft
 
     def _on_tts_ttfb(ttfb_ms: float) -> None:
         last_timings["tts_ttfb_ms"] = round(ttfb_ms, 2)
@@ -262,8 +286,8 @@ async def entrypoint(ctx: JobContext) -> None:
         voice=voice,
         on_ttfb=_on_tts_ttfb,
     )
-    # Lock exactly one voice tier at session start (never switch mid-call).
-    locked_tier = await twin_tts.resolve_tier()
+    # Fetch initial voice tier hint once; TwinTTS confirms and locks the real X-TTS-Tier on turn 1.
+    await twin_tts.resolve_tier()
 
     turn_kwargs = build_turn_handling(LIVEKIT_MODE)
     session = AgentSession(
@@ -343,11 +367,10 @@ async def entrypoint(ctx: JobContext) -> None:
                     is_audio=True,
                 )
             )
-            metrics = item.metrics or {}
-            e2e_ms = _sec_to_ms(metrics.get("e2e_latency"))
-            stt_ms = _sec_to_ms(metrics.get("transcription_delay"))
-            llm_ttft_ms = _sec_to_ms(metrics.get("llm_node_ttft")) or last_timings["llm_ttft_ms"]
-            tts_ttfb_ms = _sec_to_ms(metrics.get("tts_node_ttfb")) or last_timings["tts_ttfb_ms"]
+            e2e_ms, stt_ms, llm_ttft_ms, tts_ttfb_ms = merge_turn_timings(
+                item.metrics,
+                last_timings,
+            )
             last_timings["llm_ttft_ms"] = None
             last_timings["tts_ttfb_ms"] = None
             _spawn(
@@ -355,7 +378,7 @@ async def entrypoint(ctx: JobContext) -> None:
                     BACKEND_API_URL,
                     INTERNAL_API_SECRET,
                     persona_id=persona_id,
-                    tier=locked_tier,
+                    tier=twin_tts.locked_tier,
                     e2e_ms=e2e_ms,
                     stt_ms=stt_ms,
                     llm_ttft_ms=llm_ttft_ms,

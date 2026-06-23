@@ -152,6 +152,7 @@ class TwinBrainLLM(llm.LLM):
         self._on_mood = on_mood
         self._on_memory = on_memory
         self._publish_data_fn = publish_data_fn
+        self._warned_tools_unsupported = False
 
     @property
     def model(self) -> str:
@@ -181,6 +182,13 @@ class TwinBrainLLM(llm.LLM):
         tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> TwinBrainLLMStream:
+        if tools and not self._warned_tools_unsupported:
+            self._warned_tools_unsupported = True
+            logger.warning(
+                "TwinBrainLLM received %d tool(s), but /internal/brain/stream does not yet forward "
+                "tool calls (tracked as a follow-up backend+agent wire protocol change).",
+                len(tools),
+            )
         return TwinBrainLLMStream(
             self,
             chat_ctx=chat_ctx,
