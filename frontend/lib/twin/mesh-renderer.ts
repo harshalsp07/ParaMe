@@ -1,0 +1,662 @@
+/**
+ * Persistent Three.js GLB face renderer using `met4citizen/TalkingHead` (MIT)
+ * morph-target naming/curve conventions for ARKit-52 compatibility across
+ * Avaturn and Ready Player Me GLBs.
+ *
+ * Fixes F4: the WebGLRenderer, Scene, Camera, warm neutral studio lighting, and
+ * procedural softbox PMREM environment are created once and reused across every
+ * mood, call state, frame, and avatar swap until `dispose()` is called.
+ */
+
+import * as THREE from 'three';
+import type { GLTFLoader as GLTFLoaderType } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import type { DRACOLoader as DRACOLoaderType } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { ARKIT_COUNT, ARKIT_NAMES, type ArkitName } from './wasm-loader';
+import {
+  clampRange,
+  clampUnit,
+  createAbortError,
+  createFrameStatsTracker,
+  type AvatarAsset,
+  type FaceFrame,
+  type FaceRenderer,
+  type FaceRendererStats,
+} from './renderer';
+
+/** Warm neutral studio colors (zero blue/indigo/violet/purple/cyan, zero legacy gold). */
+const STUDIO_COLORS = {
+  hemiSky: 0xfff8ee,
+  hemiGround: 0x2a241e,
+  key: 0xfff3e0,
+  fill: 0xf5e6c8,
+  rim: 0xeed7a1,
+  softboxTop: 0xfffaf0,
+  softboxSide: 0xf3eadc,
+  softboxBounce: 0x2b2620,
+} as const;
+
+const DRACO_DECODER_PATH = 'https://www.gstatic.com/draco/versioned/decoders/1.5.6/';
+const MAX_EYE_YAW_RAD = 0.45;
+const MAX_EYE_PITCH_RAD = 0.35;
+const NECK_QUAT_SHARE = 0.25;
+
+/**
+ * TalkingHead (MIT) ARKit-52 alias map for Ready Player Me, Avaturn, Mixamo,
+ * and VRoid/VRM-exported GLB morph targets.
+ */
+export const TALKING_HEAD_ARKIT_ALIASES: Readonly<Partial<Record<ArkitName, readonly string[]>>> = {
+  cheekPuff: ['mouthCheekPuff', 'cheekPuff_L', 'cheekPuff_R'],
+  eyeBlinkLeft: ['eyeBlink_L', 'blinkLeft', 'eyesClosed'],
+  eyeBlinkRight: ['eyeBlink_R', 'blinkRight', 'eyesClosed'],
+  eyeSquintLeft: ['eyeSquint_L'],
+  eyeSquintRight: ['eyeSquint_R'],
+  eyeWideLeft: ['eyeWide_L'],
+  eyeWideRight: ['eyeWide_R'],
+  jawOpen: ['mouthOpen'],
+  mouthClose: ['lipsClosed'],
+  mouthFrownLeft: ['mouthFrown_L'],
+  mouthFrownRight: ['mouthFrown_R'],
+  mouthFunnel: ['viseme_O'],
+  mouthPucker: ['viseme_U'],
+  mouthSmileLeft: ['mouthSmile_L', 'mouthSmile'],
+  mouthSmileRight: ['mouthSmile_R', 'mouthSmile'],
+  mouthStretchLeft: ['mouthStretch_L'],
+  mouthStretchRight: ['mouthStretch_R'],
+  browDownLeft: ['browDown_L'],
+  browDownRight: ['browDown_R'],
+  browOuterUpLeft: ['browOuterUp_L'],
+  browOuterUpRight: ['browOuterUp_R'],
+  noseSneerLeft: ['noseSneer_L'],
+  noseSneerRight: ['noseSneer_R'],
+};
+
+/**
+ * Soft-limit curve parameters adapted from `met4citizen/TalkingHead` (MIT) to keep
+ * extreme blendshape combinations natural without clipping eyelids or teeth.
+ */
+interface MorphCurve {
+  scale: number;
+  limit: number;
+}
+
+const DEFAULT_MORPH_CURVE: MorphCurve = { scale: 1.0, limit: 1.0 };
+
+const TALKING_HEAD_MORPH_CURVES: Readonly<Partial<Record<ArkitName, MorphCurve>>> = {
+  jawOpen: { scale: 1.0, limit: 0.92 },
+  mouthFunnel: { scale: 0.95, limit: 0.9 },
+  mouthPucker: { scale: 0.95, limit: 0.9 },
+  mouthSmileLeft: { scale: 0.95, limit: 0.9 },
+  mouthSmileRight: { scale: 0.95, limit: 0.9 },
+  eyeLookDownLeft: { scale: 1.0, limit: 0.85 },
+  eyeLookDownRight: { scale: 1.0, limit: 0.85 },
+  eyeLookUpLeft: { scale: 1.0, limit: 0.85 },
+  eyeLookUpRight: { scale: 1.0, limit: 0.85 },
+  eyeLookInLeft: { scale: 1.0, limit: 0.85 },
+  eyeLookInRight: { scale: 1.0, limit: 0.85 },
+  eyeLookOutLeft: { scale: 1.0, limit: 0.85 },
+  eyeLookOutRight: { scale: 1.0, limit: 0.85 },
+  tongueOut: { scale: 0.85, limit: 0.8 },
+};
+
+export function applyTalkingHeadCurve(name: ArkitName, rawWeight: number): number {
+  const curve = TALKING_HEAD_MORPH_CURVES[name] ?? DEFAULT_MORPH_CURVE;
+  const clamped = clampUnit(rawWeight);
+  const scaled = clamped * curve.scale;
+  return scaled > curve.limit ? curve.limit : scaled;
+}
+
+interface MorphMeshLike {
+  isMesh?: boolean;
+  morphTargetDictionary?: Record<string, number>;
+  morphTargetInfluences?: number[];
+}
+
+interface QuatLike {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+  clone(): QuatLike;
+  copy(other: QuatLike): QuatLike;
+  multiply(other: QuatLike): QuatLike;
+  setFromEuler(euler: { x: number; y: number; z: number }): QuatLike;
+  slerp(target: QuatLike, t: number): QuatLike;
+  normalize(): QuatLike;
+}
+
+interface BoneLike {
+  isBone?: boolean;
+  name: string;
+  quaternion: QuatLike;
+}
+
+interface BoundMorphSlot {
+  influences: number[];
+  morphIndex: number;
+  arkitIndex: number;
+  arkitName: ArkitName;
+  /** Non-negative when this slot averages two ARKit channels (e.g. `eyesClosed`, `mouthSmile`). */
+  pairedArkitIndex: number;
+  pairedArkitName: ArkitName | null;
+}
+
+interface BoundRig {
+  head: { bone: BoneLike; rest: QuatLike } | null;
+  neck: { bone: BoneLike; rest: QuatLike } | null;
+  eyeL: { bone: BoneLike; rest: QuatLike } | null;
+  eyeR: { bone: BoneLike; rest: QuatLike } | null;
+}
+
+export interface WebGLRendererLike {
+  domElement: HTMLCanvasElement;
+  outputColorSpace: string;
+  toneMapping: number;
+  toneMappingExposure: number;
+  setSize(width: number, height: number, updateStyle?: boolean): void;
+  setPixelRatio(value: number): void;
+  render(scene: THREE.Scene, camera: THREE.Camera): void;
+  dispose(): void;
+}
+
+export interface ParsedGltfLike {
+  scene: THREE.Object3D | {
+    position?: { set(x: number, y: number, z: number): void };
+    parent?: unknown;
+    traverse(callback: (node: unknown) => void): void;
+  };
+}
+
+export interface MeshFaceRendererOptions {
+  createRenderer?: () => WebGLRendererLike;
+  fetchFn?: typeof fetch;
+  parseGltf?: (buffer: ArrayBuffer, url: string) => Promise<ParsedGltfLike>;
+  nowMs?: () => number;
+  enablePmrem?: boolean;
+  dracoDecoderPath?: string;
+}
+
+const ARKIT_INDEX_BY_NAME: Readonly<Record<string, number>> = Object.fromEntries(
+  ARKIT_NAMES.map((name, idx) => [name, idx])
+);
+
+const EYE_LEFT_BONE_RE = /^(lefteye|eye_l|eyeleft|mixamoriglefteye|def-eye\.l)$/i;
+const EYE_RIGHT_BONE_RE = /^(righteye|eye_r|eyeright|mixamorigrighteye|def-eye\.r)$/i;
+const HEAD_BONE_RE = /^(head|mixamorighead|def-head|bip01_head|j_bip_c_head)$/i;
+const NECK_BONE_RE = /^(neck|mixamorigneck|def-neck|bip01_neck|j_bip_c_neck)$/i;
+
+function defaultCreateRenderer(): WebGLRendererLike {
+  return new THREE.WebGLRenderer({
+    antialias: true,
+    alpha: true,
+    powerPreference: 'high-performance',
+  });
+}
+
+function buildSoftboxEnvironment(renderer: THREE.WebGLRenderer): {
+  texture: THREE.Texture;
+  pmrem: THREE.PMREMGenerator;
+} {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+
+  const shell = new THREE.Mesh(
+    new THREE.BoxGeometry(10, 10, 10),
+    new THREE.MeshBasicMaterial({ color: STUDIO_COLORS.softboxBounce, side: THREE.BackSide })
+  );
+  envScene.add(shell);
+
+  const overheadPanel = new THREE.Mesh(
+    new THREE.PlaneGeometry(6, 4),
+    new THREE.MeshBasicMaterial({ color: STUDIO_COLORS.softboxTop })
+  );
+  overheadPanel.position.set(0, 4.8, 1);
+  overheadPanel.rotation.x = Math.PI / 2;
+  envScene.add(overheadPanel);
+
+  const keyPanel = new THREE.Mesh(
+    new THREE.PlaneGeometry(4, 4),
+    new THREE.MeshBasicMaterial({ color: STUDIO_COLORS.softboxSide })
+  );
+  keyPanel.position.set(4.5, 1.5, 2.5);
+  keyPanel.lookAt(0, 0, 0);
+  envScene.add(keyPanel);
+
+  const target = pmrem.fromScene(envScene, 0.04);
+
+  envScene.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.isMesh) {
+      mesh.geometry.dispose();
+      if (Array.isArray(mesh.material)) {
+        mesh.material.forEach((m) => m.dispose());
+      } else {
+        mesh.material.dispose();
+      }
+    }
+  });
+
+  return { texture: target.texture, pmrem };
+}
+
+function disposeObjectTree(root: unknown): void {
+  if (!root || typeof (root as { traverse?: unknown }).traverse !== 'function') {
+    return;
+  }
+  const seenGeoms = new Set<{ dispose(): void }>();
+  const seenMaterials = new Set<{ dispose(): void }>();
+
+  (root as { traverse(cb: (node: unknown) => void): void }).traverse((node) => {
+    const candidate = node as {
+      geometry?: { dispose?: () => void };
+      material?: { dispose?: () => void; map?: { dispose?: () => void } } | Array<{ dispose?: () => void; map?: { dispose?: () => void } }>;
+    };
+    if (candidate.geometry && typeof candidate.geometry.dispose === 'function') {
+      seenGeoms.add(candidate.geometry as { dispose(): void });
+    }
+    if (candidate.material) {
+      const list = Array.isArray(candidate.material) ? candidate.material : [candidate.material];
+      for (const mat of list) {
+        if (mat && typeof mat.dispose === 'function') {
+          seenMaterials.add(mat as { dispose(): void });
+        }
+        if (mat?.map && typeof mat.map.dispose === 'function') {
+          mat.map.dispose();
+        }
+      }
+    }
+  });
+
+  seenGeoms.forEach((g) => g.dispose());
+  seenMaterials.forEach((m) => m.dispose());
+}
+
+function findDictionaryIndexCaseInsensitive(
+  dict: Record<string, number>,
+  candidate: string
+): number | undefined {
+  if (candidate in dict) {
+    return dict[candidate];
+  }
+  const lower = candidate.toLowerCase();
+  for (const key in dict) {
+    if (Object.prototype.hasOwnProperty.call(dict, key) && key.toLowerCase() === lower) {
+      return dict[key];
+    }
+  }
+  return undefined;
+}
+
+function bindMorphTargets(root: ParsedGltfLike['scene']): BoundMorphSlot[] {
+  const slots: BoundMorphSlot[] = [];
+  const usedPerMesh = new WeakMap<MorphMeshLike, Set<number>>();
+
+  root.traverse((node) => {
+    const mesh = node as MorphMeshLike;
+    if (!mesh || !mesh.isMesh || !mesh.morphTargetDictionary || !mesh.morphTargetInfluences) {
+      return;
+    }
+    const dict = mesh.morphTargetDictionary;
+    const influences = mesh.morphTargetInfluences;
+    let used = usedPerMesh.get(mesh);
+    if (!used) {
+      used = new Set<number>();
+      usedPerMesh.set(mesh, used);
+    }
+
+    const bindSlot = (
+      morphIndex: number,
+      arkitName: ArkitName,
+      pairedName: ArkitName | null = null
+    ) => {
+      if (used!.has(morphIndex)) {
+        return;
+      }
+      used!.add(morphIndex);
+      slots.push({
+        influences,
+        morphIndex,
+        arkitIndex: ARKIT_INDEX_BY_NAME[arkitName],
+        arkitName,
+        pairedArkitIndex: pairedName ? ARKIT_INDEX_BY_NAME[pairedName] : -1,
+        pairedArkitName: pairedName,
+      });
+    };
+
+    for (const arkitName of ARKIT_NAMES) {
+      const exactIdx = findDictionaryIndexCaseInsensitive(dict, arkitName);
+      if (exactIdx !== undefined) {
+        bindSlot(exactIdx, arkitName);
+        continue;
+      }
+      const aliases = TALKING_HEAD_ARKIT_ALIASES[arkitName];
+      if (!aliases) {
+        continue;
+      }
+      for (const alias of aliases) {
+        const aliasIdx = findDictionaryIndexCaseInsensitive(dict, alias);
+        if (aliasIdx === undefined) {
+          continue;
+        }
+        if (alias === 'eyesClosed') {
+          bindSlot(aliasIdx, 'eyeBlinkLeft', 'eyeBlinkRight');
+        } else if (alias === 'mouthSmile') {
+          bindSlot(aliasIdx, 'mouthSmileLeft', 'mouthSmileRight');
+        } else {
+          bindSlot(aliasIdx, arkitName);
+        }
+        break;
+      }
+    }
+  });
+
+  return slots;
+}
+
+function bindRigBones(root: ParsedGltfLike['scene']): BoundRig {
+  const rig: BoundRig = { head: null, neck: null, eyeL: null, eyeR: null };
+  root.traverse((node) => {
+    const bone = node as BoneLike;
+    if (!bone || !bone.isBone || !bone.quaternion || typeof bone.name !== 'string') {
+      return;
+    }
+    if (!rig.head && HEAD_BONE_RE.test(bone.name)) {
+      rig.head = { bone, rest: bone.quaternion.clone() };
+    } else if (!rig.neck && NECK_BONE_RE.test(bone.name)) {
+      rig.neck = { bone, rest: bone.quaternion.clone() };
+    } else if (!rig.eyeL && EYE_LEFT_BONE_RE.test(bone.name)) {
+      rig.eyeL = { bone, rest: bone.quaternion.clone() };
+    } else if (!rig.eyeR && EYE_RIGHT_BONE_RE.test(bone.name)) {
+      rig.eyeR = { bone, rest: bone.quaternion.clone() };
+    }
+  });
+  return rig;
+}
+
+export class MeshFaceRenderer implements FaceRenderer {
+  private readonly container: HTMLElement;
+  private readonly renderer: WebGLRendererLike;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly fetchFn?: typeof fetch;
+  private readonly nowMs: () => number;
+  private readonly parseGltfFn?: (buffer: ArrayBuffer, url: string) => Promise<ParsedGltfLike>;
+  private readonly dracoDecoderPath: string;
+  private readonly statsTracker = createFrameStatsTracker();
+
+  private pmremGenerator: THREE.PMREMGenerator | null = null;
+  private envTexture: THREE.Texture | null = null;
+  private dracoLoader: DRACOLoaderType | null = null;
+  private gltfLoader: GLTFLoaderType | null = null;
+
+  private activeModel: ParsedGltfLike['scene'] | null = null;
+  private morphSlots: BoundMorphSlot[] = [];
+  private rig: BoundRig = { head: null, neck: null, eyeL: null, eyeR: null };
+
+  private readonly tmpHeadDelta = new THREE.Quaternion();
+  private readonly tmpIdentity = new THREE.Quaternion(0, 0, 0, 1);
+  private readonly tmpNeckDelta = new THREE.Quaternion();
+  private readonly tmpEyeDelta = new THREE.Quaternion();
+  private readonly tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+  private disposed = false;
+
+  constructor(container: HTMLElement, options: MeshFaceRendererOptions = {}) {
+    this.container = container;
+    this.fetchFn = options.fetchFn;
+    this.nowMs = options.nowMs ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
+    this.parseGltfFn = options.parseGltf;
+    this.dracoDecoderPath = options.dracoDecoderPath ?? DRACO_DECODER_PATH;
+
+    const width = container.clientWidth || 400;
+    const height = container.clientHeight || 520;
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(35, width / height, 0.1, 20);
+    this.camera.position.set(0, 1.48, 1.32);
+
+    this.renderer = (options.createRenderer ?? defaultCreateRenderer)();
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    const initialDpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    this.renderer.setPixelRatio(initialDpr);
+    this.renderer.setSize(width, height, false);
+
+    // Mount once without clearing unrelated host nodes
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.display = 'block';
+    container.appendChild(this.renderer.domElement);
+
+    // Warm neutral studio lighting (zero blue/indigo/violet/purple/cyan)
+    const hemiLight = new THREE.HemisphereLight(STUDIO_COLORS.hemiSky, STUDIO_COLORS.hemiGround, 1.15);
+    this.scene.add(hemiLight);
+
+    const keyLight = new THREE.DirectionalLight(STUDIO_COLORS.key, 2.2);
+    keyLight.position.set(1.6, 2.4, 2.2);
+    this.scene.add(keyLight);
+
+    const fillLight = new THREE.DirectionalLight(STUDIO_COLORS.fill, 0.95);
+    fillLight.position.set(-1.6, 1.1, 1.2);
+    this.scene.add(fillLight);
+
+    const rimLight = new THREE.DirectionalLight(STUDIO_COLORS.rim, 1.5);
+    rimLight.position.set(0, 2.0, -2.2);
+    this.scene.add(rimLight);
+
+    if (options.enablePmrem !== false && this.renderer instanceof THREE.WebGLRenderer) {
+      const env = buildSoftboxEnvironment(this.renderer);
+      this.pmremGenerator = env.pmrem;
+      this.envTexture = env.texture;
+      this.scene.environment = env.texture;
+    }
+  }
+
+  async load(asset: AvatarAsset, signal: AbortSignal): Promise<void> {
+    if (this.disposed) {
+      throw createAbortError('MeshFaceRenderer is disposed.');
+    }
+    if (signal.aborted) {
+      throw createAbortError();
+    }
+
+    const fetchImpl = this.fetchFn ?? globalThis.fetch.bind(globalThis);
+    const response = await fetchImpl(asset.url, { signal });
+    if (signal.aborted || this.disposed) {
+      throw createAbortError();
+    }
+    if (!response.ok) {
+      throw new Error(`Failed to fetch GLB avatar (${response.status}): ${asset.url}`);
+    }
+
+    const buffer = await response.arrayBuffer();
+    if (signal.aborted || this.disposed) {
+      throw createAbortError();
+    }
+
+    const gltf = await this.parseBuffer(buffer, asset.url);
+    if (signal.aborted || this.disposed) {
+      disposeObjectTree(gltf.scene);
+      throw createAbortError();
+    }
+
+    this.swapActiveModel(gltf.scene);
+  }
+
+  private async parseBuffer(buffer: ArrayBuffer, url: string): Promise<ParsedGltfLike> {
+    if (this.parseGltfFn) {
+      return this.parseGltfFn(buffer, url);
+    }
+    if (!this.gltfLoader) {
+      const [{ GLTFLoader }, { DRACOLoader }] = await Promise.all([
+        import('three/examples/jsm/loaders/GLTFLoader.js'),
+        import('three/examples/jsm/loaders/DRACOLoader.js'),
+      ]);
+      this.dracoLoader = new DRACOLoader();
+      this.dracoLoader.setDecoderPath(this.dracoDecoderPath);
+      this.gltfLoader = new GLTFLoader();
+      this.gltfLoader.setDRACOLoader(this.dracoLoader);
+    }
+    return new Promise<ParsedGltfLike>((resolve, reject) => {
+      this.gltfLoader!.parse(
+        buffer,
+        '',
+        (gltf) => resolve(gltf),
+        (err) => reject(err instanceof Error ? err : new Error(String(err)))
+      );
+    });
+  }
+
+  private swapActiveModel(nextScene: ParsedGltfLike['scene']): void {
+    if (this.activeModel) {
+      this.scene.remove(this.activeModel as THREE.Object3D);
+      disposeObjectTree(this.activeModel);
+      this.activeModel = null;
+      this.morphSlots = [];
+      this.rig = { head: null, neck: null, eyeL: null, eyeR: null };
+    }
+
+    nextScene.position?.set(0, 0, 0);
+    if (nextScene instanceof THREE.Object3D) {
+      this.scene.add(nextScene);
+    }
+    this.activeModel = nextScene;
+    this.morphSlots = bindMorphTargets(nextScene);
+    this.rig = bindRigBones(nextScene);
+  }
+
+  apply(frame: FaceFrame): void {
+    if (this.disposed) {
+      return;
+    }
+
+    const weights = frame.blendshapes;
+    if (weights.length >= ARKIT_COUNT) {
+      for (let i = 0; i < this.morphSlots.length; i += 1) {
+        const slot = this.morphSlots[i];
+        let value = applyTalkingHeadCurve(slot.arkitName, weights[slot.arkitIndex]);
+        if (slot.pairedArkitIndex >= 0 && slot.pairedArkitName) {
+          const pairedValue = applyTalkingHeadCurve(
+            slot.pairedArkitName,
+            weights[slot.pairedArkitIndex]
+          );
+          value = (value + pairedValue) * 0.5;
+        }
+        slot.influences[slot.morphIndex] = value;
+      }
+    }
+
+    if (frame.head.length >= 4) {
+      const hx = frame.head[0];
+      const hy = frame.head[1];
+      const hz = frame.head[2];
+      const hw = frame.head[3];
+      const len = Math.hypot(hx, hy, hz, hw);
+      if (len > 1e-5) {
+        this.tmpHeadDelta.set(hx / len, hy / len, hz / len, hw / len);
+      } else {
+        this.tmpHeadDelta.set(0, 0, 0, 1);
+      }
+
+      if (this.rig.neck && this.rig.head) {
+        this.tmpNeckDelta.copy(this.tmpIdentity).slerp(this.tmpHeadDelta, NECK_QUAT_SHARE);
+        this.rig.neck.bone.quaternion
+          .copy(this.rig.neck.rest)
+          .multiply(this.tmpNeckDelta as unknown as QuatLike)
+          .normalize();
+        const headShare = this.tmpIdentity.clone().slerp(this.tmpHeadDelta, 1 - NECK_QUAT_SHARE);
+        this.rig.head.bone.quaternion
+          .copy(this.rig.head.rest)
+          .multiply(headShare as unknown as QuatLike)
+          .normalize();
+      } else if (this.rig.head) {
+        this.rig.head.bone.quaternion
+          .copy(this.rig.head.rest)
+          .multiply(this.tmpHeadDelta as unknown as QuatLike)
+          .normalize();
+      }
+    }
+
+    if (this.rig.eyeL && frame.eyeL.length >= 2) {
+      this.tmpEuler.set(
+        clampRange(frame.eyeL[1], -MAX_EYE_PITCH_RAD, MAX_EYE_PITCH_RAD),
+        clampRange(frame.eyeL[0], -MAX_EYE_YAW_RAD, MAX_EYE_YAW_RAD),
+        0,
+        'YXZ'
+      );
+      this.tmpEyeDelta.setFromEuler(this.tmpEuler);
+      this.rig.eyeL.bone.quaternion
+        .copy(this.rig.eyeL.rest)
+        .multiply(this.tmpEyeDelta as unknown as QuatLike)
+        .normalize();
+    }
+
+    if (this.rig.eyeR && frame.eyeR.length >= 2) {
+      this.tmpEuler.set(
+        clampRange(frame.eyeR[1], -MAX_EYE_PITCH_RAD, MAX_EYE_PITCH_RAD),
+        clampRange(frame.eyeR[0], -MAX_EYE_YAW_RAD, MAX_EYE_YAW_RAD),
+        0,
+        'YXZ'
+      );
+      this.tmpEyeDelta.setFromEuler(this.tmpEuler);
+      this.rig.eyeR.bone.quaternion
+        .copy(this.rig.eyeR.rest)
+        .multiply(this.tmpEyeDelta as unknown as QuatLike)
+        .normalize();
+    }
+  }
+
+  resize(w: number, h: number, dpr: number): void {
+    if (this.disposed || w <= 0 || h <= 0) {
+      return;
+    }
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(Math.max(0.5, Math.min(dpr, 2)));
+    this.renderer.setSize(w, h, false);
+  }
+
+  render(): void {
+    if (this.disposed) {
+      return;
+    }
+    const startMs = this.nowMs();
+    this.renderer.render(this.scene, this.camera);
+    const endMs = this.nowMs();
+    this.statsTracker.recordFrame(endMs - startMs, endMs);
+  }
+
+  stats(): FaceRendererStats {
+    return this.statsTracker.snapshot();
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+
+    if (this.activeModel) {
+      this.scene.remove(this.activeModel as THREE.Object3D);
+      disposeObjectTree(this.activeModel);
+      this.activeModel = null;
+    }
+    this.morphSlots = [];
+    this.rig = { head: null, neck: null, eyeL: null, eyeR: null };
+
+    this.envTexture?.dispose();
+    this.envTexture = null;
+    this.pmremGenerator?.dispose();
+    this.pmremGenerator = null;
+
+    this.dracoLoader?.dispose();
+    this.dracoLoader = null;
+    this.gltfLoader = null;
+
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentNode === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+    this.statsTracker.reset();
+  }
+}
