@@ -147,6 +147,8 @@ class FakeAudioContext {
 class FakeHeadAudio extends FakeAudioNode {
   onvalue: ((key: string, value: number) => void) | null = null;
   onended: (() => void) | null = null;
+  visemeAlphas: number[] = new Array(15).fill(0);
+  visemeActive = -1;
   loadModel = jest.fn(async (_url: string) => undefined);
   start = jest.fn(() => undefined);
   stop = jest.fn(() => undefined);
@@ -261,7 +263,7 @@ function createMockHarness() {
     return mockResponse(makeAudioBufferWithDuration(10.0), 200);
   });
 
-  const rafQueue: FrameRequestCallback[] = [];
+  const rafQueue = new Map<number, FrameRequestCallback>();
   let now = 0;
   const bus = new VoiceBus({
     createAudioContext: () => ctx as unknown as AudioContext,
@@ -292,10 +294,13 @@ function createMockHarness() {
   const installGlobals = () => {
     let id = 1;
     globalThis.requestAnimationFrame = jest.fn((cb: FrameRequestCallback) => {
-      rafQueue.push(cb);
-      return id++;
+      const handle = id++;
+      rafQueue.set(handle, cb);
+      return handle;
     });
-    globalThis.cancelAnimationFrame = jest.fn(() => undefined);
+    globalThis.cancelAnimationFrame = jest.fn((handle: number) => {
+      rafQueue.delete(handle);
+    });
     globalThis.MediaStream = class {
       tracks: MediaStreamTrack[];
       constructor(tracks: MediaStreamTrack[] = []) {
@@ -313,7 +318,8 @@ function createMockHarness() {
   const flushRaf = (advanceMs: number) => {
     now += advanceMs;
     ctx.currentTime = now / 1000;
-    const pending = rafQueue.splice(0, rafQueue.length);
+    const pending = Array.from(rafQueue.values());
+    rafQueue.clear();
     for (const cb of pending) {
       cb(now);
     }
@@ -574,6 +580,237 @@ describe('VoiceBus', () => {
     expect(mediaSrc.disconnected).toBe(true);
     expect(harness.getHeadAudio()?.stop).toHaveBeenCalled();
     expect(states).toEqual(['speaking', 'idle']);
+  });
+
+  it('transitions song to idle on natural completion and allows replay', async () => {
+    const states: PlaybackState[] = [];
+    const frames: LipSyncFrame[] = [];
+    harness.bus.onPlaybackState((s) => states.push(s));
+    harness.bus.onFrame((f) => frames.push(f));
+
+    const song = await harness.bus.playSong(
+      'https://cdn.example/mix.mp3',
+      'https://cdn.example/vocals.mp3'
+    );
+    const firstMix = harness.ctx.createdSources[0];
+    const firstVocals = harness.ctx.createdSources[1];
+    expect(states).toEqual(['singing']);
+
+    firstMix.triggerEnded();
+    expect(firstMix.disconnected).toBe(true);
+    expect(firstVocals.disconnected).toBe(true);
+    expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(1);
+    expect(states).toEqual(['singing', 'idle']);
+    expect(song.getCurrentTimeMs()).toBe(0);
+
+    const frameCountAfterEnd = frames.length;
+    harness.flushRaf(16);
+    expect(frames).toHaveLength(frameCountAfterEnd);
+
+    await song.play();
+    expect(states).toEqual(['singing', 'idle', 'singing']);
+    const replayedMix = harness.ctx.createdSources[2];
+    expect(replayedMix.startCalls[0].offset).toBe(0);
+    song.dispose();
+  });
+
+  it('concurrent playSong cancels superseded song without leaking timeline or audio nodes', async () => {
+    let resolveFirstFetch!: (res: Response) => void;
+    harness.fetchMock.mockImplementationOnce(
+      () => new Promise<Response>((resolve) => { resolveFirstFetch = resolve; })
+    );
+
+    const songAPromise = harness.bus.playSong(
+      'https://cdn.example/mixA.mp3',
+      'https://cdn.example/vocalsA.mp3',
+      'https://cdn.example/exprA.json'
+    );
+    await flushMicrotasks(6);
+
+    const songB = await harness.bus.playSong(
+      'https://cdn.example/mixB.mp3',
+      'https://cdn.example/vocalsB.mp3',
+      'https://cdn.example/exprB.json'
+    );
+
+    resolveFirstFetch(mockResponse(makeAudioBufferWithDuration(10.0), 200));
+    await expect(songAPromise).rejects.toMatchObject({ name: 'AbortError' });
+
+    // Only song B's mix source was created and only song B's timeline exists.
+    expect(harness.ctx.createdSources).toHaveLength(1);
+    expect(harness.timelines).toHaveLength(1);
+    expect(harness.timelines[0].cleared).toBe(false);
+
+    songB.dispose();
+    expect(harness.timelines[0].cleared).toBe(true);
+  });
+
+  it('interrupt during pending unlock cancels sentence before it enters queue', async () => {
+    let resolveResume!: () => void;
+    harness.ctx.resume.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveResume = () => {
+            harness.ctx.state = 'running';
+            resolve();
+          };
+        })
+    );
+
+    const sentencePromise = harness.bus.playSentence(
+      makeAudioBufferWithDuration(1.0),
+      'audio/ogg; codecs=opus'
+    );
+    await flushMicrotasks(4);
+
+    harness.bus.interrupt();
+    resolveResume();
+    await sentencePromise;
+    await flushMicrotasks(12);
+
+    expect(harness.ctx.createdSources).toHaveLength(0);
+    expect(harness.ctx.decodeAudioData).not.toHaveBeenCalled();
+  });
+
+  it('SongHandle.play does not start orphaned audio if paused or disposed during resume', async () => {
+    const song = await harness.bus.playSong(
+      'https://cdn.example/mix.mp3',
+      'https://cdn.example/vocals.mp3',
+      'https://cdn.example/expressions.json'
+    );
+    song.pause();
+    expect(harness.ctx.createdSources).toHaveLength(1);
+
+    let resolveResume!: () => void;
+    harness.ctx.state = 'suspended';
+    harness.ctx.resume.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveResume = () => {
+            harness.ctx.state = 'running';
+            resolve();
+          };
+        })
+    );
+
+    const playPromise = song.play();
+    await flushMicrotasks(4);
+    song.pause();
+    resolveResume();
+    await playPromise;
+    expect(harness.ctx.createdSources).toHaveLength(1);
+
+    // Same guard when disposed during resume
+    harness.ctx.state = 'suspended';
+    harness.ctx.resume.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveResume = () => {
+            harness.ctx.state = 'running';
+            resolve();
+          };
+        })
+    );
+    const playPromise2 = song.play();
+    await flushMicrotasks(4);
+    song.dispose();
+    resolveResume();
+    await playPromise2;
+    expect(harness.ctx.createdSources).toHaveLength(1);
+  });
+
+  it('refcounts shared HeadAudio across remote track and sentence and preserves singing state', async () => {
+    const states: PlaybackState[] = [];
+    harness.bus.onPlaybackState((s) => states.push(s));
+    await harness.bus.unlock();
+
+    const fakeTrack = { id: 'remote-shared', kind: 'audio' } as MediaStreamTrack;
+    harness.bus.attachRemoteTrack(fakeTrack);
+    expect(harness.getHeadAudio()?.start).toHaveBeenCalledTimes(1);
+    expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(0);
+
+    const sentencePromise = harness.bus.playSentence(
+      makeAudioBufferWithDuration(0.5),
+      'audio/ogg; codecs=opus'
+    );
+    await flushMicrotasks(12);
+    const sentenceSrc = harness.ctx.createdSources[0];
+    expect(harness.getHeadAudio()?.start).toHaveBeenCalledTimes(1);
+
+    // Sentence finishing must not stop HeadAudio while remote track is active.
+    sentenceSrc.triggerEnded();
+    await sentencePromise;
+    expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(0);
+    expect(states).toEqual(['speaking']);
+
+    // Once remote track detaches, HeadAudio stops.
+    harness.bus.detachRemoteTrack();
+    expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(1);
+    expect(states).toEqual(['speaking', 'idle']);
+
+    // A concurrent sentence must not downgrade active singing state to speaking.
+    const song = await harness.bus.playSong(
+      'https://cdn.example/mix.mp3',
+      'https://cdn.example/vocals.mp3',
+      'https://cdn.example/expressions.json'
+    );
+    expect(states[states.length - 1]).toBe('singing');
+    const bgSentence = harness.bus.playSentence(
+      makeAudioBufferWithDuration(0.3),
+      'audio/ogg; codecs=opus',
+      [{ t_ms: 0, dur_ms: 300, viseme: 'aa' }]
+    );
+    await flushMicrotasks(12);
+    expect(states[states.length - 1]).toBe('singing');
+    harness.ctx.createdSources[harness.ctx.createdSources.length - 1].triggerEnded();
+    await bgSentence;
+    expect(states[states.length - 1]).toBe('singing');
+    song.dispose();
+    expect(states[states.length - 1]).toBe('idle');
+  });
+
+  it('resets stale HeadAudio visemeAlphas, visemeActive, and ring buffers across utterances and ignores inactive callbacks', async () => {
+    const frames: LipSyncFrame[] = [];
+    harness.bus.onFrame((f) => frames.push(f));
+    await harness.bus.unlock();
+
+    const headAudio = harness.getHeadAudio()!;
+    const p1 = harness.bus.playSentence(
+      makeAudioBufferWithDuration(0.5),
+      'audio/ogg; codecs=opus'
+    );
+    await flushMicrotasks(12);
+    expect(headAudio.resetAll).toHaveBeenCalledTimes(1);
+
+    // Simulate dirty internal state left by previous utterance.
+    headAudio.visemeAlphas[12] = 0.9;
+    headAudio.visemeActive = 12;
+
+    harness.ctx.createdSources[0].triggerEnded();
+    await p1;
+
+    expect(headAudio.visemeAlphas.every((v) => v === 0)).toBe(true);
+    expect(headAudio.visemeActive).toBe(-1);
+
+    // Callback emitted while inactive must not populate visemes.
+    headAudio.onvalue?.('viseme_aa', 0.95);
+
+    const p2 = harness.bus.playSentence(
+      makeAudioBufferWithDuration(0.5),
+      'audio/ogg; codecs=opus'
+    );
+    await flushMicrotasks(12);
+    expect(headAudio.resetAll).toHaveBeenCalledTimes(2);
+
+    // Override update to inspect visemes without injecting new values.
+    headAudio.update.mockImplementationOnce(() => undefined);
+    harness.flushRaf(16);
+    const frame = frames[frames.length - 1];
+    expect(frame.visemes[10]).toBe(0);
+    expect(frame.visemes[12]).toBe(0);
+
+    harness.ctx.createdSources[1].triggerEnded();
+    await p2;
   });
 });
 

@@ -80,7 +80,14 @@ interface QueuedSentence {
 interface ActiveSongController {
   readonly handle: SongHandle;
   getCurrentTimeMs(): number;
+  isPlaying(): boolean;
   dispose(): void;
+}
+
+function createAbortError(message: string): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
 }
 
 function clampUnit(value: number): number {
@@ -123,6 +130,7 @@ export class VoiceBus {
   private initPromise: Promise<void> | null = null;
 
   private readonly headAudioVisemes = new Float32Array(VISEME_COUNT);
+  private readonly headAudioConsumers = new Set<'sentence' | 'remote' | 'song'>();
   private readonly visemeScratch = new Float32Array(VISEME_COUNT);
   private readonly arkitScratch = new Float32Array(ARKIT_COUNT);
 
@@ -150,6 +158,7 @@ export class VoiceBus {
   // Song playback state
   private activeSong: ActiveSongController | null = null;
   private activeSongTimeline: TwinExpressionTimeline | null = null;
+  private songEpoch = 0;
 
   constructor(options: VoiceBusOptions = {}) {
     this.createAudioContext = options.createAudioContext ?? defaultCreateAudioContext;
@@ -193,6 +202,9 @@ export class VoiceBus {
         const HeadAudioCtor = await this.loadHeadAudio();
         const headAudio = new HeadAudioCtor(ctx);
         headAudio.onvalue = (key: string, value: number) => {
+          if (this.headAudioConsumers.size === 0) {
+            return;
+          }
           const idx = HEADAUDIO_VISEME_TO_OCULUS_INDEX[key];
           if (idx !== undefined) {
             this.headAudioVisemes[idx] = clampUnit(value);
@@ -224,7 +236,11 @@ export class VoiceBus {
     mimeType: string,
     phonemes?: PhonemeEvent[]
   ): Promise<void> {
+    const epoch = this.interruptEpoch;
     await this.unlock();
+    if (epoch !== this.interruptEpoch) {
+      return;
+    }
 
     return new Promise<void>((resolve) => {
       this.sentenceQueue.push({ audio, mimeType, phonemes, resolve });
@@ -256,8 +272,7 @@ export class VoiceBus {
     }
 
     if (this.activeSentenceUsesHeadAudio) {
-      this.headAudio?.stop();
-      this.headAudioVisemes.fill(0);
+      this.releaseHeadAudio('sentence');
       this.activeSentenceUsesHeadAudio = false;
     }
 
@@ -291,11 +306,8 @@ export class VoiceBus {
     mediaSource.connect(this.delayNode);
     this.remoteSource = mediaSource;
 
-    this.headAudioVisemes.fill(0);
-    this.headAudio.start();
-    this.activeSource = 'headaudio';
-    this.setPlaybackState('speaking');
-    this.startFrameLoop();
+    this.acquireHeadAudio('remote');
+    this.refreshPlaybackState();
   }
 
   /**
@@ -308,8 +320,7 @@ export class VoiceBus {
 
     this.remoteSource.disconnect();
     this.remoteSource = null;
-    this.headAudio?.stop();
-    this.headAudioVisemes.fill(0);
+    this.releaseHeadAudio('remote');
 
     this.refreshPlaybackState();
   }
@@ -324,16 +335,23 @@ export class VoiceBus {
     vocalsUrl: string,
     expressionsUrl?: string
   ): Promise<SongHandle> {
+    if (this.activeSong) {
+      this.activeSong.dispose();
+    }
+    const epoch = ++this.songEpoch;
+
     await this.unlock();
+    if (epoch !== this.songEpoch) {
+      throw createAbortError('playSong superseded while unlocking AudioContext');
+    }
     const ctx = this.audioCtx!;
     const delayNode = this.delayNode!;
     const headAudio = this.headAudio!;
 
-    if (this.activeSong) {
-      this.activeSong.dispose();
-    }
-
     const mixBuffer = await this.fetchAndDecodeAudio(ctx, mixUrl);
+    if (epoch !== this.songEpoch) {
+      throw createAbortError('playSong superseded after loading mix audio');
+    }
 
     let arkitTimeline: TwinExpressionTimeline | null = null;
     let vocalsBuffer: AudioBuffer | null = null;
@@ -341,26 +359,45 @@ export class VoiceBus {
     if (expressionsUrl) {
       try {
         const res = await this.fetchFn(expressionsUrl);
+        if (epoch !== this.songEpoch) {
+          throw createAbortError('playSong superseded while fetching expressions');
+        }
         if (!res.ok) {
           throw new Error(`expressions fetch failed with status ${res.status}`);
         }
         const json = await res.text();
+        if (epoch !== this.songEpoch) {
+          throw createAbortError('playSong superseded while reading expressions');
+        }
         const twinCore = await this.loadTwinCoreFn();
+        if (epoch !== this.songEpoch) {
+          throw createAbortError('playSong superseded while loading twin-core');
+        }
         const timeline = new twinCore.ExpressionTimeline();
-        timeline.load_arkit_frames_json(json);
+        try {
+          timeline.load_arkit_frames_json(json);
+        } catch (err) {
+          timeline.free();
+          throw err;
+        }
         arkitTimeline = timeline;
       } catch (err) {
+        if (epoch !== this.songEpoch) {
+          throw err;
+        }
         console.warn('VoiceBus: falling back to silent vocals for song lip-sync', err);
       }
     }
 
     if (!arkitTimeline) {
       vocalsBuffer = await this.fetchAndDecodeAudio(ctx, vocalsUrl);
+      if (epoch !== this.songEpoch) {
+        throw createAbortError('playSong superseded after loading vocals audio');
+      }
     }
 
     const durationMs = Math.max(0, mixBuffer.duration * 1000);
     const usesArkit = arkitTimeline !== null;
-    this.activeSongTimeline = arkitTimeline;
 
     let mixSource: AudioBufferSourceNode | null = null;
     let vocalsSource: AudioBufferSourceNode | null = null;
@@ -368,6 +405,7 @@ export class VoiceBus {
     let startedAtCtxMs = 0;
     let playing = false;
     let disposed = false;
+    let playCmdToken = 0;
 
     const stopSources = () => {
       if (mixSource) {
@@ -400,6 +438,20 @@ export class VoiceBus {
       const nextMix = ctx.createBufferSource();
       nextMix.buffer = mixBuffer;
       nextMix.connect(delayNode);
+      nextMix.onended = () => {
+        if (mixSource !== nextMix || disposed || !playing) {
+          return;
+        }
+        playing = false;
+        offsetMs = 0;
+        stopSources();
+        if (!usesArkit) {
+          this.releaseHeadAudio('song');
+        }
+        if (this.activeSong === controller) {
+          this.refreshPlaybackState();
+        }
+      };
       nextMix.start(0, offsetSec);
       mixSource = nextMix;
 
@@ -410,7 +462,7 @@ export class VoiceBus {
         nextVocals.connect(headAudio);
         nextVocals.start(0, offsetSec);
         vocalsSource = nextVocals;
-        headAudio.start();
+        this.acquireHeadAudio('song');
       }
 
       offsetMs = clampedMs;
@@ -431,18 +483,19 @@ export class VoiceBus {
 
     const controller: ActiveSongController = {
       getCurrentTimeMs,
+      isPlaying: () => !disposed && playing,
       dispose: () => {
         if (disposed) {
           return;
         }
         disposed = true;
         playing = false;
+        playCmdToken += 1;
         offsetMs = 0;
         stopSources();
 
         if (!usesArkit) {
-          headAudio.stop();
-          this.headAudioVisemes.fill(0);
+          this.releaseHeadAudio('song');
         }
 
         if (arkitTimeline) {
@@ -461,28 +514,38 @@ export class VoiceBus {
         durationMs,
         getCurrentTimeMs,
         play: async () => {
-          if (disposed || playing) {
+          const token = ++playCmdToken;
+          if (disposed || playing || this.activeSong !== controller) {
             return;
           }
           if (ctx.state !== 'running') {
             await ctx.resume();
           }
-          startSourcesFrom(offsetMs);
-          if (this.activeSong === controller) {
-            this.activeSource = usesArkit ? 'arkit' : 'headaudio';
-            this.setPlaybackState('singing');
-            this.startFrameLoop();
+          if (
+            disposed ||
+            playing ||
+            token !== playCmdToken ||
+            this.activeSong !== controller
+          ) {
+            return;
           }
+          startSourcesFrom(offsetMs);
+          this.refreshPlaybackState();
         },
         pause: () => {
           if (disposed || !playing) {
+            playCmdToken += 1;
             return;
           }
+          playCmdToken += 1;
           offsetMs = getCurrentTimeMs();
           playing = false;
           stopSources();
           if (!usesArkit) {
-            headAudio.stop();
+            this.releaseHeadAudio('song');
+          }
+          if (this.activeSong === controller) {
+            this.refreshPlaybackState();
           }
         },
         seek: (timeMs: number) => {
@@ -501,11 +564,23 @@ export class VoiceBus {
       },
     };
 
+    if (this.activeSong) {
+      this.activeSong.dispose();
+    }
+
+    try {
+      startSourcesFrom(0);
+    } catch (err) {
+      if (!usesArkit) {
+        this.releaseHeadAudio('song');
+      }
+      arkitTimeline?.free();
+      throw err;
+    }
+
     this.activeSong = controller;
-    startSourcesFrom(0);
-    this.activeSource = usesArkit ? 'arkit' : 'headaudio';
-    this.setPlaybackState('singing');
-    this.startFrameLoop();
+    this.activeSongTimeline = arkitTimeline;
+    this.refreshPlaybackState();
 
     return controller.handle;
   }
@@ -590,19 +665,15 @@ export class VoiceBus {
 
       if (hasPhonemes) {
         this.activeSentenceUsesHeadAudio = false;
-        this.activeSource = 'phonemes';
       } else {
         source.connect(headAudio);
-        this.headAudioVisemes.fill(0);
-        headAudio.start();
+        this.acquireHeadAudio('sentence');
         this.activeSentenceUsesHeadAudio = true;
-        this.activeSource = 'headaudio';
       }
 
       this.activeSentenceSource = source;
       this.activeSentenceStartMs = this.nowMs();
-      this.setPlaybackState('speaking');
-      this.startFrameLoop();
+      this.refreshPlaybackState();
 
       const finish = () => {
         if (this.activeSentenceSource === source) {
@@ -611,13 +682,13 @@ export class VoiceBus {
           this.activeSentenceSource = null;
         }
         if (this.activeSentenceUsesHeadAudio) {
-          headAudio.stop();
-          this.headAudioVisemes.fill(0);
+          this.releaseHeadAudio('sentence');
           this.activeSentenceUsesHeadAudio = false;
         }
         if (timeline && this.activeSentenceTimeline === timeline) {
           this.releaseSentenceTimeline();
         }
+        this.refreshPlaybackState();
         resolve();
       };
 
@@ -633,6 +704,44 @@ export class VoiceBus {
     });
   }
 
+  private acquireHeadAudio(consumer: 'sentence' | 'remote' | 'song'): void {
+    const headAudio = this.headAudio;
+    if (!headAudio) {
+      return;
+    }
+    const wasIdle = this.headAudioConsumers.size === 0;
+    this.headAudioConsumers.add(consumer);
+    if (wasIdle) {
+      this.resetHeadAudioState();
+      headAudio.resetAll();
+      headAudio.start();
+    }
+  }
+
+  private releaseHeadAudio(consumer: 'sentence' | 'remote' | 'song'): void {
+    this.headAudioConsumers.delete(consumer);
+    if (this.headAudioConsumers.size === 0 && this.headAudio) {
+      this.headAudio.stop();
+      this.resetHeadAudioState();
+    }
+  }
+
+  private resetHeadAudioState(): void {
+    this.headAudioVisemes.fill(0);
+    const internal = this.headAudio as (HeadAudioNodeLike & {
+      visemeAlphas?: number[];
+      visemeActive?: number;
+    }) | null;
+    if (internal) {
+      if (Array.isArray(internal.visemeAlphas)) {
+        internal.visemeAlphas.fill(0);
+      }
+      if (typeof internal.visemeActive === 'number') {
+        internal.visemeActive = -1;
+      }
+    }
+  }
+
   private releaseSentenceTimeline(): void {
     if (this.activeSentenceTimeline) {
       this.activeSentenceTimeline.free();
@@ -641,7 +750,7 @@ export class VoiceBus {
   }
 
   private refreshPlaybackState(): void {
-    if (this.activeSong) {
+    if (this.activeSong && this.activeSong.isPlaying()) {
       this.activeSource = this.activeSongTimeline ? 'arkit' : 'headaudio';
       this.setPlaybackState('singing');
       this.startFrameLoop();
