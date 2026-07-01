@@ -30,6 +30,7 @@ declare module 'gaussian-splat-renderer-for-lam' {
         updateProjectionMatrix?: () => void;
       };
       render?: () => void;
+      dispose?: () => Promise<void> | void;
     };
 
     render(): void;

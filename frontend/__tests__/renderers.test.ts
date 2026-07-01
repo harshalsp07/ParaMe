@@ -1,6 +1,7 @@
 /** @jest-environment jsdom */
 import fs from 'fs';
 import path from 'path';
+import * as THREE from 'three';
 import { ARKIT_COUNT, ARKIT_NAMES } from '@/lib/twin/wasm-loader';
 import type { AvatarAsset, FaceFrame, FaceRenderer } from '@/lib/twin/renderer';
 import {
@@ -406,8 +407,10 @@ describe('FaceRenderer implementations', () => {
       { kind: 'glb', url: 'https://cdn.example.com/slow.glb' },
       meshAbort.signal
     );
-    expect(seenMeshSignal).toBe(meshAbort.signal);
+    expect(seenMeshSignal).toBeDefined();
+    expect(seenMeshSignal?.aborted).toBe(false);
     meshAbort.abort();
+    expect(seenMeshSignal?.aborted).toBe(true);
     await expect(meshLoadPromise).rejects.toMatchObject({ name: 'AbortError' });
     meshRenderer.dispose();
     expect(fakeWebGL.dispose).toHaveBeenCalledTimes(1);
@@ -463,5 +466,321 @@ describe('FaceRenderer implementations', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(lateInstance.dispose).toHaveBeenCalledTimes(1);
     splatRenderer.dispose();
+  });
+
+  test('test_splat_renderer_serializes_swap_and_late_abort_on_shared_canvas', async () => {
+    const events: string[] = [];
+
+    let finishViewerDisposeA!: () => void;
+    const instanceA: SplatRendererInstance = {
+      viewer: {
+        selfDrivenModeRunning: true,
+        dispose: () =>
+          new Promise<void>((resolve) => {
+            events.push('viewerDisposeStart:A');
+            finishViewerDisposeA = () => {
+              events.push('viewerDisposeEnd:A');
+              resolve();
+            };
+          }),
+      },
+      dispose: () => {
+        events.push('dispose:A');
+      },
+    };
+    const instanceB: SplatRendererInstance = {
+      viewer: { selfDrivenModeRunning: true, dispose: jest.fn() },
+      dispose: jest.fn(() => {
+        events.push('dispose:B');
+      }),
+    };
+
+    const getInstance = jest.fn(async (_el: HTMLElement, url: string) => {
+      events.push(`getInstance:${url}`);
+      return url.includes('a.zip') ? instanceA : instanceB;
+    });
+
+    const renderer = new SplatFaceRenderer(document.createElement('div'), {
+      loadModule: async () => ({ GaussianSplatRenderer: { getInstance } }),
+    });
+
+    // Scenario A: swap A -> B must finish A.dispose() and A.viewer.dispose() BEFORE B's getInstance()
+    await renderer.load({ kind: 'splat', url: 'https://cdn.example.com/a.zip' }, new AbortController().signal);
+    const swapPromise = renderer.load(
+      { kind: 'splat', url: 'https://cdn.example.com/b.zip' },
+      new AbortController().signal
+    );
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events).toEqual(['getInstance:https://cdn.example.com/a.zip', 'dispose:A', 'viewerDisposeStart:A']);
+
+    finishViewerDisposeA();
+    await swapPromise;
+    expect(events).toEqual([
+      'getInstance:https://cdn.example.com/a.zip',
+      'dispose:A',
+      'viewerDisposeStart:A',
+      'viewerDisposeEnd:A',
+      'getInstance:https://cdn.example.com/b.zip',
+    ]);
+
+    renderer.dispose();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Scenario B: abort load #1, start load #2, resolve load #1 late -> load #2 waits for late #1 full disposal
+    const abortEvents: string[] = [];
+    let resolveLate1!: (inst: SplatRendererInstance) => void;
+    let finishLateViewerDispose1!: () => void;
+    const late1: SplatRendererInstance = {
+      viewer: {
+        selfDrivenModeRunning: true,
+        dispose: () =>
+          new Promise<void>((resolve) => {
+            abortEvents.push('viewerDisposeStart:1');
+            finishLateViewerDispose1 = () => {
+              abortEvents.push('viewerDisposeEnd:1');
+              resolve();
+            };
+          }),
+      },
+      dispose: () => {
+        abortEvents.push('dispose:1');
+      },
+    };
+    const inst2: SplatRendererInstance = {
+      viewer: { selfDrivenModeRunning: true, dispose: jest.fn() },
+      dispose: jest.fn(),
+    };
+
+    const renderer2 = new SplatFaceRenderer(document.createElement('div'), {
+      loadModule: async () => ({
+        GaussianSplatRenderer: {
+          getInstance: (_el: HTMLElement, url: string) => {
+            abortEvents.push(`getInstance:${url}`);
+            if (url.includes('1.zip')) {
+              return new Promise<SplatRendererInstance>((resolve) => {
+                resolveLate1 = resolve;
+              });
+            }
+            return Promise.resolve(inst2);
+          },
+        },
+      }),
+    });
+
+    const ac1 = new AbortController();
+    const load1 = renderer2.load({ kind: 'splat', url: 'https://cdn.example.com/1.zip' }, ac1.signal);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(abortEvents).toEqual(['getInstance:https://cdn.example.com/1.zip']);
+
+    ac1.abort();
+    await expect(load1).rejects.toMatchObject({ name: 'AbortError' });
+
+    const load2 = renderer2.load(
+      { kind: 'splat', url: 'https://cdn.example.com/2.zip' },
+      new AbortController().signal
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    // load2 MUST NOT call getInstance while load1 is still in flight
+    expect(abortEvents).toEqual(['getInstance:https://cdn.example.com/1.zip']);
+
+    resolveLate1(late1);
+    await new Promise((r) => setTimeout(r, 0));
+    // load2 MUST STILL wait until late1.viewer.dispose() finishes
+    expect(abortEvents).toEqual([
+      'getInstance:https://cdn.example.com/1.zip',
+      'dispose:1',
+      'viewerDisposeStart:1',
+    ]);
+
+    finishLateViewerDispose1();
+    await load2;
+    expect(abortEvents).toEqual([
+      'getInstance:https://cdn.example.com/1.zip',
+      'dispose:1',
+      'viewerDisposeStart:1',
+      'viewerDisposeEnd:1',
+      'getInstance:https://cdn.example.com/2.zip',
+    ]);
+
+    renderer2.dispose();
+  });
+
+  test('test_mesh_renderer_disposes_env_render_target_and_pbr_textures', async () => {
+    const fakeRenderTarget = {
+      texture: { dispose: jest.fn() },
+      dispose: jest.fn(),
+    } as unknown as THREE.WebGLRenderTarget;
+    const fromSceneSpy = jest
+      .spyOn(THREE.PMREMGenerator.prototype, 'fromScene')
+      .mockReturnValue(fakeRenderTarget);
+    const pmremDisposeSpy = jest
+      .spyOn(THREE.PMREMGenerator.prototype, 'dispose')
+      .mockImplementation(() => undefined);
+
+    // Instance passing `instanceof THREE.WebGLRenderer` without creating a real WebGL context
+    const fakeThreeRenderer = Object.create(THREE.WebGLRenderer.prototype) as THREE.WebGLRenderer;
+    const domElement = document.createElement('canvas');
+    Object.defineProperty(fakeThreeRenderer, 'outputColorSpace', {
+      value: '',
+      writable: true,
+      configurable: true,
+    });
+    Object.assign(fakeThreeRenderer, {
+      domElement,
+      toneMapping: 0,
+      toneMappingExposure: 1,
+      setSize: jest.fn(),
+      setPixelRatio: jest.fn(),
+      render: jest.fn(),
+      compile: jest.fn(),
+      dispose: jest.fn(),
+      extensions: { get: jest.fn(() => null) },
+      capabilities: { isWebGL2: true },
+      getContext: jest.fn(() => null),
+    });
+
+    const sharedTex = { dispose: jest.fn() };
+    const normalMap = { dispose: jest.fn() };
+    const roughnessMap = { dispose: jest.fn() };
+    const metalnessMap = { dispose: jest.fn() };
+    const emissiveMap = { dispose: jest.fn() };
+    const aoMap = { dispose: jest.fn() };
+
+    const first = makeFakeGltfScene(ARKIT_NAMES);
+    Object.assign(first.mesh.material, {
+      map: sharedTex,
+      normalMap,
+      roughnessMap,
+      metalnessMap,
+      emissiveMap,
+      aoMap,
+      lightMap: sharedTex, // duplicate reference must only be disposed once
+    });
+    const second = makeFakeGltfScene(ARKIT_NAMES);
+
+    try {
+      const renderer = new MeshFaceRenderer(document.createElement('div'), {
+        createRenderer: () => fakeThreeRenderer,
+        enablePmrem: true,
+        fetchFn: jest.fn().mockResolvedValue({
+          ok: true,
+          arrayBuffer: async () => new ArrayBuffer(8),
+        }) as unknown as typeof fetch,
+        parseGltf: jest
+          .fn()
+          .mockResolvedValueOnce({ scene: first.scene })
+          .mockResolvedValueOnce({ scene: second.scene }),
+      });
+
+      await renderer.load({ kind: 'glb', url: 'https://cdn.example.com/a.glb' }, new AbortController().signal);
+      await renderer.load({ kind: 'glb', url: 'https://cdn.example.com/b.glb' }, new AbortController().signal);
+
+      expect(sharedTex.dispose).toHaveBeenCalledTimes(1);
+      expect(normalMap.dispose).toHaveBeenCalledTimes(1);
+      expect(roughnessMap.dispose).toHaveBeenCalledTimes(1);
+      expect(metalnessMap.dispose).toHaveBeenCalledTimes(1);
+      expect(emissiveMap.dispose).toHaveBeenCalledTimes(1);
+      expect(aoMap.dispose).toHaveBeenCalledTimes(1);
+
+      renderer.dispose();
+      expect(fromSceneSpy).toHaveBeenCalledTimes(1);
+      expect(fakeRenderTarget.dispose).toHaveBeenCalledTimes(1);
+      expect(pmremDisposeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fromSceneSpy.mockRestore();
+      pmremDisposeSpy.mockRestore();
+    }
+  });
+
+  test('test_mesh_renderer_overlapping_load_discards_stale_scene', async () => {
+    const modelA = makeFakeGltfScene(['jawOpen']);
+    const modelB = makeFakeGltfScene(['jawOpen']);
+    let resolveParseA!: (val: { scene: typeof modelA.scene }) => void;
+
+    const parseGltf = jest.fn((_buf: ArrayBuffer, url: string) => {
+      if (url.includes('a.glb')) {
+        return new Promise<{ scene: typeof modelA.scene }>((resolve) => {
+          resolveParseA = resolve;
+        });
+      }
+      return Promise.resolve({ scene: modelB.scene });
+    });
+
+    const renderer = new MeshFaceRenderer(document.createElement('div'), {
+      createRenderer: () => makeFakeWebGLRenderer() as unknown as NonNullable<ReturnType<NonNullable<MeshFaceRendererOptions['createRenderer']>>>,
+      enablePmrem: false,
+      fetchFn: jest.fn().mockResolvedValue({
+        ok: true,
+        arrayBuffer: async () => new ArrayBuffer(8),
+      }) as unknown as typeof fetch,
+      parseGltf,
+    });
+
+    // External signal A is NOT aborted — overlapping load B must supersede and discard A
+    let markParseAStarted!: () => void;
+    const parseAStarted = new Promise<void>((resolve) => {
+      markParseAStarted = resolve;
+    });
+    parseGltf.mockImplementation((_buf: ArrayBuffer, url: string) => {
+      if (url.includes('a.glb')) {
+        markParseAStarted();
+        return new Promise<{ scene: typeof modelA.scene }>((resolve) => {
+          resolveParseA = resolve;
+        });
+      }
+      return Promise.resolve({ scene: modelB.scene });
+    });
+
+    const loadA = renderer.load({ kind: 'glb', url: 'https://cdn.example.com/a.glb' }, new AbortController().signal);
+    const loadAResult = loadA.then(
+      () => null,
+      (err: unknown) => err
+    );
+    await parseAStarted;
+
+    const loadB = renderer.load({ kind: 'glb', url: 'https://cdn.example.com/b.glb' }, new AbortController().signal);
+
+    await loadB;
+    resolveParseA({ scene: modelA.scene });
+    expect(await loadAResult).toMatchObject({ name: 'AbortError' });
+
+    expect(modelA.mesh.geometry.dispose).toHaveBeenCalledTimes(1);
+    expect(modelA.mesh.material.dispose).toHaveBeenCalledTimes(1);
+    expect(modelB.mesh.geometry.dispose).not.toHaveBeenCalled();
+
+    const frame = makeFrame(0);
+    frame.blendshapes[ARKIT_NAMES.indexOf('jawOpen')] = 0.6;
+    renderer.apply(frame);
+    expect(modelB.mesh.morphTargetInfluences[0]).toBeCloseTo(applyTalkingHeadCurve('jawOpen', 0.6), 5);
+    expect(modelA.mesh.morphTargetInfluences[0]).toBe(0);
+
+    renderer.dispose();
+  });
+
+  test('test_mesh_renderer_binds_split_cheekPuff_left_and_right_aliases', async () => {
+    const { scene, mesh } = makeFakeGltfScene(['cheekPuff_L', 'cheekPuff_R']);
+
+    const renderer = new MeshFaceRenderer(document.createElement('div'), {
+      createRenderer: () => makeFakeWebGLRenderer() as unknown as NonNullable<ReturnType<NonNullable<MeshFaceRendererOptions['createRenderer']>>>,
+      enablePmrem: false,
+      fetchFn: jest.fn().mockResolvedValue({
+        ok: true,
+        arrayBuffer: async () => new ArrayBuffer(8),
+      }) as unknown as typeof fetch,
+      parseGltf: jest.fn().mockResolvedValue({ scene }),
+    });
+
+    await renderer.load({ kind: 'glb', url: 'https://cdn.example.com/split.glb' }, new AbortController().signal);
+
+    const frame = makeFrame(0);
+    frame.blendshapes[ARKIT_NAMES.indexOf('cheekPuff')] = 0.72;
+    renderer.apply(frame);
+
+    const expected = applyTalkingHeadCurve('cheekPuff', 0.72);
+    expect(mesh.morphTargetInfluences[mesh.morphTargetDictionary.cheekPuff_L]).toBeCloseTo(expected, 5);
+    expect(mesh.morphTargetInfluences[mesh.morphTargetDictionary.cheekPuff_R]).toBeCloseTo(expected, 5);
+
+    renderer.dispose();
   });
 });

@@ -193,7 +193,7 @@ function defaultCreateRenderer(): WebGLRendererLike {
 }
 
 function buildSoftboxEnvironment(renderer: THREE.WebGLRenderer): {
-  texture: THREE.Texture;
+  renderTarget: THREE.WebGLRenderTarget;
   pmrem: THREE.PMREMGenerator;
 } {
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -235,8 +235,27 @@ function buildSoftboxEnvironment(renderer: THREE.WebGLRenderer): {
     }
   });
 
-  return { texture: target.texture, pmrem };
+  return { renderTarget: target, pmrem };
 }
+
+const PBR_TEXTURE_FIELDS = [
+  'map',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'emissiveMap',
+  'aoMap',
+  'bumpMap',
+  'alphaMap',
+  'displacementMap',
+  'lightMap',
+  'specularMap',
+  'envMap',
+] as const;
+
+type DisposableMaterialLike = { dispose?: () => void } & Partial<
+  Record<(typeof PBR_TEXTURE_FIELDS)[number], { dispose?: () => void } | null>
+>;
 
 function disposeObjectTree(root: unknown): void {
   if (!root || typeof (root as { traverse?: unknown }).traverse !== 'function') {
@@ -244,11 +263,12 @@ function disposeObjectTree(root: unknown): void {
   }
   const seenGeoms = new Set<{ dispose(): void }>();
   const seenMaterials = new Set<{ dispose(): void }>();
+  const seenTextures = new Set<{ dispose(): void }>();
 
   (root as { traverse(cb: (node: unknown) => void): void }).traverse((node) => {
     const candidate = node as {
       geometry?: { dispose?: () => void };
-      material?: { dispose?: () => void; map?: { dispose?: () => void } } | Array<{ dispose?: () => void; map?: { dispose?: () => void } }>;
+      material?: DisposableMaterialLike | DisposableMaterialLike[];
     };
     if (candidate.geometry && typeof candidate.geometry.dispose === 'function') {
       seenGeoms.add(candidate.geometry as { dispose(): void });
@@ -256,18 +276,25 @@ function disposeObjectTree(root: unknown): void {
     if (candidate.material) {
       const list = Array.isArray(candidate.material) ? candidate.material : [candidate.material];
       for (const mat of list) {
-        if (mat && typeof mat.dispose === 'function') {
+        if (!mat) {
+          continue;
+        }
+        if (typeof mat.dispose === 'function') {
           seenMaterials.add(mat as { dispose(): void });
         }
-        if (mat?.map && typeof mat.map.dispose === 'function') {
-          mat.map.dispose();
+        for (const field of PBR_TEXTURE_FIELDS) {
+          const tex = mat[field];
+          if (tex && typeof tex.dispose === 'function') {
+            seenTextures.add(tex as { dispose(): void });
+          }
         }
       }
     }
   });
 
-  seenGeoms.forEach((g) => g.dispose());
+  seenTextures.forEach((t) => t.dispose());
   seenMaterials.forEach((m) => m.dispose());
+  seenGeoms.forEach((g) => g.dispose());
 }
 
 function findDictionaryIndexCaseInsensitive(
@@ -344,7 +371,13 @@ function bindMorphTargets(root: ParsedGltfLike['scene']): BoundMorphSlot[] {
         } else {
           bindSlot(aliasIdx, arkitName);
         }
-        break;
+        const isSplitLateralAlias =
+          !arkitName.endsWith('Left') &&
+          !arkitName.endsWith('Right') &&
+          (alias.endsWith('_L') || alias.endsWith('_R'));
+        if (!isSplitLateralAlias) {
+          break;
+        }
       }
     }
   });
@@ -384,13 +417,15 @@ export class MeshFaceRenderer implements FaceRenderer {
   private readonly statsTracker = createFrameStatsTracker();
 
   private pmremGenerator: THREE.PMREMGenerator | null = null;
-  private envTexture: THREE.Texture | null = null;
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
   private dracoLoader: DRACOLoaderType | null = null;
   private gltfLoader: GLTFLoaderType | null = null;
 
   private activeModel: ParsedGltfLike['scene'] | null = null;
   private morphSlots: BoundMorphSlot[] = [];
   private rig: BoundRig = { head: null, neck: null, eyeL: null, eyeR: null };
+  private activeLoadController: AbortController | null = null;
+  private loadGeneration = 0;
 
   private readonly tmpHeadDelta = new THREE.Quaternion();
   private readonly tmpIdentity = new THREE.Quaternion(0, 0, 0, 1);
@@ -447,8 +482,8 @@ export class MeshFaceRenderer implements FaceRenderer {
     if (options.enablePmrem !== false && this.renderer instanceof THREE.WebGLRenderer) {
       const env = buildSoftboxEnvironment(this.renderer);
       this.pmremGenerator = env.pmrem;
-      this.envTexture = env.texture;
-      this.scene.environment = env.texture;
+      this.envRenderTarget = env.renderTarget;
+      this.scene.environment = env.renderTarget.texture;
     }
   }
 
@@ -460,27 +495,44 @@ export class MeshFaceRenderer implements FaceRenderer {
       throw createAbortError();
     }
 
-    const fetchImpl = this.fetchFn ?? globalThis.fetch.bind(globalThis);
-    const response = await fetchImpl(asset.url, { signal });
-    if (signal.aborted || this.disposed) {
-      throw createAbortError();
-    }
-    if (!response.ok) {
-      throw new Error(`Failed to fetch GLB avatar (${response.status}): ${asset.url}`);
-    }
+    this.activeLoadController?.abort();
+    const generation = ++this.loadGeneration;
+    const internalAbort = new AbortController();
+    this.activeLoadController = internalAbort;
+    const forwardAbort = () => internalAbort.abort();
+    signal.addEventListener('abort', forwardAbort, { once: true });
 
-    const buffer = await response.arrayBuffer();
-    if (signal.aborted || this.disposed) {
-      throw createAbortError();
-    }
+    const isStale = () =>
+      internalAbort.signal.aborted || this.disposed || generation !== this.loadGeneration;
 
-    const gltf = await this.parseBuffer(buffer, asset.url);
-    if (signal.aborted || this.disposed) {
-      disposeObjectTree(gltf.scene);
-      throw createAbortError();
-    }
+    try {
+      const fetchImpl = this.fetchFn ?? globalThis.fetch.bind(globalThis);
+      const response = await fetchImpl(asset.url, { signal: internalAbort.signal });
+      if (isStale()) {
+        throw createAbortError();
+      }
+      if (!response.ok) {
+        throw new Error(`Failed to fetch GLB avatar (${response.status}): ${asset.url}`);
+      }
 
-    this.swapActiveModel(gltf.scene);
+      const buffer = await response.arrayBuffer();
+      if (isStale()) {
+        throw createAbortError();
+      }
+
+      const gltf = await this.parseBuffer(buffer, asset.url);
+      if (isStale()) {
+        disposeObjectTree(gltf.scene);
+        throw createAbortError();
+      }
+
+      this.swapActiveModel(gltf.scene);
+    } finally {
+      signal.removeEventListener('abort', forwardAbort);
+      if (this.activeLoadController === internalAbort) {
+        this.activeLoadController = null;
+      }
+    }
   }
 
   private async parseBuffer(buffer: ArrayBuffer, url: string): Promise<ParsedGltfLike> {
@@ -635,6 +687,9 @@ export class MeshFaceRenderer implements FaceRenderer {
       return;
     }
     this.disposed = true;
+    this.activeLoadController?.abort();
+    this.activeLoadController = null;
+    this.loadGeneration += 1;
 
     if (this.activeModel) {
       this.scene.remove(this.activeModel as THREE.Object3D);
@@ -644,8 +699,9 @@ export class MeshFaceRenderer implements FaceRenderer {
     this.morphSlots = [];
     this.rig = { head: null, neck: null, eyeL: null, eyeR: null };
 
-    this.envTexture?.dispose();
-    this.envTexture = null;
+    this.scene.environment = null;
+    this.envRenderTarget?.dispose();
+    this.envRenderTarget = null;
     this.pmremGenerator?.dispose();
     this.pmremGenerator = null;
 

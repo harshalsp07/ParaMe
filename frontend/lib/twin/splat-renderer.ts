@@ -42,6 +42,7 @@ export interface SplatViewerLike {
     updateProjectionMatrix?: () => void;
   };
   render?: () => void;
+  dispose?: () => Promise<void> | void;
 }
 
 export interface SplatRendererInstance {
@@ -76,6 +77,44 @@ export interface SplatFaceRendererOptions {
   onProgress?: (percent: number) => void;
   backgroundColor?: string;
   alpha?: number;
+}
+
+/**
+ * Serializes `GaussianSplatRenderer` create/dispose cycles across all instances because
+ * upstream `GaussianSplatRenderer._canvas` is a module-level static singleton whose
+ * `dispose()` hides `_canvas` and asynchronously removes/disposes it inside `viewer.dispose()`.
+ */
+let splatLifecycleChain: Promise<void> = Promise.resolve();
+let splatLifecyclePending = 0;
+
+function enqueueSplatLifecycle<T>(task: () => Promise<T>): Promise<T> {
+  splatLifecyclePending += 1;
+  const run = splatLifecycleChain.then(task, task);
+  splatLifecycleChain = run
+    .then(
+      () => undefined,
+      () => undefined
+    )
+    .finally(() => {
+      splatLifecyclePending -= 1;
+    });
+  return run;
+}
+
+async function disposeSplatInstanceAsync(instance: SplatRendererInstance): Promise<void> {
+  try {
+    instance.dispose();
+  } catch (err) {
+    console.warn('Error disposing GaussianSplatRenderer instance:', err);
+  }
+  const viewerDispose = instance.viewer?.dispose;
+  if (typeof viewerDispose === 'function') {
+    try {
+      await viewerDispose.call(instance.viewer);
+    } catch (err) {
+      console.warn('Error awaiting GaussianSplatRenderer viewer.dispose():', err);
+    }
+  }
 }
 
 function defaultLoadModule(): Promise<GaussianSplatRendererModule> {
@@ -170,53 +209,62 @@ export class SplatFaceRenderer implements FaceRenderer {
       let irisPromise: Promise<unknown> = Promise.resolve(null);
       if (asset.irisUrl) {
         irisPromise = this.fetchOptionalIris(asset.irisUrl, combinedSignal);
-        // Prevent unhandledRejection if loadModule() aborts before Promise.all awaits irisPromise.
+        // Prevent unhandledRejection if module import or lifecycle wait aborts first.
         irisPromise.catch(() => undefined);
       }
 
-      const mod = await raceWithAbort(this.loadModule(), combinedSignal);
-      if (combinedSignal.aborted || this.disposed) {
-        throw createAbortError();
-      }
+      const modPromise = this.loadModule();
+      modPromise.catch(() => undefined);
 
-      const instancePromise = mod.GaussianSplatRenderer.getInstance(this.container, asset.url, {
-        backgroundColor: this.backgroundColor,
-        alpha: this.alpha,
-        loadProgress: this.onProgress,
-        getChatState: () => this.chatState,
-        getExpressionData: () => this.expressionMap,
-      });
-
-      // Ensure a late-resolving instance after abort/dispose is immediately disposed.
-      instancePromise.then(
-        (late) => {
-          if (late && (combinedSignal.aborted || this.disposed)) {
-            late.dispose();
-          }
-        },
-        () => {
-          // Swallowed here; awaited promise below surfaces the rejection.
+      // Serialize disposal + getInstance() so two instances never share `_canvas` at once.
+      const serializedLoad = enqueueSplatLifecycle(async () => {
+        if (this.instance) {
+          const previous = this.instance;
+          this.instance = null;
+          await disposeSplatInstanceAsync(previous);
         }
-      );
 
-      const [nextInstance, irisData] = await raceWithAbort(
-        Promise.all([instancePromise, irisPromise]),
+        if (combinedSignal.aborted || this.disposed) {
+          throw createAbortError();
+        }
+
+        const mod = await modPromise;
+        if (combinedSignal.aborted || this.disposed) {
+          throw createAbortError();
+        }
+
+        const nextInstance = await mod.GaussianSplatRenderer.getInstance(this.container, asset.url, {
+          backgroundColor: this.backgroundColor,
+          alpha: this.alpha,
+          loadProgress: this.onProgress,
+          getChatState: () => this.chatState,
+          getExpressionData: () => this.expressionMap,
+        });
+
+        if (!nextInstance) {
+          throw new Error(`GaussianSplatRenderer failed to load splat asset: ${asset.url}`);
+        }
+
+        // Wait for late-instance disposal before releasing the static `_canvas` mutex.
+        if (combinedSignal.aborted || this.disposed) {
+          await disposeSplatInstanceAsync(nextInstance);
+          throw createAbortError();
+        }
+
+        this.instance = nextInstance;
+        return nextInstance;
+      });
+      serializedLoad.catch(() => undefined);
+
+      const [, irisData] = await raceWithAbort(
+        Promise.all([serializedLoad, irisPromise]),
         combinedSignal
       );
 
-      if (!nextInstance) {
-        throw new Error(`GaussianSplatRenderer failed to load splat asset: ${asset.url}`);
-      }
-
       if (combinedSignal.aborted || this.disposed) {
-        nextInstance.dispose();
         throw createAbortError();
       }
 
-      if (this.instance && this.instance !== nextInstance) {
-        this.instance.dispose();
-      }
-      this.instance = nextInstance;
       this.irisOcclusion = irisData;
     } finally {
       signal.removeEventListener('abort', forwardAbort);
@@ -325,7 +373,20 @@ export class SplatFaceRenderer implements FaceRenderer {
     if (this.instance) {
       const toDispose = this.instance;
       this.instance = null;
-      toDispose.dispose();
+      if (splatLifecyclePending === 0) {
+        splatLifecyclePending += 1;
+        const disposing = disposeSplatInstanceAsync(toDispose);
+        splatLifecycleChain = disposing
+          .then(
+            () => undefined,
+            () => undefined
+          )
+          .finally(() => {
+            splatLifecyclePending -= 1;
+          });
+      } else {
+        void enqueueSplatLifecycle(() => disposeSplatInstanceAsync(toDispose));
+      }
     }
     this.irisOcclusion = null;
     this.statsTracker.reset();
