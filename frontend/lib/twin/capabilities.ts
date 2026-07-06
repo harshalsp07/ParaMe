@@ -189,13 +189,18 @@ export function createAdaptiveQualityMonitor(initialDpr: number): AdaptiveQualit
       const currentFps = currentAvg > 0 ? 1000 / currentAvg : 0;
 
       let shouldDropDpr = false;
+      let shouldFallback = false;
+
       if (count === DPR_WINDOW_SIZE && currentAvg > DPR_DROP_AVG_MS && dpr > 1.0) {
         dpr = 1.0;
         shouldDropDpr = true;
-      }
-
-      let shouldFallback = false;
-      if (currentFps > 0 && currentFps < FALLBACK_MIN_FPS) {
+        // Reset rolling history and low-fps hold timer so DPR 1.0 gets a clean 3.0s recovery window.
+        frameWindow.fill(0);
+        writeIdx = 0;
+        count = 0;
+        sumMs = 0;
+        lowFpsAccumMs = 0;
+      } else if (currentFps > 0 && currentFps < FALLBACK_MIN_FPS) {
         lowFpsAccumMs += dtMs;
         if (!fallbackFired && lowFpsAccumMs >= FALLBACK_HOLD_MS) {
           fallbackFired = true;

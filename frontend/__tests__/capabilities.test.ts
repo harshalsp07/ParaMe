@@ -281,6 +281,28 @@ describe('capabilities probe and adaptive quality monitor', () => {
       expect(monitor.sample(50).shouldFallback).toBe(false);
     }
   });
+
+  it('never fires DPR drop and mesh fallback on the same frame and lets DPR 1.0 recover', () => {
+    const monitor = createAdaptiveQualityMonitor(2.0);
+    for (let i = 0; i < 59; i += 1) {
+      const s = monitor.sample(50);
+      expect(s.shouldDropDpr).toBe(false);
+      expect(s.shouldFallback).toBe(false);
+    }
+
+    // Frame 60 drops DPR to 1.0 without firing fallback on the same frame.
+    const dropSample = monitor.sample(50);
+    expect(dropSample.shouldDropDpr).toBe(true);
+    expect(dropSample.dpr).toBe(1.0);
+    expect(dropSample.shouldFallback).toBe(false);
+
+    // Recovering at DPR 1.0 avoids fallback altogether.
+    for (let i = 0; i < 60; i += 1) {
+      const s = monitor.sample(16);
+      expect(s.shouldDropDpr).toBe(false);
+      expect(s.shouldFallback).toBe(false);
+    }
+  });
 });
 
 describe('TwinStage, VuRibbon, and TelemetryStrip', () => {
@@ -340,10 +362,22 @@ describe('TwinStage, VuRibbon, and TelemetryStrip', () => {
       expect(mockRendererInstances[0].load).toHaveBeenCalledTimes(1);
     });
 
-    // Advance with 50 ms frame deltas (20 fps < 24 fps) for > 3.0 s continuously
+    // Phase 1: 60 frames at 50 ms (3.0 s, 20 fps) on DPR 2.0 -> drops DPR to 1.0 WITHOUT falling back.
     await act(async () => {
       raf.flushFrame(100);
-      for (let t = 150; t <= 3300; t += 50) {
+      for (let t = 150; t <= 3100; t += 50) {
+        raf.flushFrame(t);
+      }
+    });
+
+    expect(mockRendererInstances[0].resize).toHaveBeenCalledWith(expect.any(Number), expect.any(Number), 1.0);
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(mockRendererInstances).toHaveLength(1);
+    expect(localStorage.getItem(RENDERER_STORAGE_KEY)).toBe('splat');
+
+    // Phase 2: Another 3.0 s at 50 ms (20 fps) AFTER DPR already dropped to 1.0 -> triggers fallback.
+    await act(async () => {
+      for (let t = 3150; t <= 6200; t += 50) {
         raf.flushFrame(t);
       }
     });
@@ -364,8 +398,6 @@ describe('TwinStage, VuRibbon, and TelemetryStrip', () => {
       );
     });
 
-    // Adaptive DPR dropped to 1.0 before/during slow frames
-    expect(mockRendererInstances[0].resize).toHaveBeenCalledWith(expect.any(Number), expect.any(Number), 1.0);
     // Old splat renderer was disposed and mesh canvas is now mounted
     expect(mockRendererInstances[0].dispose).toHaveBeenCalledTimes(1);
     expect(localStorage.getItem(RENDERER_STORAGE_KEY)).toBe('mesh');
@@ -484,6 +516,13 @@ describe('TwinStage, VuRibbon, and TelemetryStrip', () => {
 
     expect(img).toHaveStyle({ opacity: '0' });
     expect(container.querySelector('[role="meter"]')).toBeInTheDocument();
+
+    // All four ReticleFrame corner ticks must stack above the opaque stage container.
+    const ticks = container.querySelectorAll('span[aria-hidden="true"].pointer-events-none.absolute');
+    expect(ticks).toHaveLength(4);
+    ticks.forEach((tick) => {
+      expect(tick).toHaveClass('z-10');
+    });
   });
 
   it('renders VuRibbon meter and TelemetryStrip readouts', () => {
@@ -494,13 +533,13 @@ describe('TwinStage, VuRibbon, and TelemetryStrip', () => {
         React.createElement(VuRibbon, { energy: 0.72, mode: 'speaking' }),
         React.createElement(TelemetryStrip, {
           stats: {
-            kind: 'splat',
+            kind: 'mesh',
             fps: 58.4,
             drawMs: 3.2,
             avgFrameMs: 17.1,
             dpr: 1.0,
             splats: 42500,
-            fallbackTriggered: false,
+            fallbackTriggered: true,
           },
         })
       )
@@ -509,9 +548,13 @@ describe('TwinStage, VuRibbon, and TelemetryStrip', () => {
     const meter = getByRole('meter');
     expect(meter).toHaveAttribute('aria-valuenow', '72');
     expect(getByText('SPEAK')).toBeInTheDocument();
-    expect(getByText('SPLAT')).toBeInTheDocument();
+    expect(getByText('MESH')).toBeInTheDocument();
     expect(getByText('58 FPS')).toBeInTheDocument();
     expect(getByText('42.5K')).toBeInTheDocument();
+    const fbBadge = getByText('FB');
+    expect(fbBadge).toBeInTheDocument();
+    expect(fbBadge.className).not.toContain('border-state-warn/40');
+    expect(fbBadge.className).toContain('border-[color-mix(in_srgb,var(--state-warn)_40%,transparent)]');
   });
 
   it('keeps SplatFaceRenderer lazily imported and enforces zero banned CALIPER colors', () => {

@@ -35,7 +35,7 @@ export function TelemetryStrip({ stats, className }: TelemetryStripProps) {
       <span className="inline-flex items-center gap-1.5 text-ink-secondary">
         <span>{kindLabel}</span>
         {stats?.fallbackTriggered && (
-          <span className="rounded-[var(--radius-badge)] border border-state-warn/40 px-1 py-px text-[9px] text-state-warn">
+          <span className="rounded-[var(--radius-badge)] border border-[color-mix(in_srgb,var(--state-warn)_40%,transparent)] px-1 py-px text-[9px] text-state-warn">
             FB
           </span>
         )}
