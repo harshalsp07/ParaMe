@@ -1,0 +1,658 @@
+import type { PhonemeEvent } from '@/lib/twin/voice-bus';
+
+export const API_BASE =
+  typeof window !== 'undefined'
+    ? process.env.NEXT_PUBLIC_API_URL || 'https://api.harshalsp.com'
+    : process.env.API_BASE_URL || 'https://api.harshalsp.com';
+
+const VOICE_WARM_CLIENT_DEBOUNCE_MS = 5 * 60 * 1000;
+const lastWarmByHandle = new Map<string, number>();
+
+export function resetVoiceWarmDebounceForTests(): void {
+  lastWarmByHandle.clear();
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<{ data: T | null; error: string | null }> {
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        ...options.headers,
+      },
+    });
+
+    if (!res.ok) {
+      const text = await res.text();
+      return { data: null, error: text || `HTTP ${res.status}` };
+    }
+
+    const data = (await res.json()) as T;
+    return { data, error: null };
+  } catch (err) {
+    return {
+      data: null,
+      error: err instanceof Error ? err.message : 'Network error',
+    };
+  }
+}
+
+export interface Persona {
+  id: string;
+  handle: string;
+  display_name: string;
+  bio: string;
+  system_prompt: string;
+  avatar_glb_url: string;
+  avatar_provider?: string | null;
+  voice_provider?: string | null;
+  voice_config: Record<string, unknown>;
+  traits: Record<string, unknown>;
+  social_links?: Record<string, unknown> | null;
+  is_public: boolean;
+}
+
+export interface AvatarActiveMetadata {
+  id: string;
+  kind: 'splat' | 'glb';
+  url: string | null;
+  iris_url: string | null;
+  preview_url: string | null;
+  version: number;
+}
+
+export interface AvatarMetadataResponse {
+  active: AvatarActiveMetadata | null;
+  fallback_glb_url: string | null;
+  versions_count: number;
+}
+
+export interface ChatMemory {
+  id?: string;
+  image_url?: string | null;
+  media_url?: string | null;
+  caption?: string;
+  narrative_text?: string;
+  date?: string | null;
+}
+
+export interface MemoryRecord {
+  id: string;
+  image_url: string | null;
+  caption: string;
+  date: string | null;
+}
+
+export interface ChatResponse {
+  reply: string;
+  memories: ChatMemory[];
+  mood: string;
+  session_id?: string;
+}
+
+export interface ChatStreamRequest {
+  persona_handle: string;
+  message: string;
+  channel?: string;
+  session_id?: string | null;
+  history?: Array<{ role: string; content: string }>;
+  speak?: boolean;
+}
+
+export type StreamEvent =
+  | { type: 'token'; t: string }
+  | { type: 'mood'; mood: string; intensity: number }
+  | { type: 'memory'; id: string; image_url: string | null; caption: string; date: string | null }
+  | {
+      type: 'sentence';
+      i: number;
+      text: string;
+      audio_b64?: string;
+      media_type?: string;
+      tier?: string;
+      phonemes?: PhonemeEvent[];
+      cached?: boolean;
+    }
+  | {
+      type: 'done';
+      session_id: string;
+      provider?: string;
+      timings_ms?: Record<string, number>;
+    }
+  | { type: 'error'; detail: string };
+
+export interface LivekitTokenResponse {
+  token: string;
+  room_name: string;
+  session_id?: string;
+  livekit_url: string;
+  livekit_mode?: string;
+  avatar_glb_url: string;
+  display_name: string;
+  bio: string | null;
+}
+
+export interface VoiceWarmResponse {
+  tier: string;
+  warming: boolean;
+}
+
+export interface LyricWordTiming {
+  word?: string;
+  text?: string;
+  start_ms?: number;
+  end_ms?: number;
+  start?: number;
+  end?: number;
+}
+
+export interface SongRecord {
+  id: string;
+  persona_id?: string | null;
+  persona_handle?: string | null;
+  title: string | null;
+  lyrics: string | null;
+  lyric_timings: LyricWordTiming[];
+  prompt?: Record<string, unknown>;
+  mix_url: string | null;
+  vocals_url: string | null;
+  expressions_url: string | null;
+  cover_url: string | null;
+  duration_s: number | null;
+  provider?: string | null;
+  status: string;
+  plays: number;
+  created_at?: string | null;
+}
+
+export interface CreateSongRequest {
+  persona_handle: string;
+  mood: string;
+  genre: string;
+  topic: string;
+  duration_s: number;
+}
+
+export interface CreateSongResult {
+  status: number;
+  code?: string;
+  data: { song: SongRecord; job_id?: string; cached: boolean } | null;
+  error: string | null;
+}
+
+export type JobStreamEvent =
+  | { type: 'stage'; job_id: string; stage: string }
+  | {
+      type: 'progress';
+      job_id: string;
+      status: string;
+      stage: string;
+      progress: number;
+      result?: Record<string, unknown> | null;
+    }
+  | {
+      type: 'done';
+      job_id: string;
+      status: string;
+      stage?: string;
+      progress?: number;
+      result?: Record<string, unknown> | null;
+    }
+  | {
+      type: 'error';
+      job_id?: string;
+      status?: string;
+      stage?: string;
+      error: string;
+    };
+
+function parseSseFrame(
+  rawFrame: string
+): { event: string; data: string } | null {
+  const lines = rawFrame.split(/\r?\n/);
+  let eventName = 'message';
+  const dataLines: string[] = [];
+
+  for (const line of lines) {
+    if (!line || line.startsWith(':')) {
+      continue;
+    }
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    const rawValue = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+    const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
+
+    if (field === 'event') {
+      eventName = value.trim();
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+  }
+
+  if (dataLines.length === 0) {
+    return null;
+  }
+  return { event: eventName, data: dataLines.join('\n') };
+}
+
+async function consumeSseStream(
+  body: ReadableStream<Uint8Array>,
+  onFrame: (event: string, data: string) => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const flushFrames = (finalFlush: boolean) => {
+    while (true) {
+      const match = buffer.match(/\r?\n\r?\n/);
+      if (!match || match.index === undefined) {
+        break;
+      }
+      const rawFrame = buffer.slice(0, match.index);
+      buffer = buffer.slice(match.index + match[0].length);
+      const parsed = parseSseFrame(rawFrame);
+      if (parsed) {
+        onFrame(parsed.event, parsed.data);
+      }
+    }
+    if (finalFlush && buffer.trim().length > 0) {
+      const parsed = parseSseFrame(buffer);
+      buffer = '';
+      if (parsed) {
+        onFrame(parsed.event, parsed.data);
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        flushFrames(true);
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      flushFrames(false);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader already released.
+    }
+  }
+}
+
+function toStreamEvent(eventName: string, rawJson: string): StreamEvent | null {
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object') {
+      return null;
+    }
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  switch (eventName) {
+    case 'token':
+      return { type: 'token', t: typeof payload.t === 'string' ? payload.t : '' };
+    case 'mood':
+      return {
+        type: 'mood',
+        mood: typeof payload.mood === 'string' ? payload.mood : 'neutral',
+        intensity: typeof payload.intensity === 'number' ? payload.intensity : 0.6,
+      };
+    case 'memory':
+      return {
+        type: 'memory',
+        id: String(payload.id ?? ''),
+        image_url: typeof payload.image_url === 'string' ? payload.image_url : null,
+        caption: typeof payload.caption === 'string' ? payload.caption : '',
+        date: typeof payload.date === 'string' ? payload.date : null,
+      };
+    case 'sentence':
+      return {
+        type: 'sentence',
+        i: typeof payload.i === 'number' ? payload.i : 0,
+        text: typeof payload.text === 'string' ? payload.text : '',
+        ...(typeof payload.audio_b64 === 'string' ? { audio_b64: payload.audio_b64 } : {}),
+        ...(typeof payload.media_type === 'string' ? { media_type: payload.media_type } : {}),
+        ...(typeof payload.tier === 'string' ? { tier: payload.tier } : {}),
+        ...(Array.isArray(payload.phonemes)
+          ? { phonemes: payload.phonemes as PhonemeEvent[] }
+          : {}),
+        ...(typeof payload.cached === 'boolean' ? { cached: payload.cached } : {}),
+      };
+    case 'done':
+      return {
+        type: 'done',
+        session_id: typeof payload.session_id === 'string' ? payload.session_id : '',
+        ...(typeof payload.provider === 'string' ? { provider: payload.provider } : {}),
+        ...(payload.timings_ms && typeof payload.timings_ms === 'object'
+          ? { timings_ms: payload.timings_ms as Record<string, number> }
+          : {}),
+      };
+    case 'error':
+      return {
+        type: 'error',
+        detail:
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Unable to generate a response right now.',
+      };
+    default:
+      return null;
+  }
+}
+
+function toJobStreamEvent(eventName: string, rawJson: string): JobStreamEvent | null {
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object') {
+      return null;
+    }
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  switch (eventName) {
+    case 'stage':
+      return {
+        type: 'stage',
+        job_id: String(payload.job_id ?? ''),
+        stage: typeof payload.stage === 'string' ? payload.stage : 'running',
+      };
+    case 'progress':
+      return {
+        type: 'progress',
+        job_id: String(payload.job_id ?? ''),
+        status: typeof payload.status === 'string' ? payload.status : 'running',
+        stage: typeof payload.stage === 'string' ? payload.stage : 'running',
+        progress: typeof payload.progress === 'number' ? payload.progress : 0,
+        result:
+          payload.result && typeof payload.result === 'object'
+            ? (payload.result as Record<string, unknown>)
+            : null,
+      };
+    case 'done':
+      return {
+        type: 'done',
+        job_id: String(payload.job_id ?? ''),
+        status: typeof payload.status === 'string' ? payload.status : 'completed',
+        ...(typeof payload.stage === 'string' ? { stage: payload.stage } : {}),
+        ...(typeof payload.progress === 'number' ? { progress: payload.progress } : {}),
+        result:
+          payload.result && typeof payload.result === 'object'
+            ? (payload.result as Record<string, unknown>)
+            : null,
+      };
+    case 'error':
+      return {
+        type: 'error',
+        ...(payload.job_id ? { job_id: String(payload.job_id) } : {}),
+        ...(typeof payload.status === 'string' ? { status: payload.status } : {}),
+        ...(typeof payload.stage === 'string' ? { stage: payload.stage } : {}),
+        error:
+          typeof payload.error === 'string'
+            ? payload.error
+            : typeof payload.detail === 'string'
+              ? payload.detail
+              : 'Song generation failed.',
+      };
+    default:
+      return null;
+  }
+}
+
+export const api = {
+  getPersona: (handle: string) =>
+    request<Persona>(`/api/personas/${encodeURIComponent(handle)}`),
+
+  updatePersona: (handle: string, updates: Record<string, unknown>) =>
+    request<Record<string, unknown>>(
+      `/api/personas/${encodeURIComponent(handle)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(updates),
+      }
+    ),
+
+  chat: (payload: {
+    persona_handle: string;
+    message: string;
+    channel?: string;
+    session_id?: string;
+  }) =>
+    request<ChatResponse>(`/api/twin/chat`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  async chatStream(
+    req: ChatStreamRequest,
+    onEvent: (ev: StreamEvent) => void,
+    signal: AbortSignal
+  ): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/twin/chat/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      credentials: 'include',
+      body: JSON.stringify(req),
+      signal,
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(text || `Chat stream failed (HTTP ${res.status})`);
+    }
+    if (!res.body) {
+      throw new Error('Chat stream response body is empty');
+    }
+
+    await consumeSseStream(res.body, (eventName, rawData) => {
+      const parsed = toStreamEvent(eventName, rawData);
+      if (parsed) {
+        onEvent(parsed);
+      }
+    });
+  },
+
+  avatars: {
+    getPublic: (handle: string) =>
+      request<AvatarMetadataResponse>(`/api/avatars/${encodeURIComponent(handle)}`),
+  },
+
+  songs: {
+    async create(req: CreateSongRequest): Promise<CreateSongResult> {
+      try {
+        const res = await fetch(`${API_BASE}/api/songs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify(req),
+        });
+
+        const rawText = await res.text();
+        let parsed: Record<string, unknown> | null = null;
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText) as Record<string, unknown>;
+          } catch {
+            parsed = null;
+          }
+        }
+
+        if (!res.ok) {
+          const code = typeof parsed?.code === 'string' ? parsed.code : undefined;
+          const message =
+            typeof parsed?.message === 'string'
+              ? parsed.message
+              : typeof parsed?.detail === 'string'
+                ? parsed.detail
+                : rawText || `HTTP ${res.status}`;
+          return { status: res.status, code, data: null, error: message };
+        }
+
+        return {
+          status: res.status,
+          data: parsed as unknown as {
+            song: SongRecord;
+            job_id?: string;
+            cached: boolean;
+          },
+          error: null,
+        };
+      } catch (err) {
+        return {
+          status: 0,
+          data: null,
+          error: err instanceof Error ? err.message : 'Network error',
+        };
+      }
+    },
+
+    list: (persona?: string, limit = 12, sort: 'newest' | 'plays' = 'newest') => {
+      const params = new URLSearchParams();
+      if (persona) {
+        params.set('persona', persona);
+      }
+      params.set('limit', String(limit));
+      params.set('sort', sort);
+      return request<{ songs: SongRecord[]; count: number }>(
+        `/api/songs?${params.toString()}`
+      );
+    },
+
+    get: (songId: string) =>
+      request<SongRecord>(`/api/songs/${encodeURIComponent(songId)}`),
+
+    recordPlay: (songId: string) =>
+      request<{ id: string; plays: number }>(
+        `/api/songs/${encodeURIComponent(songId)}/play`,
+        { method: 'POST' }
+      ),
+
+    async streamJobEvents(
+      jobId: string,
+      onEvent: (ev: JobStreamEvent) => void,
+      signal: AbortSignal
+    ): Promise<void> {
+      const res = await fetch(
+        `${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/events`,
+        {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          signal,
+        }
+      );
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(text || `Job stream failed (HTTP ${res.status})`);
+      }
+      if (!res.body) {
+        throw new Error('Job stream response body is empty');
+      }
+
+      await consumeSseStream(res.body, (eventName, rawData) => {
+        const parsed = toJobStreamEvent(eventName, rawData);
+        if (parsed) {
+          onEvent(parsed);
+        }
+      });
+    },
+  },
+
+  async voiceWarm(
+    handle: string
+  ): Promise<{ data: VoiceWarmResponse | null; error: string | null }> {
+    const key = handle.trim().toLowerCase();
+    const now = Date.now();
+    const last = lastWarmByHandle.get(key);
+    if (last !== undefined && now - last < VOICE_WARM_CLIENT_DEBOUNCE_MS) {
+      return { data: null, error: null };
+    }
+    lastWarmByHandle.set(key, now);
+    const result = await request<VoiceWarmResponse>(`/api/voice/warm`, {
+      method: 'POST',
+      body: JSON.stringify({ persona_handle: key }),
+    });
+    if (result.error) {
+      // Allow retry later if the warm call failed before reaching the backend.
+      lastWarmByHandle.delete(key);
+    }
+    return result;
+  },
+
+  async memories(
+    handle: string
+  ): Promise<{ data: MemoryRecord[]; error: string | null }> {
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/memories?persona=${encodeURIComponent(handle)}`,
+        { method: 'GET', headers: { Accept: 'application/json' } }
+      );
+      if (res.status === 404) {
+        return { data: [], error: null };
+      }
+      if (!res.ok) {
+        return { data: [], error: `HTTP ${res.status}` };
+      }
+      const payload = (await res.json()) as unknown;
+      const list = Array.isArray(payload)
+        ? payload
+        : payload && typeof payload === 'object' && Array.isArray((payload as { memories?: unknown }).memories)
+          ? ((payload as { memories: unknown[] }).memories)
+          : [];
+      const normalized: MemoryRecord[] = list
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item, idx) => ({
+          id: String(item.id ?? `mem-${idx}`),
+          image_url:
+            typeof item.image_url === 'string'
+              ? item.image_url
+              : typeof item.media_url === 'string'
+                ? item.media_url
+                : null,
+          caption:
+            typeof item.caption === 'string'
+              ? item.caption
+              : typeof item.narrative_text === 'string'
+                ? item.narrative_text
+                : '',
+          date: typeof item.date === 'string' ? item.date : null,
+        }));
+      return { data: normalized, error: null };
+    } catch {
+      return { data: [], error: null };
+    }
+  },
+
+  getLivekitToken: (handle: string, roomName?: string) =>
+    request<LivekitTokenResponse>(`/api/livekit/token`, {
+      method: 'POST',
+      body: JSON.stringify({ handle, room_name: roomName }),
+    }),
+
+  getSpotifyNowPlaying: () =>
+    request<{ track: string; artist: string; isPlaying: boolean }>(
+      `/api/spotify/now-playing`
+    ),
+
+  getVoiceStatus: (handle: string) =>
+    request<{ downloaded: boolean; duration: number }>(
+      `/api/voice/status?handle=${encodeURIComponent(handle)}`
+    ),
+};
