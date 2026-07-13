@@ -66,6 +66,7 @@ export interface TwinStageProps {
   onRendererStats?: (stats: RendererStats) => void;
   onRendererFallback?: (event: RendererFallbackEvent) => void;
   rendererOverride?: RendererKind;
+  alt?: string;
   className?: string;
 }
 
@@ -95,6 +96,7 @@ export function TwinStage({
   onRendererStats,
   onRendererFallback,
   rendererOverride,
+  alt,
   className,
 }: TwinStageProps) {
   const stageRef = React.useRef<HTMLDivElement | null>(null);
@@ -423,7 +425,7 @@ export function TwinStage({
             // eslint-disable-next-line @next/next/no-img-element
             <img
               src={asset.previewUrl}
-              alt=""
+              alt={alt ?? ''}
               fetchPriority="high"
               loading="eager"
               decoding="sync"
