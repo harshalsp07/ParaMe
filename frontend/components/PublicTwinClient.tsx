@@ -1,339 +1,1012 @@
 'use client';
-import React, { useState, useEffect } from 'react';
-import Link from 'next/link';
-import {
-  Phone,
-  PhoneOff,
-  Send,
-  Mic,
-  MicOff,
-  Sparkles,
-  Calendar,
-  Music,
-  Image as ImageIcon,
-  Share2,
-  Check,
-  ExternalLink,
-  Radio,
-  ArrowRight,
-  Loader2
-} from 'lucide-react';
-import { api } from '@/lib/api';
-import { cn } from '@/lib/utils';
-import AvatarStage from '@/components/AvatarStage';
 
-interface Message {
-  id: string;
-  sender: 'user' | 'twin';
-  text: string;
-  timestamp: string;
-  memoryPhoto?: { url: string; caption: string; date: string } | null;
+import * as React from 'react';
+import Link from 'next/link';
+import { Room, RoomEvent, Track, type RemoteTrack, type TranscriptionSegment } from 'livekit-client';
+import { X } from 'lucide-react';
+import {
+  api,
+  type AvatarMetadataResponse,
+  type MemoryRecord,
+  type Persona,
+} from '@/lib/api';
+import type { AvatarAsset } from '@/lib/twin/renderer';
+import {
+  RETURNING_VISITOR_GREETING,
+  markReturningGreetingShown,
+  markVisitorSeen,
+  shouldShowReturningGreeting,
+} from '@/lib/twin/visitor';
+import { VoiceBus, type LipSyncFrame, type PlaybackState } from '@/lib/twin/voice-bus';
+import { loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-loader';
+import { ErrorBoundary } from '@/components/error-boundary';
+import { TwinStage, type AnimatorHandle, type ModeName } from '@/components/twin/TwinStage';
+import { Captions } from '@/components/twin/Captions';
+import { Dock, type ActivePanel } from '@/components/twin/Dock';
+import { ChatPanel, type ChatMessageItem } from '@/components/twin/ChatPanel';
+import { SingPanel } from '@/components/twin/SingPanel';
+import { MemoryCard } from '@/components/twin/MemoryCard';
+import { MemoryDrawer } from '@/components/twin/MemoryDrawer';
+import { cn } from '@/lib/utils';
+
+const DEFAULT_FALLBACK_GLB_URL =
+  'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
+const IDLE_NUDGE_MS = 20_000;
+const GAZE_COMPOSER_X = 0.55;
+const GAZE_COMPOSER_Y = -0.5;
+
+export interface PublicTwinClientProps {
+  username: string;
+  initialPersona?: Partial<Persona> | null;
+  initialAvatar?: AvatarMetadataResponse | null;
+  initialHasVisitorCookie?: boolean;
+  initialSongId?: string | null;
 }
 
-export default function PublicTwinClient({ username = 'harshal' }: { username?: string }) {
-  const [persona, setPersona] = useState<{ display_name: string; bio: string; avatar_glb_url: string } | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [isCalling, setIsCalling] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([
+function createNoopAnimator(): AnimatorHandle {
+  return {
+    tick(_nowMs: number, out60: Float32Array) {
+      out60.fill(0);
+    },
+    set_mode() {
+      // No-op until twin-core WASM finishes loading.
+    },
+    set_gaze_target() {
+      // No-op until twin-core WASM finishes loading.
+    },
+    set_reduced_motion() {
+      // No-op until twin-core WASM finishes loading.
+    },
+    set_mood() {
+      // No-op until twin-core WASM finishes loading.
+    },
+  };
+}
+
+function decodeBase64ToArrayBuffer(b64: string): ArrayBuffer {
+  const binary = window.atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function upsertMemory(prev: MemoryRecord[], next: MemoryRecord): MemoryRecord[] {
+  if (!next.id) {
+    return prev;
+  }
+  const existingIdx = prev.findIndex((item) => item.id === next.id);
+  if (existingIdx === -1) {
+    return [next, ...prev];
+  }
+  const copy = prev.slice();
+  copy[existingIdx] = { ...copy[existingIdx], ...next };
+  return copy;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName.toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    return true;
+  }
+  return target.isContentEditable;
+}
+
+function resolveAvatarAsset(
+  avatar: AvatarMetadataResponse | null,
+  fallbackGlbUrl: string
+): AvatarAsset {
+  if (avatar?.active?.url) {
+    return {
+      kind: avatar.active.kind === 'splat' ? 'splat' : 'glb',
+      url: avatar.active.url,
+      ...(avatar.active.iris_url ? { irisUrl: avatar.active.iris_url } : {}),
+      ...(avatar.active.preview_url ? { previewUrl: avatar.active.preview_url } : {}),
+    };
+  }
+  return {
+    kind: 'glb',
+    url: fallbackGlbUrl,
+  };
+}
+
+export default function PublicTwinClient({
+  username,
+  initialPersona = null,
+  initialAvatar = null,
+  initialHasVisitorCookie = false,
+  initialSongId = null,
+}: PublicTwinClientProps) {
+  const handle = username.trim().toLowerCase();
+  const initialDisplayName =
+    initialPersona?.display_name ||
+    (handle ? handle.charAt(0).toUpperCase() + handle.slice(1) : 'Twin');
+
+  const [persona, setPersona] = React.useState<Partial<Persona> | null>(
+    initialPersona
+  );
+  const [avatarMeta, setAvatarMeta] = React.useState<AvatarMetadataResponse | null>(
+    initialAvatar
+  );
+  const [loading, setLoading] = React.useState(!initialPersona);
+
+  const [activePanel, setActivePanel] = React.useState<ActivePanel>(
+    initialSongId ? 'sing' : 'none'
+  );
+  const [mode, setMode] = React.useState<ModeName>('idle');
+  const [mood, setMood] = React.useState<string>('neutral');
+  const [moodIntensity, setMoodIntensity] = React.useState<number>(0.6);
+  const [energy, setEnergy] = React.useState<number>(0);
+
+  // LiveKit call state
+  const [callState, setCallState] = React.useState<'idle' | 'connecting' | 'connected'>('idle');
+  const [muted, setMuted] = React.useState(false);
+  const [callError, setCallError] = React.useState<string | null>(null);
+  const roomRef = React.useRef<Room | null>(null);
+
+  // Chat state
+  const [messages, setMessages] = React.useState<ChatMessageItem[]>(() => [
     {
-      id: '1',
+      id: 'welcome',
       sender: 'twin',
-      text: `Hey! I'm loading my memories...`,
-      timestamp: 'Just now',
-      memoryPhoto: null,
-    }
+      text: `Hey, I'm ${initialDisplayName}'s AI twin. Tap Talk for a live voice call, or type a message below.`,
+    },
   ]);
-  const [inputText, setInputText] = useState('');
-  const [currentMood, setCurrentMood] = useState('happy');
-  const [isCopied, setIsCopied] = useState(false);
-  const [spotify, setSpotify] = useState<{ track: string; artist: string; isPlaying: boolean } | null>(null);
+  const [chatInput, setChatInput] = React.useState('');
+  const [isStreaming, setIsStreaming] = React.useState(false);
+  const [chatError, setChatError] = React.useState<string | null>(null);
+  const [sessionId, setSessionId] = React.useState<string | null>(null);
+  const [isTyping, setIsTyping] = React.useState(false);
+  const [speakReplies, setSpeakReplies] = React.useState(true);
+  const hasInteractedRef = React.useRef(false);
+  const sseAbortRef = React.useRef<AbortController | null>(null);
 
-  const quickPrompts = [
-    "Tell me about your background & work",
-    "Where did you travel recently?",
-    "What are your current projects?",
-    "Book a 15-min intro meeting"
-  ];
+  // Captions
+  const [captionText, setCaptionText] = React.useState('');
+  const [captionSpeaker, setCaptionSpeaker] = React.useState<'twin' | 'visitor' | null>('twin');
 
-  useEffect(() => {
-    async function loadPersona() {
-      const { data, error } = await api.getPersona(username);
-      if (data) {
-        setPersona(data);
-        setMessages(prev => [{
-          ...prev[0],
-          text: `Hey! I'm ${data.display_name}'s authentic AI digital twin. Start a real-time WebRTC voice call to speak directly, or ask me anything!`
-        }]);
+  // Song playback
+  const [isSinging, setIsSinging] = React.useState(false);
+  const [playbackState, setPlaybackState] = React.useState<PlaybackState>('idle');
+
+  // Memories
+  const [memories, setMemories] = React.useState<MemoryRecord[]>([]);
+  const [memoriesLoaded, setMemoriesLoaded] = React.useState(false);
+  const [memoriesLoading, setMemoriesLoading] = React.useState(false);
+  const [activeMemoryCard, setActiveMemoryCard] = React.useState<MemoryRecord | null>(null);
+
+  // Returning visitor greeting & 20s idle nudge
+  const [showReturningGreeting, setShowReturningGreeting] = React.useState(false);
+  const [showIdleNudge, setShowIdleNudge] = React.useState(false);
+  const idleTimerRef = React.useRef<number | null>(null);
+
+  // Singleton WASM animator + VoiceBus refs
+  const wasmAnimatorRef = React.useRef<TwinAnimator | null>(null);
+  const animatorProxyRef = React.useRef<AnimatorHandle | null>(null);
+  if (!animatorProxyRef.current) {
+    const noop = createNoopAnimator();
+    animatorProxyRef.current = {
+      tick: (nowMs, out60) => (wasmAnimatorRef.current ?? noop).tick(nowMs, out60),
+      set_mode: (m) => (wasmAnimatorRef.current ?? noop).set_mode(m),
+      set_gaze_target: (x, y) => (wasmAnimatorRef.current ?? noop).set_gaze_target(x, y),
+      set_reduced_motion: (enabled) =>
+        (wasmAnimatorRef.current ?? noop).set_reduced_motion(enabled),
+      set_mood: (nextMood, intensity) => {
+        const target = wasmAnimatorRef.current ?? noop;
+        target.set_mood?.(nextMood, intensity);
+      },
+    };
+  }
+
+  const voiceBusRef = React.useRef<VoiceBus | null>(null);
+  if (!voiceBusRef.current && typeof window !== 'undefined') {
+    voiceBusRef.current = new VoiceBus();
+  }
+
+  const displayName = persona?.display_name || initialDisplayName;
+  const bio = persona?.bio || '';
+  const fallbackGlbUrl =
+    avatarMeta?.fallback_glb_url ||
+    persona?.avatar_glb_url ||
+    DEFAULT_FALLBACK_GLB_URL;
+  const stageAsset = React.useMemo(
+    () => resolveAvatarAsset(avatarMeta, fallbackGlbUrl),
+    [avatarMeta, fallbackGlbUrl]
+  );
+
+  // Client-side fetch fallback when SSR props were not provided
+  React.useEffect(() => {
+    if (initialPersona) {
+      return;
+    }
+    let mounted = true;
+    void (async () => {
+      const [personaRes, avatarRes] = await Promise.all([
+        api.getPersona(handle),
+        api.avatars.getPublic(handle),
+      ]);
+      if (!mounted) {
+        return;
+      }
+      if (personaRes.data) {
+        setPersona(personaRes.data);
+        setMessages((prev) =>
+          prev[0]?.id === 'welcome'
+            ? [
+                {
+                  ...prev[0],
+                  text: `Hey, I'm ${personaRes.data!.display_name}'s AI twin. Tap Talk for a live voice call, or type a message below.`,
+                },
+                ...prev.slice(1),
+              ]
+            : prev
+        );
+      } else {
+        setPersona({
+          handle,
+          display_name: initialDisplayName,
+          bio: `Digital twin of ${initialDisplayName}.`,
+          avatar_glb_url: DEFAULT_FALLBACK_GLB_URL,
+        });
+      }
+      if (avatarRes.data) {
+        setAvatarMeta(avatarRes.data);
       }
       setLoading(false);
-
-      const { data: spotifyData } = await api.getSpotifyNowPlaying();
-      if (spotifyData) {
-        setSpotify(spotifyData);
-      }
-    }
-    loadPersona();
-  }, [username]);
-
-  const startVoiceCall = async () => {
-    setIsCalling(true);
-    setCurrentMood('enthusiastic');
-    try {
-      const { data } = await api.getLivekitToken(username);
-      if (data) {
-        console.log('LiveKit token:', data);
-      }
-    } catch (e) {
-      console.log("Connected to local WebRTC voice session");
-    }
-  };
-
-  const endVoiceCall = () => {
-    setIsCalling(false);
-    setCurrentMood('neutral');
-  };
-
-  const submitQuery = async (queryText: string) => {
-    if (!queryText.trim() || !persona) return;
-
-    const userMsg: Message = {
-      id: Date.now().toString(),
-      sender: 'user',
-      text: queryText,
-      timestamp: 'Now',
-      memoryPhoto: null,
+    })();
+    return () => {
+      mounted = false;
     };
+  }, [handle, initialPersona, initialDisplayName]);
 
-    setMessages(prev => [...prev, userMsg]);
-    setInputText('');
+  // Debounced voice warm-up once on page mount (client debounced max once per 5 min)
+  React.useEffect(() => {
+    void api.voiceWarm(handle);
+  }, [handle]);
 
-    try {
-      const { data } = await api.chat({
-        persona_handle: username,
-        message: queryText,
-        channel: 'web',
+  // Returning-visitor greeting (shown once per session)
+  React.useEffect(() => {
+    if (shouldShowReturningGreeting(handle, initialHasVisitorCookie)) {
+      setShowReturningGreeting(true);
+      markReturningGreetingShown(handle);
+    }
+    markVisitorSeen(handle);
+  }, [handle, initialHasVisitorCookie]);
+
+  // Lazily initialize twin-core WASM Animator
+  React.useEffect(() => {
+    let active = true;
+    void loadTwinCore()
+      .then((twinCore) => {
+        if (!active) {
+          return;
+        }
+        const instance = new twinCore.Animator(42);
+        wasmAnimatorRef.current = instance;
+      })
+      .catch(() => {
+        // Gracefully remain on noop animator if WASM assets are unavailable.
       });
+    return () => {
+      active = false;
+      if (wasmAnimatorRef.current) {
+        try {
+          wasmAnimatorRef.current.free();
+        } catch {
+          // Ignore double-free.
+        }
+        wasmAnimatorRef.current = null;
+      }
+    };
+  }, []);
 
-      if (data) {
-        const photoAttachment = data.memories?.[0]?.media_url ? {
-          url: data.memories[0].media_url,
-          caption: data.memories[0].narrative_text?.slice(0, 60) || 'Memory',
-          date: 'Recent'
-        } : null;
+  // Wire VoiceBus frames to WASM Animator + VU Ribbon energy
+  React.useEffect(() => {
+    const bus = voiceBusRef.current;
+    if (!bus) {
+      return;
+    }
+    let lastEnergyUpdate = 0;
 
-        setMessages(prev => [...prev, {
-          id: (Date.now() + 1).toString(),
-          sender: 'twin',
-          text: data.reply,
-          timestamp: 'Just now',
-          memoryPhoto: photoAttachment,
-        }]);
-
-        const moodMatch = data.reply.match(/\[MOOD:\s*(\w+)\]/);
-        if (moodMatch) {
-          setCurrentMood(moodMatch[1]);
+    const unsubFrame = bus.onFrame((frame: LipSyncFrame) => {
+      const anim = wasmAnimatorRef.current;
+      if (anim) {
+        anim.push_prosody(frame.tMs, frame.energy);
+        if (frame.source === 'arkit' && frame.arkit) {
+          anim.push_arkit_override(frame.tMs, frame.arkit, 1);
+        } else {
+          anim.push_visemes(frame.tMs, frame.visemes);
         }
       }
-    } catch (e) {
-      console.error('Chat error:', e);
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - lastEnergyUpdate >= 60) {
+        lastEnergyUpdate = now;
+        setEnergy(frame.energy);
+      }
+    });
+
+    const unsubState = bus.onPlaybackState((next: PlaybackState) => {
+      setPlaybackState(next);
+      if (next === 'idle') {
+        setEnergy(0);
+      }
+    });
+
+    return () => {
+      unsubFrame();
+      unsubState();
+    };
+  }, []);
+
+  // Resolve TwinStage mode deterministically from active signals
+  React.useEffect(() => {
+    if (isSinging || playbackState === 'singing') {
+      setMode('singing');
+    } else if (playbackState === 'speaking') {
+      setMode('speaking');
+    } else if (isStreaming) {
+      setMode('thinking');
+    } else if (isTyping || callState === 'connected') {
+      setMode('listening');
+    } else {
+      setMode('idle');
     }
-  };
+  }, [isSinging, playbackState, isStreaming, isTyping, callState]);
 
-  const handleSendMessage = (e: React.FormEvent) => {
-    e.preventDefault();
-    submitQuery(inputText);
-  };
-
-  const handleShare = () => {
-    if (typeof window !== 'undefined') {
-      navigator.clipboard.writeText(window.location.href);
-      setIsCopied(true);
-      setTimeout(() => setIsCopied(false), 2000);
+  // Direct twin gaze down-right toward chat composer while typing
+  React.useEffect(() => {
+    if (isTyping && activePanel === 'chat') {
+      animatorProxyRef.current?.set_gaze_target(GAZE_COMPOSER_X, GAZE_COMPOSER_Y);
+    } else if (!isTyping) {
+      animatorProxyRef.current?.set_gaze_target(0, 0);
     }
-  };
+  }, [isTyping, activePanel]);
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-[#070604] text-[#f5f1e8] flex items-center justify-center">
-        <Loader2 className="w-8 h-8 animate-spin text-amber-400" />
-      </div>
+  // Load public memories lazily when MemoryDrawer opens
+  React.useEffect(() => {
+    if (activePanel !== 'memories' || memoriesLoaded || memoriesLoading) {
+      return;
+    }
+    setMemoriesLoading(true);
+    void api.memories(handle).then(({ data }) => {
+      if (data.length > 0) {
+        setMemories((prev) => {
+          let next = prev;
+          for (const item of data) {
+            next = upsertMemory(next, item);
+          }
+          return next;
+        });
+      }
+      setMemoriesLoaded(true);
+      setMemoriesLoading(false);
+    });
+  }, [activePanel, memoriesLoaded, memoriesLoading, handle]);
+
+  // 20 s idle gentle prompt nudge
+  const resetIdleTimer = React.useCallback(() => {
+    setShowIdleNudge(false);
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+    }
+    idleTimerRef.current = window.setTimeout(() => {
+      setShowIdleNudge(true);
+    }, IDLE_NUDGE_MS);
+  }, []);
+
+  React.useEffect(() => {
+    resetIdleTimer();
+    return () => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+      }
+    };
+  }, [resetIdleTimer]);
+
+  const disconnectRoom = React.useCallback(async () => {
+    const existing = roomRef.current;
+    roomRef.current = null;
+    voiceBusRef.current?.detachRemoteTrack();
+    if (existing) {
+      try {
+        existing.unregisterTextStreamHandler?.('lk.transcription');
+      } catch {
+        // Handler may not be registered.
+      }
+      try {
+        await existing.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    }
+    setCallState('idle');
+    setMuted(false);
+  }, []);
+
+  // Cleanup LiveKit room and SSE stream on unmount
+  React.useEffect(() => {
+    return () => {
+      sseAbortRef.current?.abort();
+      voiceBusRef.current?.interrupt();
+      voiceBusRef.current?.detachRemoteTrack();
+      const existing = roomRef.current;
+      roomRef.current = null;
+      if (existing) {
+        void existing.disconnect();
+      }
+    };
+  }, []);
+
+  const handleStop = React.useCallback(() => {
+    sseAbortRef.current?.abort();
+    sseAbortRef.current = null;
+    voiceBusRef.current?.interrupt();
+    setIsStreaming(false);
+    setMessages((prev) =>
+      prev.map((m) => (m.streaming ? { ...m, streaming: false } : m))
     );
-  }
+  }, []);
 
-  if (!persona) {
-    return (
-      <div className="min-h-screen bg-[#070604] text-[#f5f1e8] flex items-center justify-center">
-        <div className="text-center space-y-4">
-          <div className="text-2xl font-bold text-white">Twin Not Found</div>
-          <p className="text-stone-400 text-sm">This digital twin doesn't exist or is not public.</p>
-          <Link href="/" className="ks-button-primary text-xs">
-            <span>Go Home</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </Link>
-        </div>
-      </div>
-    );
-  }
+  const handleTwinStatePayload = React.useCallback((raw: Uint8Array, topic?: string) => {
+    if (topic && topic !== 'twin.state') {
+      return;
+    }
+    try {
+      const text = new TextDecoder().decode(raw);
+      const payload = JSON.parse(text) as Record<string, unknown>;
+      const type = typeof payload.type === 'string' ? payload.type : '';
 
-  const displayName = persona.display_name;
+      if (type === 'mood' || (typeof payload.mood === 'string' && !type)) {
+        const nextMood = typeof payload.mood === 'string' ? payload.mood : 'neutral';
+        const nextIntensity =
+          typeof payload.intensity === 'number' ? payload.intensity : 0.6;
+        setMood(nextMood);
+        setMoodIntensity(nextIntensity);
+        animatorProxyRef.current?.set_mood?.(nextMood, nextIntensity);
+      }
+
+      if (type === 'memory' || type === 'photo') {
+        const mem: MemoryRecord = {
+          id: String(payload.id ?? `mem-${Date.now()}`),
+          image_url: typeof payload.image_url === 'string' ? payload.image_url : null,
+          caption: typeof payload.caption === 'string' ? payload.caption : '',
+          date: typeof payload.date === 'string' ? payload.date : null,
+        };
+        setMemories((prev) => upsertMemory(prev, mem));
+        if (mem.image_url) {
+          setActiveMemoryCard(mem);
+        }
+      } else if (payload.photo && typeof payload.photo === 'object') {
+        const p = payload.photo as Record<string, unknown>;
+        const mem: MemoryRecord = {
+          id: String(p.id ?? `mem-${Date.now()}`),
+          image_url: typeof p.image_url === 'string' ? p.image_url : null,
+          caption: typeof p.caption === 'string' ? p.caption : '',
+          date: typeof p.date === 'string' ? p.date : null,
+        };
+        setMemories((prev) => upsertMemory(prev, mem));
+        if (mem.image_url) {
+          setActiveMemoryCard(mem);
+        }
+      }
+
+      if (typeof payload.mode === 'string') {
+        const candidate = payload.mode.toLowerCase();
+        if (
+          candidate === 'idle' ||
+          candidate === 'listening' ||
+          candidate === 'thinking' ||
+          candidate === 'speaking' ||
+          candidate === 'singing'
+        ) {
+          setMode(candidate);
+        }
+      }
+    } catch {
+      // Ignore malformed data channel messages.
+    }
+  }, []);
+
+  const handleToggleTalk = React.useCallback(async () => {
+    hasInteractedRef.current = true;
+    resetIdleTimer();
+    setCallError(null);
+
+    if (callState === 'connected') {
+      await disconnectRoom();
+      return;
+    }
+    if (callState === 'connecting') {
+      return;
+    }
+
+    setCallState('connecting');
+    try {
+      await voiceBusRef.current?.unlock();
+      const tokenRes = await api.getLivekitToken(handle);
+      if (!tokenRes.data?.token || !tokenRes.data?.livekit_url) {
+        setCallError(tokenRes.error || 'Voice call is currently unavailable.');
+        setCallState('idle');
+        return;
+      }
+
+      const room = new Room({
+        adaptiveStream: true,
+        dynacast: true,
+      });
+      roomRef.current = room;
+
+      room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+        if (track.kind === Track.Kind.Audio && track.mediaStreamTrack) {
+          voiceBusRef.current?.attachRemoteTrack(track.mediaStreamTrack);
+        }
+      });
+
+      room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+        if (track.kind === Track.Kind.Audio) {
+          voiceBusRef.current?.detachRemoteTrack();
+        }
+      });
+
+      room.on(
+        RoomEvent.DataReceived,
+        (payload: Uint8Array, _participant?: unknown, _kind?: unknown, topic?: string) => {
+          handleTwinStatePayload(payload, topic);
+        }
+      );
+
+      room.on(
+        RoomEvent.TranscriptionReceived,
+        (segments: TranscriptionSegment[], participant?: { isLocal?: boolean }) => {
+          const latest = segments[segments.length - 1];
+          if (latest?.text) {
+            setCaptionSpeaker(participant?.isLocal ? 'visitor' : 'twin');
+            setCaptionText(latest.text);
+          }
+        }
+      );
+
+      room.on(RoomEvent.Disconnected, () => {
+        voiceBusRef.current?.detachRemoteTrack();
+        roomRef.current = null;
+        setCallState('idle');
+        setMuted(false);
+      });
+
+      if (typeof room.registerTextStreamHandler === 'function') {
+        try {
+          room.registerTextStreamHandler('lk.transcription', async (reader, participantInfo) => {
+            try {
+              const fullText = await reader.readAll();
+              if (fullText.trim()) {
+                const isVisitor = participantInfo.identity.startsWith('visitor_');
+                setCaptionSpeaker(isVisitor ? 'visitor' : 'twin');
+                setCaptionText(fullText.trim());
+              }
+            } catch {
+              // Ignore closed stream errors.
+            }
+          });
+        } catch {
+          // Topic handler already registered.
+        }
+      }
+
+      await room.connect(tokenRes.data.livekit_url, tokenRes.data.token);
+      await room.localParticipant.setMicrophoneEnabled(true);
+      setMuted(false);
+      setCallState('connected');
+    } catch (err) {
+      await disconnectRoom();
+      setCallError(
+        err instanceof Error ? err.message : 'Unable to connect voice call.'
+      );
+    }
+  }, [callState, disconnectRoom, handle, handleTwinStatePayload, resetIdleTimer]);
+
+  const handleToggleMute = React.useCallback(async () => {
+    const room = roomRef.current;
+    if (!room || callState !== 'connected') {
+      return;
+    }
+    const nextMuted = !muted;
+    try {
+      await room.localParticipant.setMicrophoneEnabled(!nextMuted);
+      setMuted(nextMuted);
+    } catch {
+      setCallError('Unable to update microphone state.');
+    }
+  }, [callState, muted]);
+
+  const handleSendMessage = React.useCallback(
+    async (text: string) => {
+      const clean = text.trim();
+      if (!clean) {
+        return;
+      }
+      hasInteractedRef.current = true;
+      resetIdleTimer();
+      setChatError(null);
+      setActivePanel('chat');
+
+      // Interrupt any active response before starting a new turn
+      sseAbortRef.current?.abort();
+      voiceBusRef.current?.interrupt();
+
+      const history = messages
+        .filter((m) => m.id !== 'welcome' && m.text.trim().length > 0)
+        .map((m) => ({
+          role: m.sender === 'user' ? 'user' : 'assistant',
+          content: m.text,
+        }));
+
+      const userMsgId = `u-${Date.now()}`;
+      const twinMsgId = `t-${Date.now() + 1}`;
+      setChatInput('');
+      setCaptionSpeaker('visitor');
+      setCaptionText(clean);
+      setMessages((prev) => [
+        ...prev,
+        { id: userMsgId, sender: 'user', text: clean },
+        { id: twinMsgId, sender: 'twin', text: '', streaming: true },
+      ]);
+      setIsStreaming(true);
+
+      const controller = new AbortController();
+      sseAbortRef.current = controller;
+      let streamedReply = '';
+
+      if (speakReplies) {
+        void voiceBusRef.current?.unlock().catch(() => {
+          // Audio unlock may fail in restricted autoplay environments.
+        });
+      }
+
+      try {
+        await api.chatStream(
+          {
+            persona_handle: handle,
+            message: clean,
+            channel: 'web',
+            session_id: sessionId,
+            history,
+            speak: speakReplies,
+          },
+          (ev) => {
+            if (ev.type === 'mood') {
+              setMood(ev.mood);
+              setMoodIntensity(ev.intensity);
+              animatorProxyRef.current?.set_mood?.(ev.mood, ev.intensity);
+            } else if (ev.type === 'memory') {
+              const mem: MemoryRecord = {
+                id: ev.id,
+                image_url: ev.image_url,
+                caption: ev.caption,
+                date: ev.date,
+              };
+              setMemories((prev) => upsertMemory(prev, mem));
+              if (mem.image_url) {
+                setActiveMemoryCard(mem);
+              }
+            } else if (ev.type === 'token') {
+              streamedReply += ev.t;
+              setCaptionSpeaker('twin');
+              setCaptionText(streamedReply);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === twinMsgId ? { ...m, text: streamedReply } : m
+                )
+              );
+            } else if (ev.type === 'sentence') {
+              if (speakReplies && ev.audio_b64 && voiceBusRef.current) {
+                try {
+                  const audioBuf = decodeBase64ToArrayBuffer(ev.audio_b64);
+                  void voiceBusRef.current.playSentence(
+                    audioBuf,
+                    ev.media_type ?? 'audio/mpeg',
+                    ev.phonemes
+                  );
+                } catch {
+                  // Ignore malformed sentence audio payload.
+                }
+              }
+            } else if (ev.type === 'done') {
+              if (ev.session_id) {
+                setSessionId(ev.session_id);
+              }
+            } else if (ev.type === 'error') {
+              setChatError(ev.detail);
+            }
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if (!(err instanceof Error && err.name === 'AbortError')) {
+          setChatError(
+            err instanceof Error ? err.message : 'Unable to reach twin right now.'
+          );
+        }
+      } finally {
+        if (sseAbortRef.current === controller) {
+          sseAbortRef.current = null;
+        }
+        setIsStreaming(false);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === twinMsgId
+              ? {
+                  ...m,
+                  text: m.text || (streamedReply || ''),
+                  streaming: false,
+                }
+              : m
+          )
+        );
+      }
+    },
+    [handle, messages, resetIdleTimer, sessionId, speakReplies]
+  );
+
+  // Global keyboard shortcuts: T talk, M mute, Space stop/interrupt, Esc close panel
+  const canStop = isStreaming || playbackState === 'speaking' || playbackState === 'singing';
+
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      if (event.key === 'Escape') {
+        if (activeMemoryCard) {
+          setActiveMemoryCard(null);
+        }
+        if (activePanel !== 'none') {
+          setActivePanel('none');
+        }
+        return;
+      }
+      if (isEditableTarget(event.target)) {
+        return;
+      }
+      const lower = event.key.toLowerCase();
+      if (lower === 't') {
+        event.preventDefault();
+        void handleToggleTalk();
+      } else if (lower === 'm' && callState === 'connected') {
+        event.preventDefault();
+        void handleToggleMute();
+      } else if (event.code === 'Space' && canStop) {
+        event.preventDefault();
+        handleStop();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeMemoryCard,
+    activePanel,
+    callState,
+    canStop,
+    handleStop,
+    handleToggleMute,
+    handleToggleTalk,
+  ]);
+
+  const panelOpen = activePanel !== 'none';
 
   return (
-    <div className="min-h-screen bg-[#070604] text-[#f5f1e8] flex flex-col justify-between selection:bg-amber-500/30 selection:text-amber-200">
-
-      <header className="border-b border-white/[0.07] bg-[#0a0806]/85 backdrop-blur-2xl px-6 py-4 sticky top-0 z-40">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
-
-          <div className="flex items-center gap-3.5">
-            <Link href="/" className="w-8 h-8 rounded-lg bg-gradient-to-br from-amber-200 via-amber-400 to-amber-600 p-[1px]">
-              <div className="w-full h-full bg-[#070604] rounded-[7px] flex items-center justify-center font-bold text-amber-300 text-sm">
-                {username.charAt(0).toUpperCase()}
-              </div>
+    <div className="min-h-screen bg-void text-ink-primary flex flex-col">
+      {/* Minimalist CALIPER header with persistent AI TWIN disclosure */}
+      <header className="sticky top-0 z-30 border-b border-hairline bg-void/90 backdrop-blur-md">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <Link
+              href="/"
+              className="shrink-0 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-muted transition-colors duration-150 ease-detent hover:text-ink-primary"
+            >
+              ParaMe
             </Link>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-white text-sm">{displayName}&apos;s Digital Twin</span>
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              </div>
-              <p className="text-[11px] font-mono text-stone-400">/u/{username} • 100% Free Public Twin</p>
+            <span aria-hidden="true" className="h-3.5 w-px bg-border-hairline" />
+            <div className="flex min-w-0 items-baseline gap-2">
+              <h1 className="truncate text-[14px] font-semibold text-ink-primary">
+                {displayName}
+              </h1>
+              <span className="hidden truncate font-mono text-[11px] text-ink-muted sm:inline">
+                @{handle}
+              </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            {spotify?.isPlaying && (
-              <div className="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-[#12100b] border border-white/[0.08] text-xs font-mono text-stone-300">
-                <Music className="w-3.5 h-3.5 text-emerald-400 animate-spin" />
-                <span className="text-stone-500">Listening:</span>
-                <span className="text-amber-200 truncate max-w-[130px]">{spotify.track} - {spotify.artist}</span>
-              </div>
+          <div className="flex shrink-0 items-center gap-2.5">
+            {callState === 'connected' && (
+              <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-badge)] border border-state-live/40 bg-state-live/10 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-state-live">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-state-live" />
+                Live
+              </span>
             )}
-            <button
-              onClick={handleShare}
-              className="p-2 rounded-full bg-white/5 hover:bg-white/10 text-stone-300 border border-white/10 text-xs transition-all"
-              title="Share Link"
+            <span
+              className="inline-flex items-center rounded-[var(--radius-badge)] border border-strong bg-chassis px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary"
             >
-              {isCopied ? <Check className="w-4 h-4 text-emerald-400" /> : <Share2 className="w-4 h-4" />}
-            </button>
+              AI TWIN
+            </span>
           </div>
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto w-full p-6 grid lg:grid-cols-12 gap-8 my-auto">
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-4 py-6 sm:px-6">
+        {showReturningGreeting && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-hairline bg-chassis px-4 py-2.5 text-[13px] text-ink-secondary"
+          >
+            <span>{RETURNING_VISITOR_GREETING}</span>
+            <button
+              type="button"
+              onClick={() => setShowReturningGreeting(false)}
+              aria-label="Dismiss greeting"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-badge)] text-ink-muted hover:text-ink-primary"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
-        <div className="lg:col-span-5 space-y-4">
-          <AvatarStage
-            avatarUrl={persona.avatar_glb_url}
-            currentMood={currentMood}
-            isCalling={isCalling}
-          />
+        {callError && (
+          <div
+            role="alert"
+            className="rounded-[var(--radius-control)] border border-state-error/40 bg-state-error/10 px-4 py-2.5 text-[13px] text-state-error"
+          >
+            {callError}
+          </div>
+        )}
 
-          <div className="p-4 rounded-2xl plinth-card flex items-center justify-between bg-gradient-to-r from-[#12100c] to-[#0a0806]">
-            {!isCalling ? (
-              <button
-                onClick={startVoiceCall}
-                className="w-full py-3.5 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-black font-semibold text-xs font-mono tracking-wider uppercase shadow-[0_0_30px_rgba(16,185,129,0.35)] transition-all flex items-center justify-center gap-2"
-              >
-                <Phone className="w-4 h-4" /> Start Real-Time WebRTC Voice Call
-              </button>
-            ) : (
-              <div className="w-full space-y-3">
-                <div className="flex items-center justify-between text-xs font-mono text-stone-400 px-1">
-                  <span className="flex items-center gap-2 text-emerald-400">
-                    <Radio className="w-3.5 h-3.5 animate-pulse" /> Full-Duplex Audio Active
-                  </span>
-                  <span>Silero VAD Live</span>
-                </div>
-                <button
-                  onClick={endVoiceCall}
-                  className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-500 text-white font-semibold text-xs font-mono tracking-wider uppercase transition-all flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(239,68,68,0.4)]"
-                >
-                  <PhoneOff className="w-4 h-4" /> End Call
-                </button>
+        <div
+          className={cn(
+            'grid flex-1 items-start gap-6',
+            panelOpen ? 'lg:grid-cols-12' : 'grid-cols-1'
+          )}
+        >
+          {/* Stage column */}
+          <div
+            className={cn(
+              'relative mx-auto flex w-full flex-col items-center gap-3',
+              panelOpen ? 'lg:col-span-5 max-w-md lg:max-w-none' : 'max-w-md'
+            )}
+          >
+            {loading ? (
+              <div className="aspect-[4/5] w-full rounded-[var(--radius-card)] border border-hairline bg-well flex items-center justify-center caliper-dot-grid">
+                <span className="caliper-label">LOADING TWIN</span>
               </div>
+            ) : (
+              <ErrorBoundary
+                fallback={
+                  <div className="aspect-[4/5] w-full rounded-[var(--radius-card)] border border-hairline bg-chassis flex flex-col items-center justify-center gap-2 p-6 text-center">
+                    <span className="caliper-label text-state-error">STAGE UNAVAILABLE</span>
+                    <p className="text-[13px] text-ink-secondary">
+                      The 3D avatar could not be initialized. Voice and chat remain available.
+                    </p>
+                  </div>
+                }
+              >
+                <TwinStage
+                  asset={stageAsset}
+                  fallbackGlbUrl={fallbackGlbUrl}
+                  animator={animatorProxyRef.current!}
+                  energy={energy}
+                  mode={mode}
+                  mood={mood}
+                  moodIntensity={moodIntensity}
+                  alt={`${displayName}'s AI twin portrait`}
+                />
+              </ErrorBoundary>
+            )}
+
+            {/* Memory card pops cleanly beside the reticle when RAG returns a photo */}
+            {activeMemoryCard && (
+              <MemoryCard
+                memory={activeMemoryCard}
+                onAsk={(prompt) => {
+                  setActiveMemoryCard(null);
+                  void handleSendMessage(prompt);
+                }}
+                onDismiss={() => setActiveMemoryCard(null)}
+                className="lg:absolute lg:-right-4 lg:top-8 lg:z-20 lg:translate-x-full"
+              />
+            )}
+
+            {bio && !panelOpen && (
+              <p className="max-w-sm text-center text-[13px] leading-relaxed text-ink-secondary">
+                {bio}
+              </p>
+            )}
+
+            <Captions
+              text={captionText}
+              speaker={captionSpeaker}
+              streaming={isStreaming}
+            />
+
+            <Dock
+              callState={callState}
+              muted={muted}
+              canStop={canStop}
+              activePanel={activePanel}
+              memoryCount={memories.length}
+              onToggleTalk={() => void handleToggleTalk()}
+              onTalkHover={() => void api.voiceWarm(handle)}
+              onToggleMute={() => void handleToggleMute()}
+              onStop={handleStop}
+              onSelectPanel={(next) => {
+                hasInteractedRef.current = true;
+                resetIdleTimer();
+                setActivePanel(next);
+              }}
+              className="w-full"
+            />
+
+            {showIdleNudge && activePanel === 'none' && callState === 'idle' && (
+              <button
+                type="button"
+                onClick={() => {
+                  resetIdleTimer();
+                  setActivePanel('chat');
+                }}
+                className="rounded-[var(--radius-badge)] border border-hairline bg-chassis px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted transition-colors duration-150 ease-detent hover:border-signal/60 hover:text-ink-primary"
+              >
+                Say hello or ask {displayName} anything
+              </button>
             )}
           </div>
+
+          {/* Right utility panel */}
+          {panelOpen && (
+            <div className="lg:col-span-7 w-full">
+              {activePanel === 'chat' && (
+                <ChatPanel
+                  displayName={displayName}
+                  messages={messages}
+                  inputValue={chatInput}
+                  onInputChange={(v) => {
+                    resetIdleTimer();
+                    setChatInput(v);
+                  }}
+                  onSend={(text) => void handleSendMessage(text)}
+                  onStop={handleStop}
+                  onTypingChange={setIsTyping}
+                  isStreaming={isStreaming}
+                  speakReplies={speakReplies}
+                  onToggleSpeakReplies={() => setSpeakReplies((prev) => !prev)}
+                  showIdleNudge={showIdleNudge}
+                  error={chatError}
+                  onClose={() => setActivePanel('none')}
+                />
+              )}
+
+              {activePanel === 'sing' && (
+                <SingPanel
+                  username={handle}
+                  voiceBus={voiceBusRef.current}
+                  onSingingChange={setIsSinging}
+                  initialSongId={initialSongId}
+                  onClose={() => setActivePanel('none')}
+                />
+              )}
+
+              {activePanel === 'memories' && (
+                <MemoryDrawer
+                  memories={memories}
+                  loading={memoriesLoading}
+                  onAsk={(prompt) => void handleSendMessage(prompt)}
+                  onClose={() => setActivePanel('none')}
+                />
+              )}
+            </div>
+          )}
         </div>
-
-        <div className="lg:col-span-7 flex flex-col h-[610px] rounded-3xl plinth-card overflow-hidden bg-[#0c0a07]">
-
-          <div className="p-3 border-b border-white/[0.06] bg-[#090806] flex items-center gap-2 overflow-x-auto">
-            {quickPrompts.map((prompt, i) => (
-              <button
-                key={i}
-                onClick={() => submitQuery(prompt)}
-                className="px-3 py-1.5 rounded-full bg-white/5 hover:bg-amber-500/10 hover:border-amber-500/30 text-stone-300 hover:text-amber-200 text-[11px] font-mono border border-white/[0.06] shrink-0 transition-all"
-              >
-                {prompt}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex-1 p-6 overflow-y-auto space-y-4">
-            {messages.map((m) => (
-              <div
-                key={m.id}
-                className={cn(
-                  "flex flex-col",
-                  m.sender === 'user' ? 'items-end' : 'items-start',
-                  "space-y-1.5"
-                )}
-              >
-                <div className={cn(
-                  "max-w-[85%] rounded-2xl p-4 text-xs leading-relaxed",
-                  m.sender === 'user'
-                    ? 'bg-amber-400 text-black font-semibold shadow-[0_0_20px_rgba(212,175,55,0.2)]'
-                    : 'bg-[#15130e] border border-white/[0.08] text-stone-200'
-                )}>
-                  {m.text}
-                </div>
-
-                {m.memoryPhoto && (
-                  <div className="mt-2 max-w-sm rounded-2xl overflow-hidden border border-amber-500/30 bg-black/70 shadow-2xl backdrop-blur-xl">
-                    <img
-                      src={m.memoryPhoto.url}
-                      alt={m.memoryPhoto.caption}
-                      className="w-full h-44 object-cover"
-                    />
-                    <div className="p-3 text-[11px] flex items-center justify-between text-stone-300 font-mono bg-[#0c0a07]">
-                      <span className="flex items-center gap-1.5">
-                        <ImageIcon className="w-3.5 h-3.5 text-amber-400" />
-                        {m.memoryPhoto.caption}
-                      </span>
-                      <span className="text-amber-400/80">{m.memoryPhoto.date}</span>
-                    </div>
-                  </div>
-                )}
-
-                <span className="text-[10px] text-stone-500 font-mono px-1">
-                  {m.timestamp}
-                </span>
-              </div>
-            ))}
-          </div>
-
-          <form onSubmit={handleSendMessage} className="p-4 border-t border-white/[0.06] bg-[#090806] flex items-center gap-3">
-            <input
-              type="text"
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              placeholder={`Ask ${displayName} anything...`}
-              className="flex-1 bg-[#14120e] border border-white/[0.08] focus:border-amber-500/40 rounded-full px-5 py-3 text-xs text-white placeholder-stone-500 focus:outline-none transition-all"
-            />
-            <button
-              type="submit"
-              className="p-3 rounded-full bg-amber-400 hover:bg-amber-300 text-black transition-all shadow-[0_0_20px_rgba(212,175,55,0.35)]"
-            >
-              <Send className="w-4 h-4" />
-            </button>
-          </form>
-
-        </div>
-
       </main>
-
-      <footer className="border-t border-white/[0.06] py-4 px-6 text-center text-xs font-mono text-stone-500 bg-[#050403]">
-        ParaMe Twin Engine • Powered by Gemini 2.0 Flash &amp; Oracle Always-Free Tier
-      </footer>
-
     </div>
   );
 }
