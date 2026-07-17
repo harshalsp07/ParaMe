@@ -65,4 +65,5 @@ frontend/public/wasm/
 frontend/public/headaudio/
 !frontend/lib/
 frontend/lib/*
+!frontend/lib/api.ts
 !frontend/lib/twin/
