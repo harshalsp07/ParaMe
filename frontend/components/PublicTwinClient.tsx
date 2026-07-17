@@ -651,6 +651,7 @@ export default function PublicTwinClient({
       setMuted(false);
       setCallState('connected');
     } catch (err) {
+      const isCurrentAttempt = mountedRef.current && epoch === callEpochRef.current;
       if (localRoom && roomRef.current === localRoom) {
         roomRef.current = null;
       }
@@ -660,7 +661,7 @@ export default function PublicTwinClient({
       } else {
         await disconnectRoom();
       }
-      if (mountedRef.current && epoch === callEpochRef.current) {
+      if (isCurrentAttempt && mountedRef.current) {
         setCallState('idle');
         setMuted(false);
         setCallError(

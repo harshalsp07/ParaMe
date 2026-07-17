@@ -775,6 +775,35 @@ describe('PublicTwin experience (/u/[username])', () => {
     });
   });
 
+  it('renders callError when getLivekitToken rejects before room creation', async () => {
+    const tokenSpy = jest
+      .spyOn(api, 'getLivekitToken')
+      .mockRejectedValueOnce(new Error('Token service down'));
+
+    render(
+      <PublicTwinClient
+        username="harshal"
+        initialPersona={{
+          id: 'p-1',
+          handle: 'harshal',
+          display_name: 'Harshal',
+          bio: 'Builder',
+          avatar_glb_url: 'https://cdn.example.com/harshal.glb',
+        }}
+      />
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /talk/i }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Token service down');
+    });
+    expect(screen.getByRole('button', { name: /^talk$/i })).toBeEnabled();
+    tokenSpy.mockRestore();
+  });
+
   it('keeps app/u/[username]/page.tsx edge-cacheable without cookies() and calls notFound() on 404', () => {
     const pageSrc = fs.readFileSync(
       path.resolve(__dirname, '../app/u/[username]/page.tsx'),
