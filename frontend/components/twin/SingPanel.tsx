@@ -50,24 +50,48 @@ export function SingPanel({
   const [activeSong, setActiveSong] = React.useState<SongRecord | null>(null);
   const [gallery, setGallery] = React.useState<SongRecord[]>([]);
   const abortRef = React.useRef<AbortController | null>(null);
+  const mountedRef = React.useRef(true);
 
   React.useEffect(() => {
-    let mounted = true;
-    void api.songs.list(username, 8, 'newest').then(({ data }) => {
-      if (!mounted || !data?.songs) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  React.useEffect(() => {
+    let active = true;
+    void api.songs.list(username, 8, 'newest').then(async ({ data }) => {
+      if (!active || !mountedRef.current) {
         return;
       }
-      setGallery(data.songs);
-      if (initialSongId) {
-        const matched = data.songs.find((s) => s.id === initialSongId);
-        if (matched) {
-          setActiveSong(matched);
-        }
+      const list = data?.songs ?? [];
+      if (list.length > 0) {
+        setGallery(list);
       }
+      if (!initialSongId) {
+        return;
+      }
+      const matched = list.find((s) => s.id === initialSongId);
+      if (matched) {
+        setActiveSong(matched);
+        return;
+      }
+      // Fallback for shared links pointing to songs outside the newest 8
+      const { data: fetchedSong } = await api.songs.get(initialSongId);
+      if (!active || !mountedRef.current || !fetchedSong) {
+        return;
+      }
+      setActiveSong(fetchedSong);
+      setGallery((prev) =>
+        prev.some((item) => item.id === fetchedSong.id)
+          ? prev
+          : [fetchedSong, ...prev]
+      );
     });
     return () => {
-      mounted = false;
-      abortRef.current?.abort();
+      active = false;
     };
   }, [username, initialSongId]);
 
@@ -92,6 +116,10 @@ export function SingPanel({
       topic: cleanTopic,
       duration_s: durationS,
     });
+
+    if (!mountedRef.current) {
+      return;
+    }
 
     if (res.status === 402 || res.code === 'STUDIO_CLOSED') {
       setSubmitting(false);
@@ -146,6 +174,9 @@ export function SingPanel({
             setProgress(1);
             setActiveStage('mixing');
             void api.songs.get(song.id).then(({ data: readySong }) => {
+              if (!mountedRef.current || controller.signal.aborted) {
+                return;
+              }
               if (readySong) {
                 setActiveSong(readySong);
                 setGallery((prev) =>
@@ -208,7 +239,7 @@ export function SingPanel({
         {studioClosedMessage && (
           <div
             role="status"
-            className="rounded-[var(--radius-control)] border border-state-warn/45 bg-state-warn/10 p-3 text-[13px] text-ink-primary"
+            className="rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-warn)_45%,transparent)] bg-[color-mix(in_srgb,var(--state-warn)_10%,transparent)] p-3 text-[13px] text-ink-primary"
           >
             <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.08em] text-state-warn">
               STUDIO CLOSED
@@ -353,7 +384,7 @@ export function SingPanel({
         {error && (
           <div
             role="alert"
-            className="rounded-[var(--radius-control)] border border-state-error/40 bg-state-error/10 px-3 py-2 text-[12px] text-state-error"
+            className="rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_40%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-[12px] text-state-error"
           >
             {error}
           </div>

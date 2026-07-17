@@ -541,11 +541,248 @@ describe('PublicTwin experience (/u/[username])', () => {
       'lib/twin/visitor.ts',
     ];
     const banned = ['blue-', 'indigo-', 'violet-', 'purple-', 'cyan-', 'fuchsia-', 'sub-450ms'];
+    const alphaVarRegex =
+      /\b(?:bg|border|text|from|to|via|ring|outline|fill|stroke)-(?:void|chassis|well|raised|ink|signal|oxide|state)[a-z-]*\/[0-9]+/;
     for (const rel of files) {
       const content = fs.readFileSync(path.join(root, rel), 'utf8').toLowerCase();
       for (const token of banned) {
         expect(content).not.toContain(token);
       }
+      expect(content).not.toMatch(alphaVarRegex);
     }
+  });
+
+  it('stops song playback via voiceBus.interrupt() when Stop button or Space is pressed', async () => {
+    const stateListeners: Array<(s: string) => void> = [];
+    mockVoiceBus.onPlaybackState.mockImplementation(((cb: (s: string) => void) => {
+      stateListeners.push(cb);
+      return () => undefined;
+    }) as never);
+
+    render(
+      <PublicTwinClient
+        username="harshal"
+        initialPersona={{
+          id: 'p-1',
+          handle: 'harshal',
+          display_name: 'Harshal',
+          bio: 'Builder',
+          avatar_glb_url: 'https://cdn.example.com/harshal.glb',
+        }}
+      />
+    );
+
+    act(() => {
+      for (const cb of stateListeners) {
+        cb('singing');
+      }
+    });
+
+    const stopBtn = await screen.findByRole('button', { name: /^stop$/i });
+    fireEvent.click(stopBtn);
+    expect(mockVoiceBus.interrupt).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { code: 'Space', key: ' ' });
+    expect(mockVoiceBus.interrupt).toHaveBeenCalledTimes(2);
+  });
+
+  it('disconnects LiveKit room when unmounted during pending connect', async () => {
+    let resolveConnect!: () => void;
+    mockConnect.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConnect = resolve;
+        })
+    );
+
+    const fetchMock = global.fetch as jest.Mock;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/livekit/token')) {
+        return makeResponse({
+          token: 'lk-jwt-token',
+          room_name: 'room_harshal_abc',
+          livekit_url: 'wss://test.livekit.cloud',
+          avatar_glb_url: 'https://cdn.example.com/harshal.glb',
+          display_name: 'Harshal',
+          bio: 'Builder',
+        });
+      }
+      if (url.includes('/api/voice/warm')) {
+        return makeResponse({ tier: 't2', warming: false });
+      }
+      return makeResponse({});
+    });
+
+    const { unmount } = render(
+      <PublicTwinClient
+        username="harshal"
+        initialPersona={{
+          id: 'p-1',
+          handle: 'harshal',
+          display_name: 'Harshal',
+          bio: 'Builder',
+          avatar_glb_url: 'https://cdn.example.com/harshal.glb',
+        }}
+      />
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /talk/i }));
+    });
+
+    await waitFor(() => {
+      expect(mockConnect).toHaveBeenCalledTimes(1);
+    });
+
+    unmount();
+
+    await act(async () => {
+      resolveConnect();
+      await Promise.resolve();
+    });
+
+    expect(mockDisconnect).toHaveBeenCalled();
+    expect(mockSetMicrophoneEnabled).not.toHaveBeenCalled();
+  });
+
+  it('disposes stale song handle when SongPlayer unmounts during pending playSong', async () => {
+    const staleDispose = jest.fn();
+    let resolvePlaySong!: (handle: {
+      play: () => Promise<void>;
+      pause: () => void;
+      seek: (ms: number) => void;
+      getCurrentTimeMs: () => number;
+      durationMs: number;
+      dispose: () => void;
+    }) => void;
+
+    mockVoiceBus.playSong.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePlaySong = resolve;
+        }) as never
+    );
+
+    const { SongPlayer } = await import('@/components/twin/SongPlayer');
+    const { unmount } = render(
+      <SongPlayer
+        song={{
+          id: 'song-stale',
+          title: 'Stale Track',
+          lyrics: 'hello',
+          lyric_timings: [],
+          mix_url: 'https://cdn.example.com/mix.mp3',
+          vocals_url: 'https://cdn.example.com/vocals.mp3',
+          expressions_url: null,
+          cover_url: null,
+          duration_s: 30,
+          status: 'ready',
+          plays: 0,
+        }}
+        voiceBus={mockVoiceBus as never}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /play song/i }));
+    await waitFor(() => {
+      expect(mockVoiceBus.playSong).toHaveBeenCalledTimes(1);
+    });
+
+    unmount();
+
+    await act(async () => {
+      resolvePlaySong({
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        seek: () => undefined,
+        getCurrentTimeMs: () => 0,
+        durationMs: 30000,
+        dispose: staleDispose,
+      });
+      await Promise.resolve();
+    });
+
+    expect(staleDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders Twin Not Found when client fallback persona fetch returns 404', async () => {
+    const fetchMock = global.fetch as jest.Mock;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/personas/ghost')) {
+        return makeResponse({ detail: 'Persona not found' }, 404);
+      }
+      if (url.includes('/api/avatars/ghost')) {
+        return makeResponse({ detail: 'Persona not found' }, 404);
+      }
+      return makeResponse({});
+    });
+
+    render(<PublicTwinClient username="ghost" />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/twin not found/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('button', { name: /^talk$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^sing$/i })).not.toBeInTheDocument();
+  });
+
+  it('falls back to api.songs.get when shared ?song=<id> is outside the newest 8', async () => {
+    const fetchMock = global.fetch as jest.Mock;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/songs?')) {
+        return makeResponse({ songs: [], count: 0 });
+      }
+      if (url.includes('/api/songs/older-song-99')) {
+        return makeResponse({
+          id: 'older-song-99',
+          title: 'Older Shared Ballad',
+          lyrics: 'Lines from before',
+          lyric_timings: [],
+          mix_url: 'https://cdn.example.com/older.mp3',
+          vocals_url: 'https://cdn.example.com/older-v.mp3',
+          expressions_url: null,
+          cover_url: null,
+          duration_s: 42,
+          status: 'ready',
+          plays: 7,
+        });
+      }
+      if (url.includes('/api/voice/warm')) {
+        return makeResponse({ tier: 't3', warming: false });
+      }
+      return makeResponse({});
+    });
+
+    render(
+      <PublicTwinClient
+        username="harshal"
+        initialSongId="older-song-99"
+        initialPersona={{
+          id: 'p-1',
+          handle: 'harshal',
+          display_name: 'Harshal',
+          bio: 'Builder',
+          avatar_glb_url: 'https://cdn.example.com/harshal.glb',
+        }}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Older Shared Ballad').length).toBeGreaterThan(0);
+    });
+  });
+
+  it('keeps app/u/[username]/page.tsx edge-cacheable without cookies() and calls notFound() on 404', () => {
+    const pageSrc = fs.readFileSync(
+      path.resolve(__dirname, '../app/u/[username]/page.tsx'),
+      'utf8'
+    );
+    expect(pageSrc).toContain('export const revalidate = 60');
+    expect(pageSrc).toContain('notFound()');
+    expect(pageSrc).not.toContain("from 'next/headers'");
+    expect(pageSrc).not.toContain('cookies(');
   });
 });

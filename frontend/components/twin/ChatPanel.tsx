@@ -99,7 +99,7 @@ export function ChatPanel({
             className={cn(
               'inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-badge)] border px-2 font-mono text-[10px] uppercase tracking-[0.06em] transition-colors duration-150 ease-detent',
               speakReplies
-                ? 'border-signal/60 bg-signal-wash text-signal'
+                ? 'border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] bg-signal-wash text-signal'
                 : 'border-hairline bg-well text-ink-muted hover:text-ink-primary'
             )}
           >
@@ -135,7 +135,7 @@ export function ChatPanel({
               className={cn(
                 'max-w-[85%] rounded-[var(--radius-control)] border px-3.5 py-2.5 text-[13px] leading-relaxed',
                 m.sender === 'user'
-                  ? 'border-signal/40 bg-signal-wash text-ink-primary'
+                  ? 'border-[color-mix(in_srgb,var(--accent-signal)_40%,transparent)] bg-signal-wash text-ink-primary'
                   : 'border-hairline bg-well text-ink-primary'
               )}
             >
@@ -150,7 +150,7 @@ export function ChatPanel({
         ))}
 
         {showIdleNudge && !isStreaming && (
-          <div className="space-y-2 rounded-[var(--radius-control)] border border-hairline bg-void/60 p-3">
+          <div className="space-y-2 rounded-[var(--radius-control)] border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_60%,transparent)] p-3">
             <span className="caliper-label block">TRY ASKING</span>
             <div className="flex flex-wrap gap-1.5">
               {STARTER_PROMPTS.map((prompt) => (
@@ -158,7 +158,7 @@ export function ChatPanel({
                   key={prompt}
                   type="button"
                   onClick={() => onSend(prompt)}
-                  className="rounded-[var(--radius-badge)] border border-hairline bg-well px-2.5 py-1 text-[11px] text-ink-secondary transition-colors duration-150 ease-detent hover:border-signal/60 hover:text-ink-primary"
+                  className="rounded-[var(--radius-badge)] border border-hairline bg-well px-2.5 py-1 text-[11px] text-ink-secondary transition-colors duration-150 ease-detent hover:border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] hover:text-ink-primary"
                 >
                   {prompt}
                 </button>
@@ -170,7 +170,7 @@ export function ChatPanel({
         {error && (
           <div
             role="alert"
-            className="rounded-[var(--radius-control)] border border-state-error/40 bg-state-error/10 px-3 py-2 text-[12px] text-state-error"
+            className="rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_40%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-[12px] text-state-error"
           >
             {error}
           </div>
@@ -179,7 +179,7 @@ export function ChatPanel({
 
       <form
         onSubmit={handleSubmit}
-        className="flex items-center gap-2 border-t border-hairline bg-void/40 p-3"
+        className="flex items-center gap-2 border-t border-hairline bg-[color-mix(in_srgb,var(--bg-void)_40%,transparent)] p-3"
       >
         <input
           ref={inputRef}
@@ -200,7 +200,7 @@ export function ChatPanel({
             type="button"
             onClick={onStop}
             aria-label="Stop response"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-signal/60 bg-signal-wash text-signal hover:bg-signal/20"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] bg-signal-wash text-signal hover:bg-[color-mix(in_srgb,var(--accent-signal)_20%,transparent)]"
           >
             <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
           </button>

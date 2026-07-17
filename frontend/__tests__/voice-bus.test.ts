@@ -672,6 +672,24 @@ describe('VoiceBus', () => {
     expect(harness.ctx.decodeAudioData).not.toHaveBeenCalled();
   });
 
+  it('interrupt pauses active song playback and transitions state to idle', async () => {
+    const states: PlaybackState[] = [];
+    const unsub = harness.bus.onPlaybackState((s) => states.push(s));
+
+    const song = await harness.bus.playSong(
+      'https://cdn.example/mix.mp3',
+      'https://cdn.example/vocals.mp3',
+      'https://cdn.example/expressions.json'
+    );
+    expect(states[states.length - 1]).toBe('singing');
+
+    harness.bus.interrupt();
+    expect(states[states.length - 1]).toBe('idle');
+
+    song.dispose();
+    unsub();
+  });
+
   it('SongHandle.play does not start orphaned audio if paused or disposed during resume', async () => {
     const song = await harness.bus.playSong(
       'https://cdn.example/mix.mp3',

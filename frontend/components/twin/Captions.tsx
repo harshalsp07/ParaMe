@@ -27,7 +27,7 @@ export function Captions({
       aria-live="polite"
       aria-atomic="false"
       className={cn(
-        'w-full border border-hairline bg-chassis/95 px-4 py-2.5 rounded-[var(--radius-control)]',
+        'w-full border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_95%,transparent)] px-4 py-2.5 rounded-[var(--radius-control)]',
         className
       )}
     >

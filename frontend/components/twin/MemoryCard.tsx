@@ -56,7 +56,7 @@ export function MemoryCard({
           type="button"
           onClick={onDismiss}
           aria-label="Dismiss memory card"
-          className="absolute right-2 top-2 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-badge)] border border-strong bg-void/85 text-ink-secondary transition-colors duration-150 ease-detent hover:text-ink-primary"
+          className="absolute right-2 top-2 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-badge)] border border-strong bg-[color-mix(in_srgb,var(--bg-void)_85%,transparent)] text-ink-secondary transition-colors duration-150 ease-detent hover:text-ink-primary"
         >
           <X className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -65,7 +65,7 @@ export function MemoryCard({
           <button
             type="button"
             onClick={() => onAsk(`${promptLabel}?`)}
-            className="inline-flex w-full items-center justify-between gap-1.5 rounded-[var(--radius-badge)] border border-signal/60 bg-void/90 px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-primary hover:bg-signal hover:text-signal-ink"
+            className="inline-flex w-full items-center justify-between gap-1.5 rounded-[var(--radius-badge)] border border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] bg-[color-mix(in_srgb,var(--bg-void)_90%,transparent)] px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-primary hover:bg-signal hover:text-signal-ink"
           >
             <span className="truncate">{promptLabel}</span>
             <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden="true" />

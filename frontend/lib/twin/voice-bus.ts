@@ -251,7 +251,7 @@ export class VoiceBus {
   }
 
   /**
-   * Aborts active and queued sentence playback immediately.
+   * Aborts active and queued sentence playback and pauses any active song immediately.
    */
   interrupt(): void {
     this.interruptEpoch += 1;
@@ -285,6 +285,18 @@ export class VoiceBus {
       item.resolve();
     }
 
+    this.stopSong();
+    this.refreshPlaybackState();
+  }
+
+  /**
+   * Stops/pauses the active song and cancels any in-flight `playSong()` load.
+   */
+  stopSong(): void {
+    this.songEpoch += 1;
+    if (this.activeSong) {
+      this.activeSong.handle.pause();
+    }
     this.refreshPlaybackState();
   }
 

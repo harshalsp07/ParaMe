@@ -39,7 +39,6 @@ export interface PublicTwinClientProps {
   username: string;
   initialPersona?: Partial<Persona> | null;
   initialAvatar?: AvatarMetadataResponse | null;
-  initialHasVisitorCookie?: boolean;
   initialSongId?: string | null;
 }
 
@@ -118,7 +117,6 @@ export default function PublicTwinClient({
   username,
   initialPersona = null,
   initialAvatar = null,
-  initialHasVisitorCookie = false,
   initialSongId = null,
 }: PublicTwinClientProps) {
   const handle = username.trim().toLowerCase();
@@ -133,6 +131,10 @@ export default function PublicTwinClient({
     initialAvatar
   );
   const [loading, setLoading] = React.useState(!initialPersona);
+  const [notFound, setNotFound] = React.useState(false);
+
+  const mountedRef = React.useRef(true);
+  const callEpochRef = React.useRef(0);
 
   const [activePanel, setActivePanel] = React.useState<ActivePanel>(
     initialSongId ? 'sing' : 'none'
@@ -234,6 +236,7 @@ export default function PublicTwinClient({
       }
       if (personaRes.data) {
         setPersona(personaRes.data);
+        setNotFound(false);
         setMessages((prev) =>
           prev[0]?.id === 'welcome'
             ? [
@@ -246,12 +249,8 @@ export default function PublicTwinClient({
             : prev
         );
       } else {
-        setPersona({
-          handle,
-          display_name: initialDisplayName,
-          bio: `Digital twin of ${initialDisplayName}.`,
-          avatar_glb_url: DEFAULT_FALLBACK_GLB_URL,
-        });
+        setPersona(null);
+        setNotFound(true);
       }
       if (avatarRes.data) {
         setAvatarMeta(avatarRes.data);
@@ -261,21 +260,24 @@ export default function PublicTwinClient({
     return () => {
       mounted = false;
     };
-  }, [handle, initialPersona, initialDisplayName]);
+  }, [handle, initialPersona]);
 
   // Debounced voice warm-up once on page mount (client debounced max once per 5 min)
   React.useEffect(() => {
+    if (notFound) {
+      return;
+    }
     void api.voiceWarm(handle);
-  }, [handle]);
+  }, [handle, notFound]);
 
-  // Returning-visitor greeting (shown once per session)
+  // Returning-visitor greeting (shown once per session via localStorage/sessionStorage)
   React.useEffect(() => {
-    if (shouldShowReturningGreeting(handle, initialHasVisitorCookie)) {
+    if (shouldShowReturningGreeting(handle)) {
       setShowReturningGreeting(true);
       markReturningGreetingShown(handle);
     }
     markVisitorSeen(handle);
-  }, [handle, initialHasVisitorCookie]);
+  }, [handle]);
 
   // Lazily initialize twin-core WASM Animator
   React.useEffect(() => {
@@ -408,6 +410,7 @@ export default function PublicTwinClient({
   }, [resetIdleTimer]);
 
   const disconnectRoom = React.useCallback(async () => {
+    callEpochRef.current += 1;
     const existing = roomRef.current;
     roomRef.current = null;
     voiceBusRef.current?.detachRemoteTrack();
@@ -423,13 +426,18 @@ export default function PublicTwinClient({
         // Already disconnected.
       }
     }
-    setCallState('idle');
-    setMuted(false);
+    if (mountedRef.current) {
+      setCallState('idle');
+      setMuted(false);
+    }
   }, []);
 
   // Cleanup LiveKit room and SSE stream on unmount
   React.useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      callEpochRef.current += 1;
       sseAbortRef.current?.abort();
       voiceBusRef.current?.interrupt();
       voiceBusRef.current?.detachRemoteTrack();
@@ -524,10 +532,20 @@ export default function PublicTwinClient({
       return;
     }
 
+    const epoch = ++callEpochRef.current;
     setCallState('connecting');
+    let localRoom: Room | null = null;
     try {
       await voiceBusRef.current?.unlock();
+      if (!mountedRef.current || epoch !== callEpochRef.current) {
+        return;
+      }
+
       const tokenRes = await api.getLivekitToken(handle);
+      if (!mountedRef.current || epoch !== callEpochRef.current) {
+        return;
+      }
+
       if (!tokenRes.data?.token || !tokenRes.data?.livekit_url) {
         setCallError(tokenRes.error || 'Voice call is currently unavailable.');
         setCallState('idle');
@@ -538,9 +556,13 @@ export default function PublicTwinClient({
         adaptiveStream: true,
         dynacast: true,
       });
+      localRoom = room;
       roomRef.current = room;
 
       room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+        if (!mountedRef.current || epoch !== callEpochRef.current) {
+          return;
+        }
         if (track.kind === Track.Kind.Audio && track.mediaStreamTrack) {
           voiceBusRef.current?.attachRemoteTrack(track.mediaStreamTrack);
         }
@@ -555,6 +577,9 @@ export default function PublicTwinClient({
       room.on(
         RoomEvent.DataReceived,
         (payload: Uint8Array, _participant?: unknown, _kind?: unknown, topic?: string) => {
+          if (!mountedRef.current || epoch !== callEpochRef.current) {
+            return;
+          }
           handleTwinStatePayload(payload, topic);
         }
       );
@@ -562,6 +587,9 @@ export default function PublicTwinClient({
       room.on(
         RoomEvent.TranscriptionReceived,
         (segments: TranscriptionSegment[], participant?: { isLocal?: boolean }) => {
+          if (!mountedRef.current || epoch !== callEpochRef.current) {
+            return;
+          }
           const latest = segments[segments.length - 1];
           if (latest?.text) {
             setCaptionSpeaker(participant?.isLocal ? 'visitor' : 'twin');
@@ -572,9 +600,13 @@ export default function PublicTwinClient({
 
       room.on(RoomEvent.Disconnected, () => {
         voiceBusRef.current?.detachRemoteTrack();
-        roomRef.current = null;
-        setCallState('idle');
-        setMuted(false);
+        if (roomRef.current === room) {
+          roomRef.current = null;
+        }
+        if (mountedRef.current && epoch === callEpochRef.current) {
+          setCallState('idle');
+          setMuted(false);
+        }
       });
 
       if (typeof room.registerTextStreamHandler === 'function') {
@@ -582,7 +614,7 @@ export default function PublicTwinClient({
           room.registerTextStreamHandler('lk.transcription', async (reader, participantInfo) => {
             try {
               const fullText = await reader.readAll();
-              if (fullText.trim()) {
+              if (mountedRef.current && epoch === callEpochRef.current && fullText.trim()) {
                 const isVisitor = participantInfo.identity.startsWith('visitor_');
                 setCaptionSpeaker(isVisitor ? 'visitor' : 'twin');
                 setCaptionText(fullText.trim());
@@ -597,14 +629,44 @@ export default function PublicTwinClient({
       }
 
       await room.connect(tokenRes.data.livekit_url, tokenRes.data.token);
+      if (!mountedRef.current || epoch !== callEpochRef.current) {
+        if (roomRef.current === room) {
+          roomRef.current = null;
+        }
+        voiceBusRef.current?.detachRemoteTrack();
+        void room.disconnect();
+        return;
+      }
+
       await room.localParticipant.setMicrophoneEnabled(true);
+      if (!mountedRef.current || epoch !== callEpochRef.current) {
+        if (roomRef.current === room) {
+          roomRef.current = null;
+        }
+        voiceBusRef.current?.detachRemoteTrack();
+        void room.disconnect();
+        return;
+      }
+
       setMuted(false);
       setCallState('connected');
     } catch (err) {
-      await disconnectRoom();
-      setCallError(
-        err instanceof Error ? err.message : 'Unable to connect voice call.'
-      );
+      if (localRoom && roomRef.current === localRoom) {
+        roomRef.current = null;
+      }
+      if (localRoom) {
+        voiceBusRef.current?.detachRemoteTrack();
+        void localRoom.disconnect();
+      } else {
+        await disconnectRoom();
+      }
+      if (mountedRef.current && epoch === callEpochRef.current) {
+        setCallState('idle');
+        setMuted(false);
+        setCallError(
+          err instanceof Error ? err.message : 'Unable to connect voice call.'
+        );
+      }
     }
   }, [callState, disconnectRoom, handle, handleTwinStatePayload, resetIdleTimer]);
 
@@ -797,10 +859,42 @@ export default function PublicTwinClient({
 
   const panelOpen = activePanel !== 'none';
 
+  if (notFound) {
+    return (
+      <div className="min-h-screen bg-void text-ink-primary flex flex-col">
+        <header className="sticky top-0 z-30 border-b border-hairline bg-[color-mix(in_srgb,var(--bg-void)_90%,transparent)] backdrop-blur-md">
+          <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
+            <Link
+              href="/"
+              className="shrink-0 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-muted transition-colors duration-150 ease-detent hover:text-ink-primary"
+            >
+              ParaMe
+            </Link>
+            <span className="inline-flex items-center rounded-[var(--radius-badge)] border border-strong bg-chassis px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary">
+              AI TWIN
+            </span>
+          </div>
+        </header>
+        <main className="mx-auto flex w-full max-w-md flex-1 items-center justify-center px-4 py-12">
+          <div className="w-full space-y-4 rounded-[var(--radius-card)] border border-hairline bg-chassis p-8 text-center">
+            <div className="caliper-label text-state-error">404 · NOT FOUND</div>
+            <h1 className="text-xl font-semibold text-ink-primary">Twin Not Found</h1>
+            <p className="text-[13px] leading-relaxed text-ink-secondary">
+              This digital twin does not exist or is not public.
+            </p>
+            <Link href="/" className="caliper-btn-signal inline-flex">
+              Go Home
+            </Link>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-void text-ink-primary flex flex-col">
       {/* Minimalist CALIPER header with persistent AI TWIN disclosure */}
-      <header className="sticky top-0 z-30 border-b border-hairline bg-void/90 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-hairline bg-[color-mix(in_srgb,var(--bg-void)_90%,transparent)] backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <Link
@@ -822,7 +916,7 @@ export default function PublicTwinClient({
 
           <div className="flex shrink-0 items-center gap-2.5">
             {callState === 'connected' && (
-              <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-badge)] border border-state-live/40 bg-state-live/10 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-state-live">
+              <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-badge)] border border-[color-mix(in_srgb,var(--state-live)_40%,transparent)] bg-[color-mix(in_srgb,var(--state-live)_10%,transparent)] px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-state-live">
                 <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-state-live" />
                 Live
               </span>
@@ -857,7 +951,7 @@ export default function PublicTwinClient({
         {callError && (
           <div
             role="alert"
-            className="rounded-[var(--radius-control)] border border-state-error/40 bg-state-error/10 px-4 py-2.5 text-[13px] text-state-error"
+            className="rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_40%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-4 py-2.5 text-[13px] text-state-error"
           >
             {callError}
           </div>
@@ -954,7 +1048,7 @@ export default function PublicTwinClient({
                   resetIdleTimer();
                   setActivePanel('chat');
                 }}
-                className="rounded-[var(--radius-badge)] border border-hairline bg-chassis px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted transition-colors duration-150 ease-detent hover:border-signal/60 hover:text-ink-primary"
+                className="rounded-[var(--radius-badge)] border border-hairline bg-chassis px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted transition-colors duration-150 ease-detent hover:border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] hover:text-ink-primary"
               >
                 Say hello or ask {displayName} anything
               </button>

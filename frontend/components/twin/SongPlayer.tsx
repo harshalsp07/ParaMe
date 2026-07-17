@@ -59,6 +59,8 @@ export function SongPlayer({
   className,
 }: SongPlayerProps) {
   const handleRef = React.useRef<SongHandle | null>(null);
+  const mountedRef = React.useRef(true);
+  const loadEpochRef = React.useRef(0);
   const [isPlaying, setIsPlaying] = React.useState(false);
   const [currentMs, setCurrentMs] = React.useState(0);
   const [durationMs, setDurationMs] = React.useState(
@@ -75,13 +77,36 @@ export function SongPlayer({
   );
 
   React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadEpochRef.current += 1;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!voiceBus) {
+      return;
+    }
+    return voiceBus.onPlaybackState((next) => {
+      if (next !== 'singing') {
+        setIsPlaying(false);
+        onModeChange?.(false);
+      }
+    });
+  }, [voiceBus, onModeChange]);
+
+  React.useEffect(() => {
+    loadEpochRef.current += 1;
     reportedPlayRef.current = false;
     setCurrentMs(0);
     setDurationMs((song.duration_s ?? 0) * 1000);
     setIsPlaying(false);
+    setLoading(false);
     setError(null);
 
     return () => {
+      loadEpochRef.current += 1;
       if (handleRef.current) {
         handleRef.current.dispose();
         handleRef.current = null;
@@ -123,13 +148,20 @@ export function SongPlayer({
         setIsPlaying(false);
         onModeChange?.(false);
       } else {
-        await handleRef.current.play();
+        const epoch = ++loadEpochRef.current;
+        const currentHandle = handleRef.current;
+        await currentHandle.play();
+        if (!mountedRef.current || epoch !== loadEpochRef.current) {
+          currentHandle.pause();
+          return;
+        }
         setIsPlaying(true);
         onModeChange?.(true);
       }
       return;
     }
 
+    const epoch = ++loadEpochRef.current;
     setLoading(true);
     try {
       const handle = await voiceBus.playSong(
@@ -137,6 +169,10 @@ export function SongPlayer({
         song.vocals_url ?? song.mix_url,
         song.expressions_url ?? undefined
       );
+      if (!mountedRef.current || epoch !== loadEpochRef.current) {
+        handle.dispose();
+        return;
+      }
       handleRef.current = handle;
       setDurationMs(handle.durationMs || (song.duration_s ?? 0) * 1000);
       setIsPlaying(true);
@@ -146,9 +182,17 @@ export function SongPlayer({
         onPlayStarted?.(song.id);
       }
     } catch (err) {
+      if (!mountedRef.current || epoch !== loadEpochRef.current) {
+        return;
+      }
+      if (err instanceof Error && err.name === 'AbortError') {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Unable to play song.');
     } finally {
-      setLoading(false);
+      if (mountedRef.current && epoch === loadEpochRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -245,7 +289,7 @@ export function SongPlayer({
       {words.length > 0 ? (
         <div
           aria-label="Synchronized lyrics"
-          className="max-h-28 overflow-y-auto rounded-[var(--radius-badge)] border border-hairline bg-void/60 p-2.5 text-[12px] leading-relaxed"
+          className="max-h-28 overflow-y-auto rounded-[var(--radius-badge)] border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_60%,transparent)] p-2.5 text-[12px] leading-relaxed"
         >
           {words.map((w, idx) => {
             const active = currentMs >= w.startMs && currentMs < w.endMs;
@@ -268,7 +312,7 @@ export function SongPlayer({
           })}
         </div>
       ) : song.lyrics ? (
-        <pre className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-[var(--radius-badge)] border border-hairline bg-void/60 p-2.5 font-sans text-[12px] leading-relaxed text-ink-secondary">
+        <pre className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-[var(--radius-badge)] border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_60%,transparent)] p-2.5 font-sans text-[12px] leading-relaxed text-ink-secondary">
           {song.lyrics}
         </pre>
       ) : null}

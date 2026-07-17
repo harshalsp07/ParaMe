@@ -1,8 +1,7 @@
 import React from 'react';
-import { cookies } from 'next/headers';
+import { notFound } from 'next/navigation';
 import PublicTwinClient from '@/components/PublicTwinClient';
 import type { AvatarMetadataResponse, Persona } from '@/lib/api';
-import { VISITOR_COOKIE_NAME, isValidVisitorCookieFormat } from '@/lib/twin/visitor';
 
 const API_BASE =
   process.env.API_BASE_URL ||
@@ -11,18 +10,20 @@ const API_BASE =
 
 export const revalidate = 60;
 
-async function fetchJsonCached<T>(url: string): Promise<T | null> {
+async function fetchWithStatus<T>(
+  url: string
+): Promise<{ data: T | null; status: number }> {
   try {
     const res = await fetch(url, {
       next: { revalidate: 60 },
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) {
-      return null;
+      return { data: null, status: res.status };
     }
-    return (await res.json()) as T;
+    return { data: (await res.json()) as T, status: res.status };
   } catch {
-    return null;
+    return { data: null, status: 0 };
   }
 }
 
@@ -51,16 +52,17 @@ export default async function PublicTwinPage({
   }
 
   const handle = username.toLowerCase();
-  const [persona, avatarMeta, cookieStore] = await Promise.all([
-    fetchJsonCached<Persona>(`${API_BASE}/api/personas/${encodeURIComponent(handle)}`),
-    fetchJsonCached<AvatarMetadataResponse>(
+  const [personaRes, avatarRes] = await Promise.all([
+    fetchWithStatus<Persona>(`${API_BASE}/api/personas/${encodeURIComponent(handle)}`),
+    fetchWithStatus<AvatarMetadataResponse>(
       `${API_BASE}/api/avatars/${encodeURIComponent(handle)}`
     ),
-    cookies(),
   ]);
 
-  const visitorCookie = cookieStore.get(VISITOR_COOKIE_NAME)?.value;
-  const hasVisitorCookie = isValidVisitorCookieFormat(visitorCookie);
+  if (personaRes.status === 404) {
+    notFound();
+  }
+
   const initialSongId =
     typeof resolvedSearch?.song === 'string' && resolvedSearch.song.trim()
       ? resolvedSearch.song.trim()
@@ -69,9 +71,8 @@ export default async function PublicTwinPage({
   return (
     <PublicTwinClient
       username={handle}
-      initialPersona={persona}
-      initialAvatar={avatarMeta}
-      initialHasVisitorCookie={hasVisitorCookie}
+      initialPersona={personaRes.data}
+      initialAvatar={avatarRes.data}
       initialSongId={initialSongId}
     />
   );

@@ -1,18 +1,16 @@
 /**
- * Returning-visitor helpers for the signed `parame_vid` cookie and
- * once-per-session welcome notice on `/u/[username]`.
+ * Client-side returning-visitor helpers for `/u/[username]`.
  *
- * The backend issues `parame_vid` as an HttpOnly HMAC-signed cookie
- * (`<32-hex-id>.<64-hex-sig>`), so SSR reads cookie presence via
- * `next/headers` while client code tracks whether the greeting has already
- * been shown in this browser session.
+ * The backend's `parame_vid` cookie is issued as `HttpOnly; SameSite=Lax` on
+ * the API origin and is used by backend rate-limiting/caching — it is not
+ * readable by browser scripts or guaranteed to be sent on cross-origin SSR
+ * requests. For the non-security "welcome back" banner, we track prior visits
+ * locally per handle in `localStorage` and suppress repeat banners within the
+ * same tab session via `sessionStorage`.
  */
 
-export const VISITOR_COOKIE_NAME = 'parame_vid';
 export const RETURNING_VISITOR_GREETING =
   'Back again — want to pick up where we left off?';
-
-const VISITOR_COOKIE_FORMAT = /^[0-9a-f]{32}\.[0-9a-f]{64}$/i;
 
 function seenStorageKey(username: string): string {
   return `parame:visited:${username.trim().toLowerCase()}`;
@@ -22,20 +20,7 @@ function greetedStorageKey(username: string): string {
   return `parame:greeted:${username.trim().toLowerCase()}`;
 }
 
-export function isValidVisitorCookieFormat(value: string | null | undefined): boolean {
-  if (!value) {
-    return false;
-  }
-  return VISITOR_COOKIE_FORMAT.test(value.trim());
-}
-
-export function hasVisitedBefore(
-  username: string,
-  hasSignedVisitorCookie = false
-): boolean {
-  if (hasSignedVisitorCookie) {
-    return true;
-  }
+export function hasVisitedBefore(username: string): boolean {
   if (typeof window === 'undefined') {
     return false;
   }
@@ -57,15 +42,12 @@ export function markVisitorSeen(username: string): void {
   }
 }
 
-export function shouldShowReturningGreeting(
-  username: string,
-  hasSignedVisitorCookie = false
-): boolean {
-  if (!hasVisitedBefore(username, hasSignedVisitorCookie)) {
+export function shouldShowReturningGreeting(username: string): boolean {
+  if (!hasVisitedBefore(username)) {
     return false;
   }
   if (typeof window === 'undefined') {
-    return hasSignedVisitorCookie;
+    return false;
   }
   try {
     return window.sessionStorage.getItem(greetedStorageKey(username)) !== '1';

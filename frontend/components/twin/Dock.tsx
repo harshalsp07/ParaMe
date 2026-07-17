@@ -76,7 +76,7 @@ export function Dock({
         className={cn(
           'inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] px-4 text-[13px] font-semibold transition-colors duration-150 ease-detent',
           isLive
-            ? 'border border-state-error/50 bg-state-error/15 text-state-error hover:bg-state-error/25'
+            ? 'border border-[color-mix(in_srgb,var(--state-error)_50%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_15%,transparent)] text-state-error hover:bg-[color-mix(in_srgb,var(--state-error)_25%,transparent)]'
             : 'bg-signal text-signal-ink hover:bg-signal-hover',
           isConnecting && 'opacity-70 cursor-wait'
         )}
@@ -104,7 +104,7 @@ export function Dock({
           className={cn(
             'inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
             muted
-              ? 'border-state-warn/50 bg-state-warn/10 text-state-warn'
+              ? 'border-[color-mix(in_srgb,var(--state-warn)_50%,transparent)] bg-[color-mix(in_srgb,var(--state-warn)_10%,transparent)] text-state-warn'
               : 'border-strong bg-well text-ink-primary hover:bg-raised'
           )}
         >
@@ -123,7 +123,7 @@ export function Dock({
           type="button"
           onClick={onStop}
           aria-label="Stop"
-          className="inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border border-signal/50 bg-signal-wash px-3 text-[13px] font-medium text-signal transition-colors duration-150 ease-detent hover:bg-signal/20"
+          className="inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--accent-signal)_50%,transparent)] bg-signal-wash px-3 text-[13px] font-medium text-signal transition-colors duration-150 ease-detent hover:bg-[color-mix(in_srgb,var(--accent-signal)_20%,transparent)]"
         >
           <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
           <span>Stop</span>
