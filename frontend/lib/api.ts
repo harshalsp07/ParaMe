@@ -140,6 +140,12 @@ export interface VoiceWarmResponse {
   warming: boolean;
 }
 
+export interface PublicMetricsResponse {
+  sample_count: number;
+  p50_ms: number | null;
+  p95_ms: number | null;
+}
+
 export interface LyricWordTiming {
   word?: string;
   text?: string;
@@ -416,6 +422,9 @@ function toJobStreamEvent(eventName: string, rawJson: string): JobStreamEvent | 
 export const api = {
   getPersona: (handle: string) =>
     request<Persona>(`/api/personas/${encodeURIComponent(handle)}`),
+
+  getPublicMetrics: () =>
+    request<PublicMetricsResponse>(`/api/metrics/public`),
 
   updatePersona: (handle: string, updates: Record<string, unknown>) =>
     request<Record<string, unknown>>(
