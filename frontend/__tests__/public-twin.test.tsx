@@ -811,7 +811,45 @@ describe('PublicTwin experience (/u/[username])', () => {
     );
     expect(pageSrc).toContain('export const revalidate = 60');
     expect(pageSrc).toContain('notFound()');
+    expect(pageSrc).toContain('initialAction');
     expect(pageSrc).not.toContain("from 'next/headers'");
     expect(pageSrc).not.toContain('cookies(');
+  });
+
+  it('focuses Talk button and shows prompt when initialAction is talk', async () => {
+    render(
+      <PublicTwinClient
+        username="harshal"
+        initialPersona={{
+          id: 'p-1',
+          handle: 'harshal',
+          display_name: 'Harshal',
+          bio: 'Builder and engineer.',
+          avatar_glb_url: 'https://cdn.example.com/harshal.glb',
+        }}
+        initialAvatar={{
+          active: {
+            id: 'a-1',
+            kind: 'splat',
+            url: 'https://cdn.example.com/head.zip',
+            iris_url: null,
+            preview_url: 'https://cdn.example.com/poster.webp',
+            version: 1,
+          },
+          fallback_glb_url: 'https://cdn.example.com/harshal.glb',
+          versions_count: 1,
+        }}
+        initialAction="talk"
+      />
+    );
+
+    const talkBtn = screen.getByRole('button', { name: /^talk$/i });
+    expect(screen.getByText(/Ready to talk — press Talk or T/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(talkBtn).toHaveFocus();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /dismiss talk prompt/i }));
+    expect(screen.queryByText(/Ready to talk — press Talk or T/i)).not.toBeInTheDocument();
   });
 });

@@ -85,10 +85,7 @@ export function SongPageClient({
   const [energy, setEnergy] = React.useState(0);
   const [showTwin, setShowTwin] = React.useState(true);
 
-  const voiceBusRef = React.useRef<VoiceBus | null>(null);
-  if (!voiceBusRef.current && typeof window !== 'undefined') {
-    voiceBusRef.current = new VoiceBus();
-  }
+  const [voiceBus, setVoiceBus] = React.useState<VoiceBus | null>(null);
 
   const wasmAnimatorRef = React.useRef<TwinAnimator | null>(null);
   const animatorProxyRef = React.useRef<AnimatorHandle | null>(null);
@@ -132,10 +129,8 @@ export function SongPageClient({
   }, []);
 
   React.useEffect(() => {
-    const bus = voiceBusRef.current;
-    if (!bus) {
-      return;
-    }
+    const bus = new VoiceBus();
+    setVoiceBus(bus);
 
     let lastEnergyUpdate = 0;
     const unsubFrame = bus.onFrame((frame: LipSyncFrame) => {
@@ -169,7 +164,7 @@ export function SongPageClient({
       unsubState();
       bus.stopSong();
       bus.interrupt();
-      voiceBusRef.current = null;
+      setVoiceBus(null);
     };
   }, []);
 
@@ -218,6 +213,9 @@ export function SongPageClient({
         <div className={showTwin ? 'lg:col-span-7 space-y-6' : 'lg:col-span-12 space-y-6'}>
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center rounded-[var(--radius-badge)] border border-strong bg-chassis px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary">
+                AI TWIN
+              </span>
               <span className="caliper-label text-oxide">SHAREABLE TRACK</span>
               {promptGenre ? (
                 <span className="rounded-[var(--radius-badge)] border border-hairline bg-chassis px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-secondary">
@@ -236,7 +234,8 @@ export function SongPageClient({
             </h1>
 
             <p className="text-sm text-ink-secondary">
-              Performed by <span className="font-medium text-ink-primary">{displayName}</span>{' '}
+              Performed by <span className="font-medium text-ink-primary">{displayName}</span>&apos;s
+              AI digital twin{' '}
               <span className="font-mono text-xs text-ink-muted">(/u/{handle})</span>
             </p>
           </div>
@@ -270,7 +269,7 @@ export function SongPageClient({
 
           <SongPlayer
             song={song}
-            voiceBus={voiceBusRef.current}
+            voiceBus={voiceBus}
             onPlayStarted={handlePlayStarted}
             onModeChange={setIsSinging}
           />
@@ -279,7 +278,7 @@ export function SongPageClient({
         {showTwin ? (
           <div className="lg:col-span-5 space-y-3">
             <div className="flex items-center justify-between font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
-              <span>{isSinging ? 'SINGING SYNC' : 'STAGE IDLE'}</span>
+              <span>{isSinging ? 'AI TWIN · SINGING SYNC' : 'AI TWIN · STAGE IDLE'}</span>
               <span>/u/{handle}</span>
             </div>
 

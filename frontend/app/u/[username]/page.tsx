@@ -32,7 +32,7 @@ export default async function PublicTwinPage({
   searchParams,
 }: {
   params: Promise<{ username: string }>;
-  searchParams?: Promise<{ song?: string }>;
+  searchParams?: Promise<{ song?: string; action?: string }>;
 }) {
   const { username } = await params;
   const resolvedSearch = searchParams ? await searchParams : {};
@@ -67,6 +67,10 @@ export default async function PublicTwinPage({
     typeof resolvedSearch?.song === 'string' && resolvedSearch.song.trim()
       ? resolvedSearch.song.trim()
       : null;
+  const initialAction =
+    typeof resolvedSearch?.action === 'string' && resolvedSearch.action.trim()
+      ? resolvedSearch.action.trim().toLowerCase()
+      : null;
 
   return (
     <PublicTwinClient
@@ -74,6 +78,7 @@ export default async function PublicTwinPage({
       initialPersona={personaRes.data}
       initialAvatar={avatarRes.data}
       initialSongId={initialSongId}
+      initialAction={initialAction}
     />
   );
 }

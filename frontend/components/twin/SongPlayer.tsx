@@ -92,6 +92,11 @@ export function SongPlayer({
       if (next !== 'singing') {
         setIsPlaying(false);
         onModeChange?.(false);
+        if (handleRef.current?.isDisposed?.()) {
+          handleRef.current = null;
+          setCurrentMs(0);
+          reportedPlayRef.current = false;
+        }
       }
     });
   }, [voiceBus, onModeChange]);
@@ -107,7 +112,13 @@ export function SongPlayer({
 
     return () => {
       loadEpochRef.current += 1;
-      if (handleRef.current) {
+      if (handleRef.current?.isDisposed?.()) {
+      handleRef.current = null;
+      setCurrentMs(0);
+      reportedPlayRef.current = false;
+    }
+
+    if (handleRef.current) {
         handleRef.current.dispose();
         handleRef.current = null;
       }
@@ -141,6 +152,12 @@ export function SongPlayer({
       return;
     }
     setError(null);
+
+    if (handleRef.current?.isDisposed?.()) {
+      handleRef.current = null;
+      setCurrentMs(0);
+      reportedPlayRef.current = false;
+    }
 
     if (handleRef.current) {
       if (isPlaying) {

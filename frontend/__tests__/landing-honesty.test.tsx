@@ -323,4 +323,223 @@ describe('Task 22: landing page honesty, CALIPER restyle, and shareable song pag
     ).rejects.toThrow('NEXT_NOT_FOUND');
     expect(mockNotFound).toHaveBeenCalledTimes(1);
   });
+
+  it('rejects mismatched persona_handle, non-ready status, and invalid handle on /u/[username]/songs/[id]', async () => {
+    const songPageMod = await import('@/app/u/[username]/songs/[id]/page');
+
+    // Invalid handle in generateMetadata
+    const badHandleMeta = await songPageMod.generateMetadata({
+      params: Promise.resolve({ username: 'bad handle!', id: 'song-42' }),
+    });
+    expect(badHandleMeta.openGraph).toBeUndefined();
+
+    // Mismatched persona_handle (song belongs to harshal, visited at /u/otheruser/...)
+    global.fetch = jest.fn(async () =>
+      makeJsonResponse({
+        id: 'song-42',
+        persona_handle: 'harshal',
+        title: 'Copper Static',
+        lyrics: '',
+        lyric_timings: [],
+        mix_url: 'https://cdn.example.com/mix.mp3',
+        vocals_url: null,
+        expressions_url: null,
+        cover_url: null,
+        duration_s: 45,
+        provider: 'modal_acestep',
+        status: 'ready',
+        plays: 3,
+      })
+    ) as typeof fetch;
+
+    const mismatchMeta = await songPageMod.generateMetadata({
+      params: Promise.resolve({ username: 'otheruser', id: 'song-42' }),
+    });
+    expect(mismatchMeta.openGraph).toBeUndefined();
+
+    await expect(
+      songPageMod.default({
+        params: Promise.resolve({ username: 'otheruser', id: 'song-42' }),
+      })
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+
+    // Non-ready song status (queued)
+    global.fetch = jest.fn(async () =>
+      makeJsonResponse({
+        id: 'song-99',
+        persona_handle: 'harshal',
+        title: 'Pending Track',
+        lyrics: '',
+        lyric_timings: [],
+        mix_url: null,
+        vocals_url: null,
+        expressions_url: null,
+        cover_url: null,
+        duration_s: 45,
+        provider: 'modal_acestep',
+        status: 'queued',
+        plays: 0,
+      })
+    ) as typeof fetch;
+
+    const queuedMeta = await songPageMod.generateMetadata({
+      params: Promise.resolve({ username: 'harshal', id: 'song-99' }),
+    });
+    expect(queuedMeta.openGraph).toBeUndefined();
+
+    await expect(
+      songPageMod.default({
+        params: Promise.resolve({ username: 'harshal', id: 'song-99' }),
+      })
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+    expect(mockNotFound).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows visible AI digital twin disclosure on landing page and SongPageClient', async () => {
+    const { SongPageClient } = await import('@/components/twin/SongPageClient');
+    render(
+      <SongPageClient
+        handle="harshal"
+        persona={{ display_name: 'Harshal', avatar_glb_url: 'https://cdn.example.com/a.glb' }}
+        avatar={null}
+        song={{
+          id: 'song-42',
+          persona_handle: 'harshal',
+          title: 'Copper Static',
+          lyrics: '[Verse]\nHello',
+          lyric_timings: [],
+          mix_url: 'https://cdn.example.com/mix.mp3',
+          vocals_url: null,
+          expressions_url: null,
+          cover_url: null,
+          duration_s: 45,
+          provider: 'modal_acestep',
+          status: 'ready',
+          plays: 12,
+        }}
+      />
+    );
+
+    expect(screen.getByText('AI TWIN')).toBeInTheDocument();
+    expect(screen.getByText(/AI digital twin/i)).toBeInTheDocument();
+    expect(screen.getByText(/AI TWIN · STAGE IDLE/i)).toBeInTheDocument();
+
+    const landingSrc = readIfExists('app/page.tsx');
+    expect(landingSrc).toMatch(/AI digital twin/i);
+  });
+
+  it('reloads a previously switched song cleanly when sharing a VoiceBus across SongPlayers', async () => {
+    const { SongPlayer: RealSongPlayer } = jest.requireActual(
+      '@/components/twin/SongPlayer'
+    ) as typeof import('@/components/twin/SongPlayer');
+    const { fireEvent, waitFor, act } = await import('@testing-library/react');
+
+    const listeners = new Set<(state: 'idle' | 'speaking' | 'singing') => void>();
+    const emit = (state: 'idle' | 'speaking' | 'singing') => {
+      for (const cb of listeners) {
+        cb(state);
+      }
+    };
+
+    const createdHandles: Array<{
+      url: string;
+      disposed: boolean;
+      play: jest.Mock;
+      pause: jest.Mock;
+      dispose: jest.Mock;
+    }> = [];
+
+    const fakeVoiceBus = {
+      onPlaybackState: (cb: (state: 'idle' | 'speaking' | 'singing') => void) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      playSong: jest.fn(async (url: string) => {
+        for (const h of createdHandles) {
+          if (!h.disposed) {
+            h.dispose();
+          }
+        }
+        const entry = {
+          url,
+          disposed: false,
+          play: jest.fn(async () => {}),
+          pause: jest.fn(),
+          seek: jest.fn(),
+          getCurrentTimeMs: () => 0,
+          durationMs: 30000,
+          isDisposed: () => entry.disposed,
+          dispose: jest.fn(() => {
+            entry.disposed = true;
+            emit('idle');
+          }),
+        };
+        createdHandles.push(entry);
+        emit('singing');
+        return entry;
+      }),
+      stopSong: jest.fn(),
+      interrupt: jest.fn(),
+    } as unknown as import('@/lib/twin/voice-bus').VoiceBus;
+
+    const songA = {
+      id: 'song-a',
+      persona_handle: 'harshal',
+      title: 'Track A',
+      lyrics: '',
+      lyric_timings: [],
+      mix_url: 'https://cdn.example.com/a.mp3',
+      vocals_url: null,
+      expressions_url: null,
+      cover_url: null,
+      duration_s: 30,
+      provider: 'modal_acestep',
+      status: 'ready',
+      plays: 0,
+    };
+    const songB = { ...songA, id: 'song-b', title: 'Track B', mix_url: 'https://cdn.example.com/b.mp3' };
+
+    render(
+      <div>
+        <RealSongPlayer song={songA} voiceBus={fakeVoiceBus} />
+        <RealSongPlayer song={songB} voiceBus={fakeVoiceBus} />
+      </div>
+    );
+
+    const getPlayButtons = () => screen.getAllByRole('button', { name: /play song|pause song/i });
+
+    // Play Song A
+    await act(async () => {
+      fireEvent.click(getPlayButtons()[0]);
+    });
+    await waitFor(() => expect(fakeVoiceBus.playSong).toHaveBeenCalledTimes(1));
+
+    // Switch to Song B (disposes handleA)
+    await act(async () => {
+      fireEvent.click(getPlayButtons()[1]);
+    });
+    await waitFor(() => expect(fakeVoiceBus.playSong).toHaveBeenCalledTimes(2));
+    expect(createdHandles[0].disposed).toBe(true);
+
+    // Replay Song A — must call voiceBus.playSong again, NOT disposed handleA.play()
+    await act(async () => {
+      fireEvent.click(getPlayButtons()[0]);
+    });
+    await waitFor(() => expect(fakeVoiceBus.playSong).toHaveBeenCalledTimes(3));
+    expect(createdHandles[0].play).not.toHaveBeenCalled();
+    expect((fakeVoiceBus.playSong as jest.Mock).mock.calls[2][0]).toBe(
+      'https://cdn.example.com/a.mp3'
+    );
+  });
+
+  it('instantiates VoiceBus in useEffect rather than nulling a render-created ref', () => {
+    for (const rel of [
+      'components/landing/LandingSongGallery.tsx',
+      'components/twin/SongPageClient.tsx',
+    ]) {
+      const content = readIfExists(rel);
+      expect(content).not.toContain('voiceBusRef.current = null');
+      expect(content).toContain('setVoiceBus(bus)');
+    }
+  });
 });

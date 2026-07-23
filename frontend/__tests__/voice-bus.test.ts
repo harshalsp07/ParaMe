@@ -556,8 +556,10 @@ describe('VoiceBus', () => {
     song.seek(99999);
     expect(song.getCurrentTimeMs()).toBe(10000);
 
+    expect(song.isDisposed?.()).toBe(false);
     song.dispose();
     song.dispose(); // idempotent
+    expect(song.isDisposed?.()).toBe(true);
     expect(song.getCurrentTimeMs()).toBe(0);
   });
 

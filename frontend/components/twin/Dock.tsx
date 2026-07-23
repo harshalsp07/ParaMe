@@ -26,6 +26,7 @@ export interface DockProps {
   onToggleMute: () => void;
   onStop: () => void;
   onSelectPanel: (panel: ActivePanel) => void;
+  talkButtonRef?: React.RefObject<HTMLButtonElement | null>;
   className?: string;
 }
 
@@ -48,6 +49,7 @@ export function Dock({
   onToggleMute,
   onStop,
   onSelectPanel,
+  talkButtonRef,
   className,
 }: DockProps) {
   const isLive = callState === 'connected';
@@ -66,6 +68,7 @@ export function Dock({
       )}
     >
       <button
+        ref={talkButtonRef}
         type="button"
         onClick={onToggleTalk}
         onMouseEnter={onTalkHover}

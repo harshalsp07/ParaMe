@@ -41,6 +41,7 @@ export interface SongHandle {
   seek(timeMs: number): void;
   getCurrentTimeMs(): number;
   readonly durationMs: number;
+  isDisposed?: () => boolean;
   dispose(): void;
 }
 
@@ -570,6 +571,7 @@ export class VoiceBus {
             startSourcesFrom(clampedMs);
           }
         },
+        isDisposed: () => disposed,
         dispose: () => {
           controller.dispose();
         },

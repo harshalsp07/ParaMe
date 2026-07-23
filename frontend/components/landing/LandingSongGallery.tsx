@@ -23,10 +23,7 @@ function formatDuration(durationS: number | null): string {
 }
 
 export function LandingSongGallery({ songs, handle }: LandingSongGalleryProps) {
-  const voiceBusRef = React.useRef<VoiceBus | null>(null);
-  if (!voiceBusRef.current && typeof window !== 'undefined') {
-    voiceBusRef.current = new VoiceBus();
-  }
+  const [voiceBus, setVoiceBus] = React.useState<VoiceBus | null>(null);
 
   const [playsById, setPlaysById] = React.useState<Record<string, number>>(() => {
     const initial: Record<string, number> = {};
@@ -37,13 +34,12 @@ export function LandingSongGallery({ songs, handle }: LandingSongGalleryProps) {
   });
 
   React.useEffect(() => {
-    const bus = voiceBusRef.current;
+    const bus = new VoiceBus();
+    setVoiceBus(bus);
     return () => {
-      if (bus) {
-        bus.stopSong();
-        bus.interrupt();
-        voiceBusRef.current = null;
-      }
+      bus.stopSong();
+      bus.interrupt();
+      setVoiceBus(null);
     };
   }, []);
 
@@ -106,7 +102,7 @@ export function LandingSongGallery({ songs, handle }: LandingSongGalleryProps) {
 
             <SongPlayer
               song={song}
-              voiceBus={voiceBusRef.current}
+              voiceBus={voiceBus}
               onPlayStarted={handlePlayStarted}
             />
           </article>

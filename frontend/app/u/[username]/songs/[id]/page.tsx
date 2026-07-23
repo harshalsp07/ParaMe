@@ -10,6 +10,19 @@ const API_BASE =
   process.env.NEXT_PUBLIC_API_URL ||
   'https://api.harshalsp.com';
 
+const VALID_HANDLE_RE = /^[a-zA-Z0-9_-]+$/;
+
+function isReadySongForHandle(
+  song: SongRecord | null,
+  handle: string
+): song is SongRecord {
+  return Boolean(
+    song &&
+      song.status === 'ready' &&
+      song.persona_handle?.toLowerCase() === handle
+  );
+}
+
 export const revalidate = 60;
 
 async function fetchWithStatus<T>(
@@ -56,6 +69,11 @@ export async function generateMetadata({
   params: Promise<{ username: string; id: string }>;
 }): Promise<Metadata> {
   const { username, id } = await params;
+  if (!VALID_HANDLE_RE.test(username) || !id.trim()) {
+    return {
+      title: 'Track not found | ParaMe',
+    };
+  }
   const handle = username.toLowerCase();
 
   const [songRes, avatarRes] = await Promise.all([
@@ -66,7 +84,7 @@ export async function generateMetadata({
   ]);
 
   const song = songRes.data;
-  if (!song) {
+  if (!isReadySongForHandle(song, handle)) {
     return {
       title: `Track not found — /u/${handle} | ParaMe`,
     };
@@ -117,8 +135,7 @@ export default async function ShareableSongPage({
   params: Promise<{ username: string; id: string }>;
 }) {
   const { username, id } = await params;
-  const validHandle = /^[a-zA-Z0-9_-]+$/.test(username);
-  if (!validHandle || !id.trim()) {
+  if (!VALID_HANDLE_RE.test(username) || !id.trim()) {
     notFound();
   }
 
@@ -131,7 +148,7 @@ export default async function ShareableSongPage({
     ),
   ]);
 
-  if (songRes.status === 404 || !songRes.data) {
+  if (songRes.status === 404 || !isReadySongForHandle(songRes.data, handle)) {
     notFound();
   }
 

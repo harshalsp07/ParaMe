@@ -123,16 +123,16 @@ export default async function HomePage() {
             <div className="space-y-7 lg:col-span-7">
               <div className="inline-flex items-center gap-2 rounded-[var(--radius-badge)] border border-hairline bg-chassis px-3 py-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-secondary">
                 <span className="h-1.5 w-1.5 rounded-full bg-signal" aria-hidden="true" />
-                <span>3D Gaussian Head · Dual-Tier Voice · Singing Pipeline</span>
+                <span>AI Digital Twin · 3D Gaussian Head · Dual-Tier Voice</span>
               </div>
 
               <h1 className="text-4xl font-bold tracking-tight text-ink-primary leading-[1.06] sm:text-5xl lg:text-6xl">
-                A digital self built from real geometry, real voice models, and measured telemetry.
+                An AI digital twin built from real geometry, real voice models, and measured telemetry.
               </h1>
 
               <p className="max-w-2xl text-base leading-relaxed text-ink-secondary">
-                ParaMe turns a portrait and consented voice recordings into an interactive web twin.
-                It renders in the browser via a lazy-loaded Gaussian splat or GLB mesh, speaks
+                ParaMe turns a portrait and consented voice recordings into an interactive AI digital
+                twin. It renders in the browser via a lazy-loaded Gaussian splat or GLB mesh, speaks
                 through a unified lip-sync audio bus, and performs original songs generated from
                 your own vocal timbre.
               </p>

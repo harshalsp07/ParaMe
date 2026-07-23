@@ -40,6 +40,7 @@ export interface PublicTwinClientProps {
   initialPersona?: Partial<Persona> | null;
   initialAvatar?: AvatarMetadataResponse | null;
   initialSongId?: string | null;
+  initialAction?: string | null;
 }
 
 function createNoopAnimator(): AnimatorHandle {
@@ -118,6 +119,7 @@ export default function PublicTwinClient({
   initialPersona = null,
   initialAvatar = null,
   initialSongId = null,
+  initialAction = null,
 }: PublicTwinClientProps) {
   const handle = username.trim().toLowerCase();
   const initialDisplayName =
@@ -184,7 +186,11 @@ export default function PublicTwinClient({
   // Returning visitor greeting & 20s idle nudge
   const [showReturningGreeting, setShowReturningGreeting] = React.useState(false);
   const [showIdleNudge, setShowIdleNudge] = React.useState(false);
+  const [showTalkReadyPrompt, setShowTalkReadyPrompt] = React.useState(
+    () => initialAction?.trim().toLowerCase() === 'talk'
+  );
   const idleTimerRef = React.useRef<number | null>(null);
+  const talkButtonRef = React.useRef<HTMLButtonElement | null>(null);
 
   // Singleton WASM animator + VoiceBus refs
   const wasmAnimatorRef = React.useRef<TwinAnimator | null>(null);
@@ -269,6 +275,22 @@ export default function PublicTwinClient({
     }
     void api.voiceWarm(handle);
   }, [handle, notFound]);
+
+  // Focus Talk button & warm voice when linked with ?action=talk (respects mic gesture rules)
+  React.useEffect(() => {
+    if (initialAction?.trim().toLowerCase() !== 'talk' || notFound || loading) {
+      return;
+    }
+    setShowTalkReadyPrompt(true);
+    void api.voiceWarm(handle);
+    talkButtonRef.current?.focus();
+  }, [initialAction, handle, notFound, loading]);
+
+  React.useEffect(() => {
+    if (callState !== 'idle') {
+      setShowTalkReadyPrompt(false);
+    }
+  }, [callState]);
 
   // Returning-visitor greeting (shown once per session via localStorage/sessionStorage)
   React.useEffect(() => {
@@ -949,6 +971,23 @@ export default function PublicTwinClient({
           </div>
         )}
 
+        {showTalkReadyPrompt && callState === 'idle' && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-strong bg-chassis px-4 py-2.5 text-[13px] text-ink-primary"
+          >
+            <span>Ready to talk — press Talk or T</span>
+            <button
+              type="button"
+              onClick={() => setShowTalkReadyPrompt(false)}
+              aria-label="Dismiss talk prompt"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-badge)] text-ink-muted hover:text-ink-primary"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {callError && (
           <div
             role="alert"
@@ -1039,6 +1078,7 @@ export default function PublicTwinClient({
                 resetIdleTimer();
                 setActivePanel(next);
               }}
+              talkButtonRef={talkButtonRef}
               className="w-full"
             />
 
