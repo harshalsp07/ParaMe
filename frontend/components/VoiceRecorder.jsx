@@ -1,58 +1,150 @@
 'use client';
 import React, { useState, useRef, useEffect } from 'react';
-import { Mic, Square, Upload, CheckCircle, AlertCircle, Play, Pause } from 'lucide-react';
+import Link from 'next/link';
+import { Mic, Square, Upload, CheckCircle, AlertCircle, ArrowUpRight } from 'lucide-react';
+import { encodeMonoWav16, downsampleMono, analyzeTake } from '@/lib/twin/wav-encoder';
 
-export default function VoiceRecorder({ handle = "harshal", onUploadSuccess }) {
+const TARGET_SAMPLE_RATE = 22050;
+
+/**
+ * @deprecated Legacy quick-recorder kept only for `/dashboard` compatibility until Task 24 migrates it.
+ * Use Voice Studio (`/dashboard/voice`) for guided teleprompter recording, R2 presigned uploads, and training.
+ */
+export default function VoiceRecorder({ handle = 'harshal', onUploadSuccess }) {
   const [isRecording, setIsRecording] = useState(false);
   const [duration, setDuration] = useState(0);
   const [audioBlob, setAudioBlob] = useState(null);
   const [audioUrl, setAudioUrl] = useState(null);
+  const [analysis, setAnalysis] = useState(null);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState(null);
 
-  const mediaRecorderRef = useRef(null);
-  const audioChunksRef = useRef([]);
+  const audioCtxRef = useRef(null);
+  const processorRef = useRef(null);
+  const sourceRef = useRef(null);
+  const streamRef = useRef(null);
+  const chunksRef = useRef([]);
+  const sampleRateRef = useRef(TARGET_SAMPLE_RATE);
   const timerRef = useRef(null);
+  const prevUrlRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (prevUrlRef.current) URL.revokeObjectURL(prevUrlRef.current);
+      if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
+      if (processorRef.current) processorRef.current.disconnect();
+      if (sourceRef.current) sourceRef.current.disconnect();
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+      }
+    };
+  }, []);
+
+  const cleanupGraph = () => {
+    if (processorRef.current) {
+      processorRef.current.onaudioprocess = null;
+      processorRef.current.disconnect();
+      processorRef.current = null;
+    }
+    if (sourceRef.current) {
+      sourceRef.current.disconnect();
+      sourceRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+  };
 
   const startRecording = async () => {
+    setUploadStatus(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaRecorderRef.current = new MediaRecorder(stream);
-      audioChunksRef.current = [];
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
 
-      mediaRecorderRef.current.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
+      chunksRef.current = [];
+      sampleRateRef.current = ctx.sampleRate || 48000;
+      streamRef.current = stream;
+      audioCtxRef.current = ctx;
+      sourceRef.current = source;
+      processorRef.current = processor;
+
+      processor.onaudioprocess = (event) => {
+        const input = event.inputBuffer.getChannelData(0);
+        chunksRef.current.push(new Float32Array(input));
       };
 
-      mediaRecorderRef.current.onstop = () => {
-        const blob = new Blob(audioChunksRef.current, { type: 'audio/wav' });
-        setAudioBlob(blob);
-        setAudioUrl(URL.createObjectURL(blob));
-        // Stop media tracks
-        stream.getTracks().forEach(track => track.stop());
-      };
+      source.connect(processor);
+      processor.connect(ctx.destination);
 
-      mediaRecorderRef.current.start();
       setIsRecording(true);
       setDuration(0);
+      setAnalysis(null);
+      setAudioBlob(null);
+      if (prevUrlRef.current) {
+        URL.revokeObjectURL(prevUrlRef.current);
+        prevUrlRef.current = null;
+      }
+      setAudioUrl(null);
 
       timerRef.current = setInterval(() => {
-        setDuration(prev => prev + 1);
+        setDuration((prev) => prev + 1);
       }, 1000);
     } catch (err) {
-      console.error("Microphone permission error:", err);
-      alert("Please allow microphone permissions to record your voice calibration sample.");
+      console.error('Microphone permission error:', err);
+      setUploadStatus({
+        success: false,
+        message: 'Allow microphone permissions to record a 16-bit PCM WAV sample.',
+      });
     }
   };
 
   const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
+    if (!isRecording) return;
+    setIsRecording(false);
+    if (timerRef.current) {
       clearInterval(timerRef.current);
+      timerRef.current = null;
     }
+
+    const totalLen = chunksRef.current.reduce((acc, c) => acc + c.length, 0);
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const chunk of chunksRef.current) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    const inputRate = sampleRateRef.current;
+    cleanupGraph();
+
+    const mono = downsampleMono(merged, inputRate, TARGET_SAMPLE_RATE);
+    const stats = analyzeTake(mono, TARGET_SAMPLE_RATE);
+    const wavBlob = encodeMonoWav16(mono, TARGET_SAMPLE_RATE);
+
+    if (prevUrlRef.current) {
+      URL.revokeObjectURL(prevUrlRef.current);
+    }
+    const url = URL.createObjectURL(wavBlob);
+    prevUrlRef.current = url;
+
+    setAnalysis(stats);
+    setAudioBlob(wavBlob);
+    setAudioUrl(url);
   };
 
   const uploadVoiceSample = async () => {
@@ -65,10 +157,10 @@ export default function VoiceRecorder({ handle = "harshal", onUploadSuccess }) {
     formData.append('audio_file', audioBlob, 'calibration_sample.wav');
 
     try {
-      const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const apiBase = process.env.NEXT_PUBLIC_API_URL || 'https://api.harshalsp.com';
       const res = await fetch(`${apiBase}/api/voice/upload`, {
         method: 'POST',
-        body: formData
+        body: formData,
       });
 
       const data = await res.json();
@@ -78,7 +170,7 @@ export default function VoiceRecorder({ handle = "harshal", onUploadSuccess }) {
       } else {
         setUploadStatus({ success: false, message: data.detail || 'Upload failed' });
       }
-    } catch (err) {
+    } catch {
       setUploadStatus({ success: false, message: 'Server connection error.' });
     } finally {
       setIsUploading(false);
@@ -86,67 +178,88 @@ export default function VoiceRecorder({ handle = "harshal", onUploadSuccess }) {
   };
 
   return (
-    <div className="p-6 rounded-2xl plinth-card space-y-5">
-      <div className="flex items-center justify-between">
-        <div>
-          <h4 className="text-sm font-semibold text-white flex items-center gap-2">
-            <Mic className="w-4 h-4 text-amber-400" />
-            <span>Voice Calibration Lab (15–30s Sample)</span>
-          </h4>
-          <p className="text-xs text-stone-400">
-            Read a natural sentence for 15 seconds to calibrate your cloned voice pitch, warmth, and cadence.
+    <div className="caliper-panel p-5 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Mic className="w-4 h-4 text-signal" />
+            <h4 className="text-sm font-semibold text-ink-primary">
+              Quick Voice Sample (Legacy PCM16 WAV)
+            </h4>
+          </div>
+          <p className="text-xs text-ink-secondary">
+            Encodes true mono 16-bit PCM WAV at 22,050 Hz. For guided training and consent verification, use{' '}
+            <Link href="/dashboard/voice" className="text-signal hover:underline inline-flex items-center gap-0.5">
+              Voice Studio <ArrowUpRight className="w-3 h-3" />
+            </Link>
+            .
           </p>
         </div>
-        <div className="font-mono text-xs text-amber-300">
+        <div className="font-mono text-xs tabular-nums text-ink-secondary">
           {Math.floor(duration / 60)}:{String(duration % 60).padStart(2, '0')} / 0:30
         </div>
       </div>
 
-      {/* Suggested Calibration Prompt */}
-      <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 text-xs text-stone-300 italic leading-relaxed">
-        "Hi, I'm recording my voice to calibrate my digital twin. I enjoy building high-performance systems, collaborating with global teams, and exploring innovative technology."
+      <div className="p-3.5 rounded-control bg-well border border-hairline text-xs text-ink-secondary leading-relaxed">
+        &ldquo;Hi, I&apos;m recording my voice to calibrate my digital twin. I enjoy building high-performance systems, collaborating with global teams, and exploring innovative technology.&rdquo;
       </div>
 
-      {/* Action Buttons */}
       <div className="flex flex-wrap items-center gap-3">
         {!isRecording ? (
-          <button
-            onClick={startRecording}
-            className="px-5 py-2.5 rounded-full bg-amber-400 hover:bg-amber-300 text-black font-semibold text-xs flex items-center gap-2 transition-all shadow-[0_0_20px_rgba(212,175,55,0.3)]"
-          >
+          <button type="button" onClick={startRecording} className="caliper-btn-signal">
             <Mic className="w-4 h-4" /> Start Recording
           </button>
         ) : (
           <button
+            type="button"
             onClick={stopRecording}
-            className="px-5 py-2.5 rounded-full bg-red-500 hover:bg-red-400 text-white font-semibold text-xs flex items-center gap-2 transition-all animate-pulse"
+            className="inline-flex items-center justify-center gap-2 rounded-control border border-state-error bg-state-error px-4 py-2.5 text-xs font-semibold text-void"
           >
-            <Square className="w-4 h-4" /> Stop Recording ({duration}s)
+            <Square className="w-3.5 h-3.5" /> Stop ({duration}s)
           </button>
         )}
 
         {audioUrl && !isRecording && (
           <>
-            <audio src={audioUrl} controls className="h-9 rounded-full max-w-[240px]" />
+            <audio src={audioUrl} controls className="h-9 max-w-[240px]" />
             <button
+              type="button"
               onClick={uploadVoiceSample}
-              disabled={isUploading}
-              className="px-5 py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-black font-semibold text-xs flex items-center gap-2 transition-all"
+              disabled={isUploading || Boolean(analysis?.clipped)}
+              className="caliper-btn-ghost"
             >
-              <Upload className="w-4 h-4" /> {isUploading ? 'Uploading...' : 'Save Voice Sample'}
+              <Upload className="w-4 h-4" /> {isUploading ? 'Uploading...' : 'Save WAV Sample'}
             </button>
           </>
         )}
       </div>
 
-      {/* Upload Status Alert */}
+      {analysis && (
+        <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted">
+          <span>DUR {analysis.durationS.toFixed(1)}s</span>
+          <span>RMS {analysis.rmsDb.toFixed(1)} dB</span>
+          <span className={analysis.clipped ? 'text-state-error' : 'text-state-live'}>
+            PEAK {analysis.peakDb.toFixed(1)} dB
+          </span>
+          <span className={analysis.noisyRoom ? 'text-state-warn' : 'text-ink-muted'}>
+            FLOOR {analysis.noiseFloorDb.toFixed(1)} dB
+          </span>
+        </div>
+      )}
+
       {uploadStatus && (
-        <div className={`p-3 rounded-xl text-xs flex items-center gap-2 ${
-          uploadStatus.success 
-            ? 'bg-emerald-950/30 border border-emerald-500/30 text-emerald-300' 
-            : 'bg-red-950/30 border border-red-500/30 text-red-300'
-        }`}>
-          {uploadStatus.success ? <CheckCircle className="w-4 h-4 text-emerald-400" /> : <AlertCircle className="w-4 h-4 text-red-400" />}
+        <div
+          className={`p-3 rounded-control border text-xs flex items-center gap-2 ${
+            uploadStatus.success
+              ? 'border-state-live bg-[color-mix(in_srgb,var(--state-live)_10%,transparent)] text-state-live'
+              : 'border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] text-state-error'
+          }`}
+        >
+          {uploadStatus.success ? (
+            <CheckCircle className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
           <span>{uploadStatus.message}</span>
         </div>
       )}

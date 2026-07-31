@@ -419,6 +419,198 @@ function toJobStreamEvent(eventName: string, rawJson: string): JobStreamEvent | 
   }
 }
 
+export type TakeKind = 'consent' | 'speech' | 'singing';
+
+export interface VoicePromptItem {
+  id: string;
+  text: string;
+}
+
+export interface VoiceScriptResponse {
+  consent_template: string;
+  speech_prompts: VoicePromptItem[];
+  singing_prompts: VoicePromptItem[];
+  counts: {
+    speech: number;
+    singing: number;
+    consent: number;
+  };
+  recommendations: {
+    min_speech_seconds: number;
+    recommended_speech_seconds: number;
+    recommended_max_speech_seconds: number;
+    min_singing_seconds_for_rvc: number;
+  };
+}
+
+export interface VoiceTakePresignRequest {
+  handle: string;
+  prompt_id: string;
+  kind: TakeKind;
+}
+
+export interface VoiceTakePresignResponse {
+  upload_url: string;
+  r2_key: string;
+  bucket: string;
+  content_type: string;
+  expires_s: number;
+}
+
+export interface VoiceTakeConfirmRequest {
+  handle: string;
+  prompt_id: string;
+  kind: TakeKind;
+  r2_key: string;
+  duration_s: number;
+  rms_db: number;
+  peak_db: number;
+  noise_floor_db: number;
+}
+
+export interface VoiceTakeConfirmResponse {
+  id: string;
+  prompt_id: string;
+  kind: TakeKind;
+  r2_key: string;
+  duration_s: number;
+  rms_db: number;
+  peak_db: number;
+  noise_floor_db: number;
+  accepted: boolean;
+  created_at: string | null;
+}
+
+export interface VoiceTrainResponse {
+  job_id: string;
+  version: number;
+  speech_duration_s: number;
+  singing_duration_s: number;
+  rvc_eligible: boolean;
+  recommended_speech_seconds: number;
+  recommendation: string | null;
+}
+
+export interface VoiceModelRecord {
+  id: string;
+  tier: 't1_ref' | 't2_piper' | 'rvc' | 'seed_vc_ref' | string;
+  provider: string;
+  version: number;
+  r2_key: string;
+  ref_id: string | null;
+  status: string | null;
+  metrics: Record<string, unknown>;
+  preview_url: string | null;
+  preview_urls: { a?: string; b?: string };
+  active: boolean;
+  created_at: string | null;
+}
+
+export interface VoiceModelsResponse {
+  handle: string;
+  active_voice_version: number;
+  models: VoiceModelRecord[];
+}
+
+export interface VoiceActivateResponse {
+  status: string;
+  model_id: string;
+  handle: string;
+  active_voice_version: number;
+}
+
+export interface AvatarUploadRequest {
+  handle: string;
+  content_type: 'image/jpeg' | 'image/png' | 'image/webp';
+  content_length?: number;
+}
+
+export interface AvatarUploadResponse {
+  photo_key: string;
+  upload_url: string;
+  expires_s: number;
+  max_bytes: number;
+}
+
+export interface AvatarBuildRequest {
+  handle: string;
+  photo_key: string;
+}
+
+export interface AvatarBuildResponse {
+  job_id: string;
+  avatar_id: string;
+  version: number;
+}
+
+export interface AvatarPublishResponse {
+  avatar_id: string;
+  handle: string;
+  version: number;
+  kind: 'splat' | 'glb' | string;
+  status: string;
+}
+
+function authHeaders(token?: string | null): HeadersInit {
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export function uploadBlobWithProgress(
+  uploadUrl: string,
+  blob: Blob,
+  contentType: string,
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', contentType);
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException('Upload aborted', 'AbortError'));
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.round((ev.loaded / ev.total) * 100));
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve();
+      } else {
+        reject(new Error(`Storage upload failed (HTTP ${xhr.status})`));
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('Network error while uploading to storage'));
+    };
+
+    xhr.send(blob);
+  });
+}
+
 export const api = {
   getPersona: (handle: string) =>
     request<Persona>(`/api/personas/${encodeURIComponent(handle)}`),
@@ -426,11 +618,16 @@ export const api = {
   getPublicMetrics: () =>
     request<PublicMetricsResponse>(`/api/metrics/public`),
 
-  updatePersona: (handle: string, updates: Record<string, unknown>) =>
+  updatePersona: (
+    handle: string,
+    updates: Record<string, unknown>,
+    token?: string | null
+  ) =>
     request<Record<string, unknown>>(
       `/api/personas/${encodeURIComponent(handle)}`,
       {
         method: 'PUT',
+        headers: authHeaders(token),
         body: JSON.stringify(updates),
       }
     ),
@@ -481,6 +678,109 @@ export const api = {
   avatars: {
     getPublic: (handle: string) =>
       request<AvatarMetadataResponse>(`/api/avatars/${encodeURIComponent(handle)}`),
+
+    createUpload: (req: AvatarUploadRequest, token: string) =>
+      request<AvatarUploadResponse>(`/api/avatars/uploads`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(req),
+      }),
+
+    build: (req: AvatarBuildRequest, token: string) =>
+      request<AvatarBuildResponse>(`/api/avatars/build`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(req),
+      }),
+
+    publish: (avatarId: string, token: string) =>
+      request<AvatarPublishResponse>(
+        `/api/avatars/${encodeURIComponent(avatarId)}/publish`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+        }
+      ),
+  },
+
+  voice: {
+    getScript: (token: string) =>
+      request<VoiceScriptResponse>(`/api/voice/script`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+
+    presignTake: (req: VoiceTakePresignRequest, token: string) =>
+      request<VoiceTakePresignResponse>(`/api/voice/takes/presign`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(req),
+      }),
+
+    confirmTake: (req: VoiceTakeConfirmRequest, token: string) =>
+      request<VoiceTakeConfirmResponse>(`/api/voice/takes/confirm`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(req),
+      }),
+
+    train: (handle: string, token: string) =>
+      request<VoiceTrainResponse>(`/api/voice/train`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify({ handle }),
+      }),
+
+    listModels: (handle: string, token: string) =>
+      request<VoiceModelsResponse>(`/api/voice/models/${encodeURIComponent(handle)}`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+
+    activateModel: (modelId: string, token: string) =>
+      request<VoiceActivateResponse>(
+        `/api/voice/activate/${encodeURIComponent(modelId)}`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+        }
+      ),
+  },
+
+  jobs: {
+    async streamEvents(
+      jobId: string,
+      onEvent: (ev: JobStreamEvent) => void,
+      signal: AbortSignal,
+      token?: string | null
+    ): Promise<void> {
+      const res = await fetch(
+        `${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/events`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'text/event-stream',
+            ...authHeaders(token),
+          },
+          signal,
+        }
+      );
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(text || `Job stream failed (HTTP ${res.status})`);
+      }
+      if (!res.body) {
+        throw new Error('Job stream response body is empty');
+      }
+
+      await consumeSseStream(res.body, (eventName, rawData) => {
+        const parsed = toJobStreamEvent(eventName, rawData);
+        if (parsed) {
+          onEvent(parsed);
+        }
+      });
+    },
   },
 
   songs: {
