@@ -1,16 +1,16 @@
 'use client';
-import React, { useState } from 'react';
-import { Camera, Check, RefreshCw, Sparkles } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Camera, CheckCircle2, RefreshCw, X } from 'lucide-react';
+import { ReticleFrame } from '@/components/ui/reticle-frame';
 
 export default function AvaturnCreator({ onAvatarExported }) {
   const [isOpen, setIsOpen] = useState(false);
   const [glbUrl, setGlbUrl] = useState('');
 
-  const avaturnSubdomain = process.env.NEXT_PUBLIC_AVATURN_SUBDOMAIN || "demo";
+  const avaturnSubdomain = process.env.NEXT_PUBLIC_AVATURN_SUBDOMAIN || 'demo';
   const iframeUrl = `https://${avaturnSubdomain}.avaturn.me/iframe`;
 
-  // Listen to postMessage events from Avaturn iframe
-  React.useEffect(() => {
+  useEffect(() => {
     const handleMessage = (event) => {
       if (event.data?.source === 'avaturn' && event.data?.eventName === 'v2.avatar.exported') {
         const exportedUrl = event.data.url;
@@ -29,55 +29,66 @@ export default function AvaturnCreator({ onAvatarExported }) {
   return (
     <div className="space-y-4">
       {!isOpen ? (
-        <div className="p-6 rounded-2xl plinth-card space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="space-y-1">
-              <h4 className="text-sm font-semibold text-white flex items-center gap-2">
-                <Camera className="w-4 h-4 text-amber-400" />
-                <span>Photorealistic 3D Avatar (Avaturn.me)</span>
+        <div className="caliper-panel p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1.5 max-w-xl">
+              <div className="caliper-label">FALLBACK MESH BUILDER</div>
+              <h4 className="text-sm font-semibold text-ink-primary flex items-center gap-2">
+                <Camera className="w-4 h-4 text-signal" />
+                <span>Avaturn GLB Avatar (52 ARKit Blendshapes)</span>
               </h4>
-              <p className="text-xs text-stone-400">
-                Generate a photorealistic 3D mesh with 52 Apple ARKit blendshapes from a single selfie.
+              <p className="text-xs text-ink-secondary leading-relaxed">
+                Generates a standard rigged GLB mesh used as automatic fallback when Gaussian splat
+                rendering is unavailable or disabled on low-end GPUs.
               </p>
             </div>
             <button
+              type="button"
               onClick={() => setIsOpen(true)}
-              className="px-4 py-2 rounded-full bg-amber-400 hover:bg-amber-300 text-black font-semibold text-xs transition-all shadow-[0_0_15px_rgba(212,175,55,0.3)] flex items-center gap-1.5"
+              className="caliper-btn-signal shrink-0"
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Launch Selfie Creator</span>
+              <Camera className="w-3.5 h-3.5" />
+              <span>{glbUrl ? 'Rebuild GLB Mesh' : 'Launch Mesh Builder'}</span>
             </button>
           </div>
 
           {glbUrl && (
-            <div className="p-3 rounded-xl bg-emerald-950/20 border border-emerald-500/30 text-xs text-emerald-300 flex items-center justify-between">
-              <span className="truncate max-w-md">✅ Avatar Ready: {glbUrl}</span>
-              <button 
+            <div className="p-3.5 rounded-control border border-state-live bg-[color-mix(in_srgb,var(--state-live)_10%,transparent)] text-xs text-state-live flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span className="font-mono truncate">GLB EXPORTED: {glbUrl}</span>
+              </div>
+              <button
+                type="button"
                 onClick={() => setIsOpen(true)}
-                className="text-amber-400 hover:underline flex items-center gap-1"
+                className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.06em] text-ink-primary hover:text-signal transition-colors"
               >
-                <RefreshCw className="w-3 h-3" /> Re-create
+                <RefreshCw className="w-3 h-3" /> Rebuild
               </button>
             </div>
           )}
         </div>
       ) : (
-        <div className="relative w-full h-[600px] rounded-2xl overflow-hidden plinth-card border-amber-500/30">
-          <div className="absolute top-3 right-3 z-10">
+        <ReticleFrame active className="overflow-hidden border border-strong bg-void rounded-card">
+          <div className="flex items-center justify-between border-b border-hairline bg-chassis px-4 py-2.5">
+            <span className="caliper-label">AVATURN / IFRAME SESSION</span>
             <button
+              type="button"
               onClick={() => setIsOpen(false)}
-              className="px-3 py-1.5 rounded-full bg-black/70 text-stone-300 hover:text-white text-xs border border-white/10"
+              className="inline-flex items-center gap-1.5 rounded-badge border border-strong bg-raised px-2.5 py-1 font-mono text-[11px] uppercase tracking-[0.06em] text-ink-secondary hover:text-ink-primary transition-colors"
             >
-              Cancel
+              <X className="w-3 h-3" /> Close
             </button>
           </div>
-          <iframe
-            src={iframeUrl}
-            className="w-full h-full border-0"
-            allow="camera *; microphone *"
-            title="Avaturn 3D Creator"
-          />
-        </div>
+          <div className="relative h-[600px] w-full bg-well">
+            <iframe
+              src={iframeUrl}
+              className="w-full h-full border-0"
+              allow="camera *; microphone *"
+              title="Avaturn 3D Mesh Builder"
+            />
+          </div>
+        </ReticleFrame>
       )}
     </div>
   );
