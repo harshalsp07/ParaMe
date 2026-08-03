@@ -1,30 +1,59 @@
 'use client';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Camera, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { ReticleFrame } from '@/components/ui/reticle-frame';
 
 export default function AvaturnCreator({ onAvatarExported }) {
   const [isOpen, setIsOpen] = useState(false);
   const [glbUrl, setGlbUrl] = useState('');
+  const iframeRef = useRef(null);
 
   const avaturnSubdomain = process.env.NEXT_PUBLIC_AVATURN_SUBDOMAIN || 'demo';
   const iframeUrl = `https://${avaturnSubdomain}.avaturn.me/iframe`;
 
   useEffect(() => {
+    let expectedOrigin;
+    try {
+      expectedOrigin = new URL(iframeUrl).origin;
+    } catch {
+      return undefined;
+    }
+
     const handleMessage = (event) => {
-      if (event.data?.source === 'avaturn' && event.data?.eventName === 'v2.avatar.exported') {
-        const exportedUrl = event.data.url;
-        setGlbUrl(exportedUrl);
-        setIsOpen(false);
-        if (onAvatarExported) {
-          onAvatarExported(exportedUrl);
-        }
+      if (event.origin !== expectedOrigin) {
+        return;
+      }
+      if (iframeRef.current?.contentWindow && event.source !== iframeRef.current.contentWindow) {
+        return;
+      }
+      if (event.data?.source !== 'avaturn' || event.data?.eventName !== 'v2.avatar.exported') {
+        return;
+      }
+      const exportedUrl = event.data?.url;
+      if (typeof exportedUrl !== 'string' || !exportedUrl.trim()) {
+        return;
+      }
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(exportedUrl);
+      } catch {
+        return;
+      }
+      if (parsedUrl.protocol !== 'https:') {
+        return;
+      }
+
+      const safeUrl = parsedUrl.toString();
+      setGlbUrl(safeUrl);
+      setIsOpen(false);
+      if (onAvatarExported) {
+        onAvatarExported(safeUrl);
       }
     };
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [onAvatarExported]);
+  }, [iframeUrl, onAvatarExported]);
 
   return (
     <div className="space-y-4">
@@ -82,6 +111,7 @@ export default function AvaturnCreator({ onAvatarExported }) {
           </div>
           <div className="relative h-[600px] w-full bg-well">
             <iframe
+              ref={iframeRef}
               src={iframeUrl}
               className="w-full h-full border-0"
               allow="camera *; microphone *"

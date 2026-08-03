@@ -26,6 +26,7 @@ import { VuRibbon } from '@/components/twin/VuRibbon';
 import type { ModeName } from '@/components/twin/TwinStage';
 import {
   api,
+  selectVoiceAbModels,
   uploadBlobWithProgress,
   type JobStreamEvent,
   type TakeKind,
@@ -169,6 +170,8 @@ export default function VoiceStudioPage() {
   const prevPendingUrlRef = useRef<string | null>(null);
   const prevRealClipUrlRef = useRef<string | null>(null);
   const noiseHistoryRef = useRef<number[]>([]);
+  const mountedRef = useRef(true);
+  const recordReqIdRef = useRef(0);
 
   useEffect(() => {
     if (!isLoaded || !user) return;
@@ -241,7 +244,10 @@ export default function VoiceStudioPage() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      recordReqIdRef.current += 1;
       cleanupAudioGraph();
       if (clipTimerRef.current) clearTimeout(clipTimerRef.current);
       sseAbortRef.current?.abort();
@@ -345,6 +351,7 @@ export default function VoiceStudioPage() {
     setRecorderError(null);
     setUploadMessage(null);
     setUploadPct(null);
+    const reqId = ++recordReqIdRef.current;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -355,6 +362,10 @@ export default function VoiceStudioPage() {
           autoGainControl: false,
         },
       });
+      if (!mountedRef.current || reqId !== recordReqIdRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -623,13 +634,8 @@ export default function VoiceStudioPage() {
     [getToken]
   );
 
-  // Pick newest T1 and T2 models for A/B player
-  const t1Model = useMemo(
-    () => models.find((m) => m.tier === 't1_ref' || m.tier === 'seed_vc_ref') ?? null,
-    [models]
-  );
-  const t2Model = useMemo(
-    () => models.find((m) => m.tier === 't2_piper') ?? null,
+  const { t1Model, t1Url, t2Model, t2Url } = useMemo(
+    () => selectVoiceAbModels(models),
     [models]
   );
 
@@ -1215,8 +1221,8 @@ export default function VoiceStudioPage() {
               <div className="space-y-2">
                 {([
                   { key: 'real', label: 'Real', sub: lastRealClipUrl ? 'Latest local WAV take' : 'Record a take to audition', url: lastRealClipUrl },
-                  { key: 't1', label: 'T1', sub: t1Model ? `v${t1Model.version} · ${t1Model.provider}` : 'Not trained yet', url: t1Model?.preview_urls?.a || t1Model?.preview_url || null },
-                  { key: 't2', label: 'T2', sub: t2Model ? `v${t2Model.version} · ${t2Model.provider}` : 'Not trained yet', url: t2Model?.preview_urls?.b || t2Model?.preview_urls?.a || t2Model?.preview_url || null },
+                  { key: 't1', label: 'T1', sub: t1Model ? `v${t1Model.version} · ${t1Model.provider}` : 'Not trained yet', url: t1Url },
+                  { key: 't2', label: 'T2', sub: t2Model ? (t2Url ? `v${t2Model.version} · ${t2Model.provider}` : `v${t2Model.version} · No preview audio`) : 'Not trained yet', url: t2Url },
                 ] as const).map((slot) => {
                   const isPlaying = playingChannel === slot.key;
                   return (

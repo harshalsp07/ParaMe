@@ -1,6 +1,7 @@
 'use client';
 import React, { useState, useRef, useEffect } from 'react';
 import Link from 'next/link';
+import { useAuth } from '@clerk/nextjs';
 import { Mic, Square, Upload, CheckCircle, AlertCircle, ArrowUpRight } from 'lucide-react';
 import { encodeMonoWav16, downsampleMono, analyzeTake } from '@/lib/twin/wav-encoder';
 
@@ -11,6 +12,7 @@ const TARGET_SAMPLE_RATE = 22050;
  * Use Voice Studio (`/dashboard/voice`) for guided teleprompter recording, R2 presigned uploads, and training.
  */
 export default function VoiceRecorder({ handle = 'harshal', onUploadSuccess }) {
+  const { getToken } = useAuth();
   const [isRecording, setIsRecording] = useState(false);
   const [duration, setDuration] = useState(0);
   const [audioBlob, setAudioBlob] = useState(null);
@@ -157,9 +159,18 @@ export default function VoiceRecorder({ handle = 'harshal', onUploadSuccess }) {
     formData.append('audio_file', audioBlob, 'calibration_sample.wav');
 
     try {
+      const token = await getToken();
+      if (!token) {
+        setUploadStatus({
+          success: false,
+          message: 'Sign in required to upload voice samples.',
+        });
+        return;
+      }
       const apiBase = process.env.NEXT_PUBLIC_API_URL || 'https://api.harshalsp.com';
       const res = await fetch(`${apiBase}/api/voice/upload`, {
         method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
 

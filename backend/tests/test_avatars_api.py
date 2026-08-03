@@ -197,6 +197,17 @@ class _FakeDB:
             self.avatars.append(row)
             return _FakeResult([SimpleNamespace(**row)])
 
+        if "FROM avatars" in sql and "ORDER BY version DESC" in sql:
+            matches = [
+                SimpleNamespace(**row)
+                for row in sorted(
+                    (r for r in self.avatars if r["persona_id"] == p["persona_id"]),
+                    key=lambda r: int(r["version"]),
+                    reverse=True,
+                )
+            ]
+            return _FakeResult(matches)
+
         if "FROM avatars" in sql and "WHERE id = :avatar_id" in sql:
             matches = [
                 SimpleNamespace(**row)
@@ -1372,3 +1383,97 @@ async def test_build_locks_persona_for_update_and_maps_integrity_error_to_409(cl
     )
     insert_idx = next(i for i, (sql, _params) in enumerate(db.executed) if "INSERT INTO avatars" in sql)
     assert lock_idx < max_idx < insert_idx
+
+
+@pytest.mark.asyncio
+async def test_list_avatar_versions_owner_only_and_resolves_unpublished_urls(clerk_auth_env):
+    from services.jobs import JobManager
+
+    v1_id = uuid.uuid4()
+    v2_id = uuid.uuid4()
+    v3_id = uuid.uuid4()
+    persona = _persona_row(
+        handle="alice",
+        clerk_user_id="user_owner_1",
+        active_avatar_id=v1_id,
+    )
+    db = _FakeDB(
+        personas=[persona],
+        avatars=[
+            {
+                "id": v1_id,
+                "persona_id": persona["id"],
+                "kind": "splat",
+                "r2_key": "avatars/alice/v1/head.zip",
+                "iris_key": "avatars/alice/v1/iris_occlusion.json",
+                "preview_key": "avatars/alice/v1/preview.webp",
+                "version": 1,
+                "status": "ready",
+                "metrics": {"n_splats": 10000},
+                "created_at": datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc),
+            },
+            {
+                "id": v2_id,
+                "persona_id": persona["id"],
+                "kind": "splat",
+                "r2_key": "avatars/alice/v2/head.zip",
+                "iris_key": "avatars/alice/v2/iris_occlusion.json",
+                "preview_key": "avatars/alice/v2/preview.webp",
+                "version": 2,
+                "status": "ready",
+                "metrics": {"n_splats": 12000},
+                "created_at": datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc),
+            },
+            {
+                "id": v3_id,
+                "persona_id": persona["id"],
+                "kind": "splat",
+                "r2_key": "avatars/alice/v3/head.zip",
+                "iris_key": None,
+                "preview_key": None,
+                "version": 3,
+                "status": "building",
+                "metrics": {},
+                "created_at": datetime(2026, 12, 20, 11, 0, tzinfo=timezone.utc),
+            },
+        ],
+    )
+    storage = _FakeStorage()
+    app = _build_app(db, storage, JobManager())
+    owner_headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_owner_1')}"}
+    other_headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_intruder_2')}"}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/api/avatars/alice/versions")).status_code == 401
+        assert (
+            await client.get("/api/avatars/alice/versions", headers=other_headers)
+        ).status_code == 403
+        resp = await client.get("/api/avatars/alice/versions", headers=owner_headers)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["handle"] == "alice"
+    assert body["active_avatar_id"] == str(v1_id)
+    assert body["fallback_glb_url"] == persona["avatar_glb_url"]
+
+    versions = body["versions"]
+    assert [v["version"] for v in versions] == [3, 2, 1]
+
+    # Building version does not expose unbuilt URLs
+    assert versions[0]["id"] == str(v3_id)
+    assert versions[0]["status"] == "building"
+    assert versions[0]["url"] is None
+    assert versions[0]["is_active"] is False
+
+    # Unpublished ready v2 resolves URLs immediately for owner preview
+    assert versions[1]["id"] == str(v2_id)
+    assert versions[1]["status"] == "ready"
+    assert versions[1]["is_active"] is False
+    assert versions[1]["url"] == f"{PUBLIC_DOMAIN}/avatars/alice/v2/head.zip"
+    assert versions[1]["iris_url"] == f"{PUBLIC_DOMAIN}/avatars/alice/v2/iris_occlusion.json"
+    assert versions[1]["preview_url"] == f"{PUBLIC_DOMAIN}/avatars/alice/v2/preview.webp"
+
+    # Active v1 marked active
+    assert versions[2]["id"] == str(v1_id)
+    assert versions[2]["is_active"] is True
+    assert versions[2]["url"] == f"{PUBLIC_DOMAIN}/avatars/alice/v1/head.zip"

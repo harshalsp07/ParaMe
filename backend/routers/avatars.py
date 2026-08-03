@@ -365,6 +365,66 @@ async def publish_avatar(
     }
 
 
+@router.get("/{handle}/versions")
+async def list_avatar_versions(
+    handle: str,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+    storage: R2Storage = Depends(get_storage),
+):
+    """Return all avatar versions for the authenticated persona owner with resolved public URLs."""
+    try:
+        clean_handle = _validate_handle(handle)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    persona = await require_persona_owner(db, clean_handle, user)
+    active_avatar_id = getattr(persona, "active_avatar_id", None)
+    active_id_str = str(active_avatar_id) if active_avatar_id is not None else None
+
+    result = await db.execute(
+        text(
+            """
+            SELECT id, kind, r2_key, iris_key, preview_key, version, status, metrics, created_at
+            FROM avatars
+            WHERE persona_id = :persona_id
+            ORDER BY version DESC
+            """
+        ),
+        {"persona_id": persona.id},
+    )
+    rows = result.fetchall()
+
+    versions: list[dict[str, Any]] = []
+    for row in rows:
+        row_id = str(row.id)
+        is_ready = row.status == "ready"
+        raw_metrics = getattr(row, "metrics", None)
+        metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
+        created_at = getattr(row, "created_at", None)
+        versions.append(
+            {
+                "id": row_id,
+                "version": int(row.version),
+                "kind": str(row.kind),
+                "status": str(row.status),
+                "is_active": active_id_str is not None and row_id == active_id_str,
+                "url": _safe_public_url(storage, row.r2_key) if is_ready else None,
+                "iris_url": _safe_public_url(storage, row.iris_key) if is_ready else None,
+                "preview_url": _safe_public_url(storage, row.preview_key) if is_ready else None,
+                "metrics": metrics,
+                "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else None,
+            }
+        )
+
+    return {
+        "handle": clean_handle,
+        "active_avatar_id": active_id_str,
+        "fallback_glb_url": getattr(persona, "avatar_glb_url", None),
+        "versions": versions,
+    }
+
+
 @router.get("/{handle}")
 async def get_public_avatar(
     handle: str,

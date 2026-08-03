@@ -551,6 +551,47 @@ export interface AvatarPublishResponse {
   status: string;
 }
 
+export interface AvatarVersionItem {
+  id: string;
+  version: number;
+  kind: 'splat' | 'glb';
+  status: 'queued' | 'building' | 'ready' | 'failed' | string;
+  is_active: boolean;
+  url: string | null;
+  iris_url: string | null;
+  preview_url: string | null;
+  metrics: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface AvatarVersionsResponse {
+  handle: string;
+  active_avatar_id: string | null;
+  fallback_glb_url: string | null;
+  versions: AvatarVersionItem[];
+}
+
+export function selectVoiceAbModels(models: VoiceModelRecord[]): {
+  t1Model: VoiceModelRecord | null;
+  t1Url: string | null;
+  t2Model: VoiceModelRecord | null;
+  t2Url: string | null;
+} {
+  // Backend sorts ORDER BY version DESC, tier ASC, where 'seed_vc_ref' < 't1_ref'.
+  // Always prefer spoken t1_ref over singing seed_vc_ref for A/B speech comparison.
+  const t1Model =
+    models.find((m) => m.tier === 't1_ref') ??
+    models.find((m) => m.tier === 'seed_vc_ref') ??
+    null;
+  const t1Url = t1Model?.preview_urls?.a || t1Model?.preview_url || null;
+
+  // Never fall back to t2Model.preview_url because it presigns model.onnx (non-playable binary).
+  const t2Model = models.find((m) => m.tier === 't2_piper') ?? null;
+  const t2Url = t2Model?.preview_urls?.b || t2Model?.preview_urls?.a || null;
+
+  return { t1Model, t1Url, t2Model, t2Url };
+}
+
 function authHeaders(token?: string | null): HeadersInit {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
@@ -678,6 +719,12 @@ export const api = {
   avatars: {
     getPublic: (handle: string) =>
       request<AvatarMetadataResponse>(`/api/avatars/${encodeURIComponent(handle)}`),
+
+    versions: (handle: string, token: string) =>
+      request<AvatarVersionsResponse>(`/api/avatars/${encodeURIComponent(handle)}/versions`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
 
     createUpload: (req: AvatarUploadRequest, token: string) =>
       request<AvatarUploadResponse>(`/api/avatars/uploads`, {

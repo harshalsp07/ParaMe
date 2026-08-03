@@ -24,7 +24,7 @@ import AvaturnCreator from '@/components/AvaturnCreator';
 import {
   api,
   uploadBlobWithProgress,
-  type AvatarMetadataResponse,
+  type AvatarVersionItem,
   type JobStreamEvent,
 } from '@/lib/api';
 import {
@@ -65,50 +65,6 @@ interface ExpressionState {
   browUp: number;
 }
 
-interface LocalAvatarVersion {
-  id: string;
-  version: number;
-  kind: 'splat' | 'glb';
-  url: string | null;
-  irisUrl: string | null;
-  previewUrl: string | null;
-  status: 'ready' | 'building' | 'failed';
-  createdAt: string;
-}
-
-function versionsStorageKey(handle: string): string {
-  return `parame.avatars.versions.${handle.toLowerCase()}`;
-}
-
-function loadLocalVersions(handle: string): LocalAvatarVersion[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage.getItem(versionsStorageKey(handle));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as LocalAvatarVersion[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalVersions(handle: string, versions: LocalAvatarVersion[]): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(versionsStorageKey(handle), JSON.stringify(versions));
-  } catch {
-    // Ignore storage quota issues
-  }
-}
-
-function upsertVersion(
-  list: LocalAvatarVersion[],
-  entry: LocalAvatarVersion
-): LocalAvatarVersion[] {
-  const without = list.filter((v) => v.id !== entry.id);
-  return [entry, ...without].sort((a, b) => b.version - a.version);
-}
-
 export default function FaceStudioPage() {
   const { user, isLoaded } = useUser();
   const { getToken } = useAuth();
@@ -136,9 +92,11 @@ export default function FaceStudioPage() {
   const [buildError, setBuildError] = useState<string | null>(null);
   const [building, setBuilding] = useState(false);
 
-  // Avatar metadata & versions
-  const [avatarMeta, setAvatarMeta] = useState<AvatarMetadataResponse | null>(null);
-  const [versions, setVersions] = useState<LocalAvatarVersion[]>([]);
+  // Avatar metadata & server-backed versions
+  const [activeAvatarId, setActiveAvatarId] = useState<string | null>(null);
+  const [fallbackGlbFromApi, setFallbackGlbFromApi] = useState<string | null>(null);
+  const [versions, setVersions] = useState<AvatarVersionItem[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [publishNotice, setPublishNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -161,6 +119,11 @@ export default function FaceStudioPage() {
   const sseAbortRef = useRef<AbortController | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const prevPhotoUrlRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const activeTabRef = useRef<'lam' | 'avaturn'>('lam');
+  const cameraReqIdRef = useRef(0);
+  const fileReqIdRef = useRef(0);
+  activeTabRef.current = activeTab;
 
   // Stable AnimatorHandle wrapper applying manual slider overrides onto out60
   const previewAnimator = useMemo<AnimatorHandle>(() => {
@@ -221,40 +184,43 @@ export default function FaceStudioPage() {
     setHandleInput((prev) => prev || defaultHandle);
   }, [isLoaded, user]);
 
-  const loadAvatarState = useCallback(async (targetHandle: string) => {
-    if (!targetHandle) return;
-    const stored = loadLocalVersions(targetHandle);
-    const res = await api.avatars.getPublic(targetHandle);
-    if (res.data) {
-      setAvatarMeta(res.data);
-      let next = stored;
-      if (res.data.active) {
-        next = upsertVersion(stored, {
-          id: res.data.active.id,
-          version: res.data.active.version,
-          kind: res.data.active.kind,
-          url: res.data.active.url,
-          irisUrl: res.data.active.iris_url,
-          previewUrl: res.data.active.preview_url,
-          status: 'ready',
-          createdAt: new Date().toISOString(),
+  const loadAvatarState = useCallback(
+    async (targetHandle: string, preferredVersionId?: string) => {
+      if (!targetHandle || !user) return;
+      const token = await getToken();
+      if (!token || !mountedRef.current) return;
+
+      setVersionsLoading(true);
+      const res = await api.avatars.versions(targetHandle, token);
+      if (!mountedRef.current) return;
+      setVersionsLoading(false);
+
+      if (res.data) {
+        setActiveAvatarId(res.data.active_avatar_id);
+        setFallbackGlbFromApi(res.data.fallback_glb_url);
+        setVersions(res.data.versions);
+        setSelectedVersionId((prev) => {
+          if (preferredVersionId && res.data!.versions.some((v) => v.id === preferredVersionId)) {
+            return preferredVersionId;
+          }
+          if (prev && res.data!.versions.some((v) => v.id === prev)) {
+            return prev;
+          }
+          return res.data!.active_avatar_id ?? res.data!.versions[0]?.id ?? null;
         });
-        saveLocalVersions(targetHandle, next);
       }
-      setVersions(next);
-      setSelectedVersionId((prev) => prev ?? res.data?.active?.id ?? next[0]?.id ?? null);
-    } else {
-      setVersions(stored);
-    }
-  }, []);
+    },
+    [user, getToken]
+  );
 
   useEffect(() => {
-    if (handle) {
+    if (isLoaded && user && handle) {
       void loadAvatarState(handle);
     }
-  }, [handle, loadAvatarState]);
+  }, [isLoaded, user, handle, loadAvatarState]);
 
   const stopCamera = useCallback(() => {
+    cameraReqIdRef.current += 1;
     if (qaTimerRef.current) {
       clearInterval(qaTimerRef.current);
       qaTimerRef.current = null;
@@ -270,7 +236,10 @@ export default function FaceStudioPage() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      fileReqIdRef.current += 1;
       stopCamera();
       sseAbortRef.current?.abort();
       uploadAbortRef.current?.abort();
@@ -284,11 +253,14 @@ export default function FaceStudioPage() {
     setQaError(null);
     setQaResult(null);
     setPhotoBlob(null);
+    fileReqIdRef.current += 1;
     if (prevPhotoUrlRef.current) {
       URL.revokeObjectURL(prevPhotoUrlRef.current);
       prevPhotoUrlRef.current = null;
     }
     setPhotoPreviewUrl(null);
+    const reqId = ++cameraReqIdRef.current;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
@@ -298,10 +270,18 @@ export default function FaceStudioPage() {
         },
         audio: false,
       });
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current || activeTabRef.current !== 'lam') {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
+      }
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current || activeTabRef.current !== 'lam') {
+        stopCamera();
+        return;
       }
       setCameraActive(true);
 
@@ -311,10 +291,12 @@ export default function FaceStudioPage() {
         qaInFlightRef.current = true;
         void analyzeVideoFrame(video, performance.now())
           .then((res) => {
+            if (!mountedRef.current || reqId !== cameraReqIdRef.current) return;
             setQaResult(res);
             setQaError(null);
           })
           .catch((err) => {
+            if (!mountedRef.current || reqId !== cameraReqIdRef.current) return;
             setQaError(err instanceof Error ? err.message : 'Face QA model failed to load.');
           })
           .finally(() => {
@@ -322,6 +304,7 @@ export default function FaceStudioPage() {
           });
       }, 280);
     } catch (err) {
+      if (!mountedRef.current || reqId !== cameraReqIdRef.current) return;
       stopCamera();
       setCameraError(
         err instanceof Error
@@ -356,15 +339,20 @@ export default function FaceStudioPage() {
     setPhotoMime('image/jpeg');
     setPhotoPreviewUrl(url);
 
+    const reqId = ++fileReqIdRef.current;
     setQaBusy(true);
     setQaError(null);
     try {
       const res = await analyzeFaceImage(canvas);
+      if (!mountedRef.current || reqId !== fileReqIdRef.current) return;
       setQaResult(res);
     } catch (err) {
+      if (!mountedRef.current || reqId !== fileReqIdRef.current) return;
       setQaError(err instanceof Error ? err.message : 'Failed to evaluate captured photo.');
     } finally {
-      setQaBusy(false);
+      if (mountedRef.current && reqId === fileReqIdRef.current) {
+        setQaBusy(false);
+      }
     }
   }, [stopCamera]);
 
@@ -385,6 +373,7 @@ export default function FaceStudioPage() {
         return;
       }
 
+      const reqId = ++fileReqIdRef.current;
       if (prevPhotoUrlRef.current) URL.revokeObjectURL(prevPhotoUrlRef.current);
       const url = URL.createObjectURL(file);
       prevPhotoUrlRef.current = url;
@@ -402,18 +391,28 @@ export default function FaceStudioPage() {
           img.onload = () => resolve();
           img.onerror = () => reject(new Error('Could not decode image file.'));
         });
+        if (!mountedRef.current || reqId !== fileReqIdRef.current) {
+          return;
+        }
         const res = await analyzeFaceImage(img);
+        if (!mountedRef.current || reqId !== fileReqIdRef.current) {
+          return;
+        }
         setQaResult(res);
       } catch (err) {
+        if (!mountedRef.current || reqId !== fileReqIdRef.current) return;
         setQaError(err instanceof Error ? err.message : 'Face QA failed on this image.');
       } finally {
-        setQaBusy(false);
+        if (mountedRef.current && reqId === fileReqIdRef.current) {
+          setQaBusy(false);
+        }
       }
     },
     [stopCamera]
   );
 
   const resetPhoto = useCallback(() => {
+    fileReqIdRef.current += 1;
     if (prevPhotoUrlRef.current) {
       URL.revokeObjectURL(prevPhotoUrlRef.current);
       prevPhotoUrlRef.current = null;
@@ -422,6 +421,7 @@ export default function FaceStudioPage() {
     setPhotoPreviewUrl(null);
     setQaResult(null);
     setQaError(null);
+    setQaBusy(false);
     setUploadPct(null);
     setBuildError(null);
   }, []);
@@ -479,24 +479,9 @@ export default function FaceStudioPage() {
         throw new Error(buildRes.error || 'Avatar build failed to start.');
       }
 
-      const { job_id: jobId, avatar_id: avatarId, version } = buildRes.data;
+      const { job_id: jobId, avatar_id: avatarId } = buildRes.data;
       setBuildJobId(jobId);
-
-      const pendingEntry: LocalAvatarVersion = {
-        id: avatarId,
-        version,
-        kind: 'splat',
-        url: null,
-        irisUrl: null,
-        previewUrl: null,
-        status: 'building',
-        createdAt: new Date().toISOString(),
-      };
-      setVersions((prev) => {
-        const next = upsertVersion(prev, pendingEntry);
-        saveLocalVersions(handle, next);
-        return next;
-      });
+      void loadAvatarState(handle, avatarId);
 
       sseAbortRef.current?.abort();
       const sseAc = new AbortController();
@@ -513,38 +498,11 @@ export default function FaceStudioPage() {
           } else if (ev.type === 'done') {
             setBuildStage('completed');
             setBuildProgress(100);
-            const result = ev.result ?? {};
-            const kind = result.kind === 'glb' ? 'glb' : 'splat';
-            const updatedEntry: LocalAvatarVersion = {
-              id: avatarId,
-              version,
-              kind,
-              url:
-                typeof result.url === 'string'
-                  ? result.url
-                  : typeof result.r2_url === 'string'
-                    ? result.r2_url
-                    : null,
-              irisUrl: typeof result.iris_url === 'string' ? result.iris_url : null,
-              previewUrl: typeof result.preview_url === 'string' ? result.preview_url : null,
-              status: 'ready',
-              createdAt: new Date().toISOString(),
-            };
-            setVersions((prev) => {
-              const next = upsertVersion(prev, updatedEntry);
-              saveLocalVersions(handle, next);
-              return next;
-            });
-            setSelectedVersionId(avatarId);
-            void loadAvatarState(handle);
+            void loadAvatarState(handle, avatarId);
           } else if (ev.type === 'error') {
             setBuildStage('failed');
             setBuildError(ev.error);
-            setVersions((prev) => {
-              const next = upsertVersion(prev, { ...pendingEntry, status: 'failed' });
-              saveLocalVersions(handle, next);
-              return next;
-            });
+            void loadAvatarState(handle);
           }
         },
         sseAc.signal,
@@ -596,33 +554,34 @@ export default function FaceStudioPage() {
     [handle, getToken, loadAvatarState]
   );
 
+  const activeVersion = versions.find((v) => v.id === activeAvatarId) ?? null;
   const selectedVersion = versions.find((v) => v.id === selectedVersionId) ?? null;
-  const fallbackGlbUrl = avatarMeta?.fallback_glb_url || DEFAULT_FALLBACK_GLB;
+  const fallbackGlbUrl = fallbackGlbFromApi || DEFAULT_FALLBACK_GLB;
 
   const previewAsset: AvatarAsset = useMemo(() => {
     if (selectedVersion?.url) {
       return {
         kind: selectedVersion.kind,
         url: selectedVersion.url,
-        ...(selectedVersion.irisUrl ? { irisUrl: selectedVersion.irisUrl } : {}),
-        ...(selectedVersion.previewUrl ? { previewUrl: selectedVersion.previewUrl } : {}),
+        ...(selectedVersion.iris_url ? { irisUrl: selectedVersion.iris_url } : {}),
+        ...(selectedVersion.preview_url ? { previewUrl: selectedVersion.preview_url } : {}),
       };
     }
-    if (avatarMeta?.active?.url) {
+    if (activeVersion?.url) {
       return {
-        kind: avatarMeta.active.kind,
-        url: avatarMeta.active.url,
-        ...(avatarMeta.active.iris_url ? { irisUrl: avatarMeta.active.iris_url } : {}),
-        ...(avatarMeta.active.preview_url ? { previewUrl: avatarMeta.active.preview_url } : {}),
+        kind: activeVersion.kind,
+        url: activeVersion.url,
+        ...(activeVersion.iris_url ? { irisUrl: activeVersion.iris_url } : {}),
+        ...(activeVersion.preview_url ? { previewUrl: activeVersion.preview_url } : {}),
       };
     }
     return {
       kind: 'glb',
       url: fallbackGlbUrl,
     };
-  }, [selectedVersion, avatarMeta, fallbackGlbUrl]);
+  }, [selectedVersion, activeVersion, fallbackGlbUrl]);
 
-  const sixChecks = qaResult
+  const qaChecks = qaResult
     ? [
         {
           key: 'singleFace',
@@ -663,11 +622,20 @@ export default function FaceStudioPage() {
             qaResult.checks.exposure >= FACE_QA_THRESHOLDS.minExposure &&
             qaResult.checks.exposure <= FACE_QA_THRESHOLDS.maxExposure,
         },
+        {
+          key: 'eyeOpenness',
+          label: 'Eyes Open (>= 45%)',
+          value: `${Math.round(qaResult.checks.eyeOpenness * 100)}%`,
+          pass:
+            qaResult.checks.singleFace &&
+            qaResult.checks.eyeOpenness >= FACE_QA_THRESHOLDS.minEyeOpenness,
+        },
       ]
     : [];
 
-  const allSixPass = sixChecks.length === 6 && sixChecks.every((c) => c.pass);
-  const reticleStroke = allSixPass
+  const passCount = qaChecks.filter((c) => c.pass).length;
+  const allQaPass = Boolean(qaResult?.ok);
+  const reticleStroke = allQaPass
     ? '#78C864'
     : qaResult
       ? '#F0B429'
@@ -787,7 +755,7 @@ export default function FaceStudioPage() {
           <div className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
             LIVE VERSION:{' '}
             <span className="text-ink-primary">
-              {avatarMeta?.active ? `v${avatarMeta.active.version} (${avatarMeta.active.kind})` : 'FALLBACK GLB'}
+              {activeVersion ? `v${activeVersion.version} (${activeVersion.kind})` : 'FALLBACK GLB'}
             </span>
           </div>
         </div>
@@ -851,19 +819,30 @@ export default function FaceStudioPage() {
                   </button>
                 </div>
 
-                {allSixPass && (
-                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-[#78C864]">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> 6/6 QA PASS
+                {qaResult && (
+                  <span
+                    className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em]"
+                    style={{ color: allQaPass ? '#78C864' : '#F0B429' }}
+                  >
+                    {allQaPass ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" /> {qaChecks.length}/{qaChecks.length} QA PASS
+                      </>
+                    ) : (
+                      <>
+                        <AlertTriangle className="w-3.5 h-3.5" /> {passCount}/{qaChecks.length} QA
+                      </>
+                    )}
                   </span>
                 )}
               </div>
 
               {/* Viewfinder / Reticle */}
               <ReticleFrame
-                active={allSixPass || cameraActive}
+                active={allQaPass || cameraActive}
                 className="overflow-hidden border bg-void transition-colors duration-150"
                 style={{
-                  borderColor: allSixPass ? '#78C864' : 'var(--border-hairline)',
+                  borderColor: allQaPass ? '#78C864' : 'var(--border-hairline)',
                 }}
               >
                 <div className="relative aspect-[4/5] w-full bg-well caliper-dot-grid flex items-center justify-center overflow-hidden">
@@ -902,8 +881,8 @@ export default function FaceStudioPage() {
                         ry="148"
                         fill="none"
                         stroke={reticleStroke}
-                        strokeWidth={allSixPass ? '3' : '2'}
-                        strokeDasharray={allSixPass ? undefined : '8 6'}
+                        strokeWidth={allQaPass ? '3' : '2'}
+                        strokeDasharray={allQaPass ? undefined : '8 6'}
                       />
                       <line x1="200" y1="70" x2="200" y2="87" stroke={reticleStroke} strokeWidth="2" />
                       <line x1="200" y1="383" x2="200" y2="400" stroke={reticleStroke} strokeWidth="2" />
@@ -1019,8 +998,8 @@ export default function FaceStudioPage() {
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px]">
-                    {sixChecks.map((check) => (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                    {qaChecks.map((check) => (
                       <div
                         key={check.key}
                         className="rounded-badge border px-2.5 py-2 bg-well"
@@ -1037,20 +1016,6 @@ export default function FaceStudioPage() {
                         </div>
                       </div>
                     ))}
-                  </div>
-
-                  <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
-                    <span>Eye Openness</span>
-                    <span
-                      style={{
-                        color:
-                          qaResult.checks.eyeOpenness >= FACE_QA_THRESHOLDS.minEyeOpenness
-                            ? '#78C864'
-                            : '#F0B429',
-                      }}
-                    >
-                      {Math.round(qaResult.checks.eyeOpenness * 100)}%
-                    </span>
                   </div>
 
                   {qaResult.warnings.length > 0 && (
@@ -1138,8 +1103,8 @@ export default function FaceStudioPage() {
                     <h2 className="text-sm font-semibold mt-0.5">
                       {selectedVersion
                         ? `Version v${selectedVersion.version} (${selectedVersion.kind})`
-                        : avatarMeta?.active
-                          ? `Live v${avatarMeta.active.version} (${avatarMeta.active.kind})`
+                        : activeVersion
+                          ? `Live v${activeVersion.version} (${activeVersion.kind})`
                           : 'Fallback GLB Preview'}
                     </h2>
                   </div>
@@ -1213,18 +1178,22 @@ export default function FaceStudioPage() {
                     </h2>
                   </div>
                   <span className="font-mono text-[11px] text-ink-muted">
-                    {avatarMeta?.versions_count ?? versions.length} TOTAL
+                    {versions.length} TOTAL
                   </span>
                 </div>
 
-                {versions.length === 0 ? (
+                {versionsLoading ? (
+                  <div className="flex items-center gap-2 text-xs font-mono text-ink-muted py-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading versions…
+                  </div>
+                ) : versions.length === 0 ? (
                   <div className="rounded-control border border-hairline bg-well p-3.5 text-xs text-ink-muted">
-                    No published or built LAM versions recorded in this browser yet. Build a head from a QA-passing photo to publish v1.
+                    No built LAM versions yet for @{handle}. Build a head from a QA-passing photo to publish v1.
                   </div>
                 ) : (
                   <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
                     {versions.map((v) => {
-                      const isLive = avatarMeta?.active?.id === v.id;
+                      const isLive = v.is_active || activeAvatarId === v.id;
                       const isSelected = selectedVersionId === v.id;
                       return (
                         <div
@@ -1268,7 +1237,7 @@ export default function FaceStudioPage() {
                             ) : (
                               <>
                                 <Rocket className="w-3 h-3" />
-                                {avatarMeta?.active && v.version < avatarMeta.active.version
+                                {activeVersion && v.version < activeVersion.version
                                   ? 'Rollback'
                                   : 'Publish'}
                               </>
@@ -1279,11 +1248,6 @@ export default function FaceStudioPage() {
                     })}
                   </div>
                 )}
-
-                <p className="text-[11px] font-mono text-ink-muted">
-                  Note: Server returns the active version and total count (`GET /api/avatars/{'{handle}'}`);
-                  versions built in this browser are cached locally for one-click rollback.
-                </p>
               </div>
             </aside>
           </div>
