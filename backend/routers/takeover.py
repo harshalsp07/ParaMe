@@ -1,0 +1,307 @@
+"""Owner-authenticated live takeover API (history, reply, LiveKit token, release)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import uuid
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from livekit import api as lk_api
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from db.session import get_db
+from routers.livekit_token import _resolve_livekit_config
+from services.auth import ClerkUser, require_clerk_user
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/takeover", tags=["Human Takeover"])
+
+
+class TakeoverMessageRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+
+
+async def _load_owned_session(
+    db: AsyncSession,
+    session_id: str,
+    user: ClerkUser,
+) -> Any:
+    res = await db.execute(
+        text(
+            """
+            SELECT t.session_id, t.persona_id, t.channel, t.is_active,
+                   t.triggered_by, t.created_at, t.updated_at,
+                   p.handle AS persona_handle, p.display_name, p.clerk_user_id
+            FROM takeover_sessions t
+            JOIN personas p ON p.id = t.persona_id
+            WHERE t.session_id = :session_id
+            LIMIT 1
+            """
+        ),
+        {"session_id": session_id},
+    )
+    row = res.fetchone()
+
+    if not row:
+        fallback_res = await db.execute(
+            text(
+                """
+                SELECT c.session_id, c.persona_id, c.channel, false AS is_active,
+                       NULL AS triggered_by, c.created_at, c.created_at AS updated_at,
+                       p.handle AS persona_handle, p.display_name, p.clerk_user_id
+                FROM conversation_logs c
+                JOIN personas p ON p.id = c.persona_id
+                WHERE c.session_id = :session_id
+                ORDER BY c.created_at DESC
+                LIMIT 1
+                """
+            ),
+            {"session_id": session_id},
+        )
+        row = fallback_res.fetchone()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Takeover session not found")
+
+    if not row.clerk_user_id or row.clerk_user_id != user.sub:
+        raise HTTPException(status_code=403, detail="Not authorized for this takeover session")
+
+    return row
+
+
+def _iso(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+async def _dispatch_channel_reply(channel: str, session_id: str, message_text: str) -> bool:
+    norm = (channel or "web").strip().lower()
+    if norm == "web":
+        return True
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            if norm == "telegram":
+                token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+                if not token:
+                    return False
+                chat_id: int | str = int(session_id) if session_id.lstrip("-").isdigit() else session_id
+                resp = await client.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={"chat_id": chat_id, "text": message_text},
+                )
+                return resp.status_code < 400
+
+            if norm == "whatsapp":
+                token = os.environ.get("WHATSAPP_API_TOKEN", "").strip()
+                phone_id = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+                if not (token and phone_id):
+                    return False
+                resp = await client.post(
+                    f"https://graph.facebook.com/v18.0/{phone_id}/messages",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "messaging_product": "whatsapp",
+                        "to": session_id,
+                        "type": "text",
+                        "text": {"body": message_text},
+                    },
+                )
+                return resp.status_code < 400
+
+            if norm == "discord":
+                token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+                if not token:
+                    return False
+                resp = await client.post(
+                    f"https://discord.com/api/v10/channels/{session_id}/messages",
+                    headers={
+                        "Authorization": f"Bot {token}",
+                        "Content-Type": "application/json",
+                    },
+                    json={"content": message_text},
+                )
+                return resp.status_code < 400
+    except httpx.HTTPError as exc:
+        logger.warning("Takeover dispatch failed channel=%s: %s", norm, type(exc).__name__)
+        return False
+
+    return False
+
+
+@router.get("/{session_id}")
+async def get_takeover_session(
+    session_id: str,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return takeover session metadata and ordered conversation history."""
+    session = await _load_owned_session(db, session_id, user)
+    msg_res = await db.execute(
+        text(
+            """
+            SELECT id, sender_type, message_text, channel, is_audio, audio_url, created_at
+            FROM conversation_logs
+            WHERE session_id = :session_id
+            ORDER BY created_at ASC
+            """
+        ),
+        {"session_id": session_id},
+    )
+    messages = [
+        {
+            "id": str(r.id),
+            "sender_type": r.sender_type,
+            "message_text": r.message_text,
+            "channel": r.channel,
+            "is_audio": bool(getattr(r, "is_audio", False)),
+            "audio_url": getattr(r, "audio_url", None),
+            "created_at": _iso(r.created_at),
+        }
+        for r in msg_res.fetchall()
+    ]
+    return {
+        "session_id": session.session_id,
+        "persona_id": str(session.persona_id),
+        "persona_handle": session.persona_handle,
+        "display_name": session.display_name,
+        "channel": session.channel,
+        "is_active": bool(session.is_active),
+        "triggered_by": getattr(session, "triggered_by", None),
+        "created_at": _iso(getattr(session, "created_at", None)),
+        "updated_at": _iso(getattr(session, "updated_at", None)),
+        "messages": messages,
+    }
+
+
+@router.post("/{session_id}/token")
+async def mint_owner_takeover_token(
+    session_id: str,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Mint an owner LiveKit JWT to join the visitor's room without dispatching AI."""
+    session = await _load_owned_session(db, session_id, user)
+    api_key, api_secret, livekit_url, mode, _agent_name = _resolve_livekit_config()
+    owner_identity = f"owner_{session.persona_handle}_{uuid.uuid4().hex[:6]}"
+
+    token = (
+        lk_api.AccessToken(api_key, api_secret)
+        .with_identity(owner_identity)
+        .with_name(session.display_name)
+        .with_metadata(str(session.persona_id))
+        .with_grants(
+            lk_api.VideoGrants(
+                room_join=True,
+                room=session_id,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+            )
+        )
+        .to_jwt()
+    )
+    return {
+        "token": token,
+        "room_name": session_id,
+        "session_id": session_id,
+        "livekit_url": livekit_url,
+        "livekit_mode": mode,
+        "display_name": session.display_name,
+    }
+
+
+@router.post("/{session_id}/message")
+async def send_takeover_message(
+    session_id: str,
+    payload: TakeoverMessageRequest,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Log a human takeover reply and deliver it to the session's active channel."""
+    session = await _load_owned_session(db, session_id, user)
+    clean_text = payload.text.strip()
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="text must be non-empty")
+
+    await db.execute(
+        text(
+            """
+            INSERT INTO takeover_sessions (session_id, persona_id, channel, is_active, triggered_by)
+            VALUES (:session_id, :persona_id, :channel, true, 'manual_takeover')
+            ON CONFLICT (session_id) DO UPDATE
+            SET is_active = true, updated_at = NOW()
+            """
+        ),
+        {
+            "session_id": session_id,
+            "persona_id": session.persona_id,
+            "channel": session.channel,
+        },
+    )
+    insert_res = await db.execute(
+        text(
+            """
+            INSERT INTO conversation_logs (
+                persona_id, channel, session_id, sender_type, message_text, is_audio
+            )
+            VALUES (
+                :persona_id, :channel, :session_id, 'human_takeover', :message_text, false
+            )
+            RETURNING id, created_at
+            """
+        ),
+        {
+            "persona_id": session.persona_id,
+            "channel": session.channel,
+            "session_id": session_id,
+            "message_text": clean_text,
+        },
+    )
+    row = insert_res.fetchone()
+    await db.commit()
+
+    delivered = await _dispatch_channel_reply(session.channel, session_id, clean_text)
+    return {
+        "status": "sent",
+        "id": str(row.id) if row else None,
+        "session_id": session_id,
+        "channel": session.channel,
+        "sender_type": "human_takeover",
+        "message_text": clean_text,
+        "created_at": _iso(row.created_at) if row else None,
+        "delivered": delivered,
+    }
+
+
+@router.post("/{session_id}/release")
+async def release_takeover(
+    session_id: str,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Release the session back to AI autopilot."""
+    await _load_owned_session(db, session_id, user)
+    await db.execute(
+        text(
+            """
+            UPDATE takeover_sessions
+            SET is_active = false, updated_at = NOW()
+            WHERE session_id = :session_id
+            """
+        ),
+        {"session_id": session_id},
+    )
+    await db.commit()
+    return {
+        "status": "released",
+        "session_id": session_id,
+        "is_active": False,
+    }
