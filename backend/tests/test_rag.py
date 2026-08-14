@@ -525,47 +525,13 @@ async def test_search_memories_empty_query_returns_empty(monkeypatch):
     assert db.executed == []
 
 
-async def test_rag_engine_shim_has_no_legacy_genai_and_delegates(monkeypatch):
-    from services import embeddings, rag, rag_engine
-
-    source = (BACKEND_DIR / "services" / "rag_engine.py").read_text()
-    assert "google.generativeai" not in source
-    assert "text-embedding-004" not in source
-
-    async def _none_embed(_text: str, task_type: str = "RETRIEVAL_QUERY"):
-        return None
-
-    monkeypatch.setattr(embeddings, "embed_text", _none_embed)
-    assert await rag_engine.generate_embedding("hello") is None
-
-    async def _fake_search(_db, _persona_id, _query, limit=4):
-        assert limit == 3
-        return [
-            rag.MemoryHit(
-                id="m1",
-                source_type="bio",
-                media_url=None,
-                narrative_text="Hello",
-                metadata={"a": 1},
-                captured_at="2025-01-01T00:00:00Z",
-                score=0.032,
-            )
-        ]
-
-    monkeypatch.setattr(rag, "search_memories", _fake_search)
-    legacy_rows = await rag_engine.search_persona_memories(None, "p1", "hello", limit=3)
-    assert legacy_rows == [
-        {
-            "id": "m1",
-            "source_type": "bio",
-            "media_url": None,
-            "narrative_text": "Hello",
-            "metadata": {"a": 1},
-            "captured_at": "2025-01-01T00:00:00Z",
-            "score": 0.032,
-            "similarity": 0.032,
-        }
-    ]
+async def test_rag_engine_shim_removed_and_no_legacy_genai():
+    assert not (BACKEND_DIR / "services" / "rag_engine.py").exists()
+    for folder in (BACKEND_DIR / "services", BACKEND_DIR / "routers"):
+        for py_file in folder.glob("*.py"):
+            source = py_file.read_text()
+            assert "rag_engine" not in source, f"{py_file} still references rag_engine"
+            assert "google.generativeai" not in source, f"{py_file} still imports google.generativeai"
 
 
 async def test_seed_sql_and_seed_embeddings_cli_idempotent():
