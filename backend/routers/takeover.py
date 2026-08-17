@@ -27,6 +27,29 @@ class TakeoverMessageRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=4000)
 
 
+def _parse_scoped_session(session_id: str) -> tuple[str | None, str | None, str | None]:
+    """Parse ``channel:persona_uuid:external_id`` when present."""
+    parts = session_id.split(":", 2)
+    if len(parts) != 3:
+        return None, None, None
+    channel, raw_pid, external_id = parts
+    try:
+        uuid.UUID(raw_pid)
+    except ValueError:
+        return None, None, None
+    if not external_id:
+        return None, None, None
+    return channel.strip().lower(), raw_pid, external_id
+
+
+def _extract_external_id(channel: str, session_id: str) -> str:
+    """Return external recipient ID from scoped ``channel:persona_id:external_id`` IDs."""
+    parsed_channel, _pid, external_id = _parse_scoped_session(session_id)
+    if parsed_channel == (channel or "").strip().lower() and external_id:
+        return external_id
+    return session_id
+
+
 async def _load_owned_session(
     db: AsyncSession,
     session_id: str,
@@ -49,22 +72,42 @@ async def _load_owned_session(
     row = res.fetchone()
 
     if not row:
-        fallback_res = await db.execute(
-            text(
-                """
-                SELECT c.session_id, c.persona_id, c.channel, false AS is_active,
-                       NULL AS triggered_by, c.created_at, c.created_at AS updated_at,
-                       p.handle AS persona_handle, p.display_name, p.clerk_user_id
-                FROM conversation_logs c
-                JOIN personas p ON p.id = c.persona_id
-                WHERE c.session_id = :session_id
-                ORDER BY c.created_at DESC
-                LIMIT 1
-                """
-            ),
-            {"session_id": session_id},
-        )
-        row = fallback_res.fetchone()
+        _parsed_ch, scoped_pid, _ext = _parse_scoped_session(session_id)
+        if scoped_pid is not None:
+            fallback_res = await db.execute(
+                text(
+                    """
+                    SELECT c.session_id, c.persona_id, c.channel, false AS is_active,
+                           NULL AS triggered_by, c.created_at, c.created_at AS updated_at,
+                           p.handle AS persona_handle, p.display_name, p.clerk_user_id
+                    FROM conversation_logs c
+                    JOIN personas p ON p.id = c.persona_id
+                    WHERE c.session_id = :session_id
+                      AND c.persona_id = :persona_id
+                    ORDER BY c.created_at DESC
+                    LIMIT 1
+                    """
+                ),
+                {"session_id": session_id, "persona_id": uuid.UUID(scoped_pid)},
+            )
+            row = fallback_res.fetchone()
+        else:
+            fallback_res = await db.execute(
+                text(
+                    """
+                    SELECT c.session_id, c.persona_id, c.channel, false AS is_active,
+                           NULL AS triggered_by, c.created_at, c.created_at AS updated_at,
+                           p.handle AS persona_handle, p.display_name, p.clerk_user_id
+                    FROM conversation_logs c
+                    JOIN personas p ON p.id = c.persona_id
+                    WHERE c.session_id = :session_id
+                    ORDER BY c.created_at ASC
+                    LIMIT 1
+                    """
+                ),
+                {"session_id": session_id},
+            )
+            row = fallback_res.fetchone()
 
     if not row:
         raise HTTPException(status_code=404, detail="Takeover session not found")
@@ -86,13 +129,20 @@ async def _dispatch_channel_reply(channel: str, session_id: str, message_text: s
     if norm == "web":
         return True
 
+    external_id = _extract_external_id(norm, session_id).strip()
+    if not external_id:
+        return False
+
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             if norm == "telegram":
                 token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
                 if not token:
                     return False
-                chat_id: int | str = int(session_id) if session_id.lstrip("-").isdigit() else session_id
+                if not external_id.lstrip("-").isdigit():
+                    logger.warning("Refusing non-numeric Telegram chat_id for takeover dispatch")
+                    return False
+                chat_id = int(external_id)
                 resp = await client.post(
                     f"https://api.telegram.org/bot{token}/sendMessage",
                     json={"chat_id": chat_id, "text": message_text},
@@ -109,7 +159,7 @@ async def _dispatch_channel_reply(channel: str, session_id: str, message_text: s
                     headers={"Authorization": f"Bearer {token}"},
                     json={
                         "messaging_product": "whatsapp",
-                        "to": session_id,
+                        "to": external_id,
                         "type": "text",
                         "text": {"body": message_text},
                     },
@@ -120,8 +170,11 @@ async def _dispatch_channel_reply(channel: str, session_id: str, message_text: s
                 token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
                 if not token:
                     return False
+                if not external_id.isdigit():
+                    logger.warning("Refusing non-numeric Discord channel_id for takeover dispatch")
+                    return False
                 resp = await client.post(
-                    f"https://discord.com/api/v10/channels/{session_id}/messages",
+                    f"https://discord.com/api/v10/channels/{external_id}/messages",
                     headers={
                         "Authorization": f"Bot {token}",
                         "Content-Type": "application/json",
@@ -150,10 +203,11 @@ async def get_takeover_session(
             SELECT id, sender_type, message_text, channel, is_audio, audio_url, created_at
             FROM conversation_logs
             WHERE session_id = :session_id
+              AND persona_id = :persona_id
             ORDER BY created_at ASC
             """
         ),
-        {"session_id": session_id},
+        {"session_id": session_id, "persona_id": session.persona_id},
     )
     messages = [
         {
@@ -187,9 +241,27 @@ async def mint_owner_takeover_token(
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Mint an owner LiveKit JWT to join the visitor's room without dispatching AI."""
+    """Mint an owner LiveKit JWT without spawning AI, and pause AI autopilot."""
     session = await _load_owned_session(db, session_id, user)
     api_key, api_secret, livekit_url, mode, _agent_name = _resolve_livekit_config()
+
+    await db.execute(
+        text(
+            """
+            INSERT INTO takeover_sessions (session_id, persona_id, channel, is_active, triggered_by)
+            VALUES (:session_id, :persona_id, :channel, true, 'manual_takeover')
+            ON CONFLICT (session_id) DO UPDATE
+            SET is_active = true, updated_at = NOW()
+            """
+        ),
+        {
+            "session_id": session_id,
+            "persona_id": session.persona_id,
+            "channel": session.channel,
+        },
+    )
+    await db.commit()
+
     owner_identity = f"owner_{session.persona_handle}_{uuid.uuid4().hex[:6]}"
 
     token = (

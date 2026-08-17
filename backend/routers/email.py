@@ -7,15 +7,16 @@ import os
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.session import AsyncSessionLocal
+from db.session import AsyncSessionLocal, get_db
 from routers.omnichannel import (
     _is_production,
     _safe_compare_digest,
     generate_twin_response,
     resolve_persona,
 )
-from services.auth import ClerkUser, require_clerk_user
+from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 
 logger = logging.getLogger(__name__)
 
@@ -101,19 +102,36 @@ async def email_webhook(request: Request, bg_tasks: BackgroundTasks):
 @router.post("/send")
 async def send_email(
     request: Request,
-    _user: ClerkUser = Depends(require_clerk_user),
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
 ):
     resend_key = os.environ.get("RESEND_API_KEY", "").strip()
     from_addr = os.environ.get("RESEND_FROM_EMAIL", "twin@parame.harshalsp.com").strip()
     if not resend_key:
         raise HTTPException(status_code=501, detail="RESEND_API_KEY not configured")
 
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+    persona_handle = payload.get("persona_handle")
     to = payload.get("to")
     subject = payload.get("subject", "ParaMe Notification")
-    body = payload.get("body", "")
-    if not to or not body:
-        raise HTTPException(status_code=400, detail="to and body are required")
+    body = payload.get("body")
+
+    if not isinstance(persona_handle, str) or not persona_handle.strip():
+        raise HTTPException(status_code=400, detail="persona_handle is required")
+    if not isinstance(to, str) or not to.strip():
+        raise HTTPException(status_code=400, detail="to must be a non-empty string")
+    if not isinstance(body, str) or not body.strip():
+        raise HTTPException(status_code=400, detail="body must be a non-empty string")
+    if not isinstance(subject, str) or not subject.strip():
+        raise HTTPException(status_code=400, detail="subject must be a non-empty string")
+
+    await require_persona_owner(db, persona_handle.strip().lower(), user)
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.post(
@@ -122,7 +140,12 @@ async def send_email(
                 "Authorization": f"Bearer {resend_key}",
                 "Content-Type": "application/json",
             },
-            json={"from": from_addr, "to": to, "subject": subject, "text": body},
+            json={
+                "from": from_addr,
+                "to": to.strip(),
+                "subject": subject.strip(),
+                "text": body.strip(),
+            },
         )
     if resp.status_code >= 400:
         raise HTTPException(status_code=502, detail="Failed to send email via Resend")

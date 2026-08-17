@@ -225,10 +225,11 @@ class _FakeDB:
 
         if "FROM conversation_logs" in sql and "SELECT" in sql:
             sid = bound.get("session_id")
+            pid = bound.get("persona_id")
             rows = [
                 SimpleNamespace(**c)
                 for c in self.conversation_logs
-                if c["session_id"] == sid
+                if c["session_id"] == sid and (pid is None or str(c["persona_id"]) == str(pid))
             ]
             return _FakeResult(rows)
 
@@ -265,7 +266,11 @@ class _FakeDB:
                     "persona_id": bound["persona_id"],
                     "channel": bound["channel"],
                     "is_active": True,
-                    "triggered_by": bound.get("triggered_by"),
+                    "triggered_by": (
+                        "manual_takeover"
+                        if "'manual_takeover'" in sql
+                        else bound.get("triggered_by")
+                    ),
                     "created_at": datetime.now(timezone.utc),
                     "updated_at": datetime.now(timezone.utc),
                 }
@@ -472,6 +477,8 @@ async def test_telegram_voice_fetches_getfile_once(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot-token-123")
     monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
     monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_APP_URL", raising=False)
     monkeypatch.setattr(omnichannel, "AsyncSessionLocal", _make_async_session_factory(fake_db))
 
     requested_urls: list[str] = []
@@ -799,3 +806,287 @@ def test_takeover_release_requires_owner_jwt(monkeypatch):
     assert rel.status_code == 200
     assert rel.json()["is_active"] is False
     assert fake_db.takeover_sessions[0]["is_active"] is False
+
+
+def test_is_production_handles_prod_and_https_app_url(monkeypatch):
+    from routers import omnichannel
+
+    for var in ("ENVIRONMENT", "ENV", "NEXT_PUBLIC_APP_URL"):
+        monkeypatch.delenv(var, raising=False)
+    assert omnichannel._is_production() is False
+
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    assert omnichannel._is_production() is True
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+
+    monkeypatch.setenv("ENV", "production")
+    assert omnichannel._is_production() is True
+    monkeypatch.delenv("ENV", raising=False)
+
+    monkeypatch.setenv("NEXT_PUBLIC_APP_URL", "https://parame.harshalsp.com")
+    assert omnichannel._is_production() is True
+
+    # Fail closed on webhook when secret unset in prod
+    monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
+    app = FastAPI()
+    app.include_router(omnichannel.router)
+    client = TestClient(app)
+    assert client.post("/webhooks/telegram", json={"message": {"chat": {"id": 1}}}).status_code == 401
+
+
+def test_email_send_requires_persona_owner_and_validates_payload(monkeypatch):
+    from db.session import get_db
+    from routers import email
+    from services.auth import ClerkUser, require_clerk_user
+
+    persona = _sample_persona(handle="harshal", clerk_user_id="user_owner_1")
+    fake_db = _FakeDB(personas=[persona])
+    monkeypatch.setenv("RESEND_API_KEY", "re_test")
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"id": "email_1"}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url: str, *args, **kwargs):
+            sent_payloads.append({"url": url, "json": kwargs.get("json")})
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    app = FastAPI()
+    app.include_router(email.router)
+
+    async def _override_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[require_clerk_user] = lambda: ClerkUser(sub="user_other")
+    client = TestClient(app)
+
+    # Malformed JSON -> 400
+    bad_json = client.post(
+        "/webhooks/email/send",
+        content=b"{not-json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert bad_json.status_code == 400
+
+    # Missing persona_handle -> 400
+    no_handle = client.post(
+        "/webhooks/email/send",
+        json={"to": "a@example.com", "subject": "Hi", "body": "Hello"},
+    )
+    assert no_handle.status_code == 400
+
+    # Non-string field -> 400
+    bad_type = client.post(
+        "/webhooks/email/send",
+        json={"persona_handle": "harshal", "to": ["a@example.com"], "subject": "Hi", "body": "Hello"},
+    )
+    assert bad_type.status_code == 400
+
+    # Authenticated non-owner -> 403
+    forbidden = client.post(
+        "/webhooks/email/send",
+        json={"persona_handle": "harshal", "to": "a@example.com", "subject": "Hi", "body": "Hello"},
+    )
+    assert forbidden.status_code == 403
+    assert sent_payloads == []
+
+    # Persona owner -> 200
+    app.dependency_overrides[require_clerk_user] = lambda: ClerkUser(sub="user_owner_1")
+    ok = client.post(
+        "/webhooks/email/send",
+        json={"persona_handle": "harshal", "to": "a@example.com", "subject": "Hi", "body": "Hello"},
+    )
+    assert ok.status_code == 200
+    assert len(sent_payloads) == 1
+
+
+def test_memory_upload_reads_bounded_bytes_and_rejects_oversized_413(monkeypatch):
+    from db.session import get_db
+    from routers import memories
+    from services.auth import ClerkUser, require_clerk_user
+
+    persona = _sample_persona(handle="harshal", clerk_user_id="user_owner_1")
+    fake_db = _FakeDB(personas=[persona])
+
+    app = FastAPI()
+    app.include_router(memories.router)
+
+    async def _override_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[require_clerk_user] = lambda: ClerkUser(sub="user_owner_1")
+    client = TestClient(app)
+
+    oversized = b"x" * (memories.MAX_PHOTO_BYTES + 10)
+    resp = client.post(
+        "/api/memories",
+        data={"handle": "harshal", "narrative_text": "Too large"},
+        files={"photo": ("huge.png", oversized, "image/png")},
+    )
+    assert resp.status_code == 413
+    assert fake_db.memories == []
+
+    src = (BACKEND_DIR / "routers" / "memories.py").read_text()
+    assert "upload.read(MAX_PHOTO_BYTES + 1)" in src
+
+
+async def test_omnichannel_session_ids_scoped_by_persona_and_takeover_filters_persona(monkeypatch):
+    from db.session import get_db
+    from routers import omnichannel, takeover
+    from services.auth import ClerkUser, require_clerk_user
+
+    owner_a = _sample_persona(handle="alice", clerk_user_id="user_a")
+    owner_b = _sample_persona(handle="bob", clerk_user_id="user_b")
+    shared_sid = "shared_bare_session"
+    fake_db = _FakeDB(
+        personas=[owner_a, owner_b],
+        takeover_sessions=[
+            {
+                "session_id": shared_sid,
+                "persona_id": owner_a["id"],
+                "channel": "web",
+                "is_active": True,
+                "triggered_by": "hire",
+                "created_at": datetime.now(timezone.utc),
+                "updated_at": datetime.now(timezone.utc),
+            }
+        ],
+        conversation_logs=[
+            {
+                "id": uuid.uuid4(),
+                "persona_id": owner_a["id"],
+                "channel": "web",
+                "session_id": shared_sid,
+                "sender_type": "user",
+                "message_text": "Alice secret message",
+                "is_audio": False,
+                "audio_url": None,
+                "created_at": datetime.now(timezone.utc),
+            },
+            {
+                "id": uuid.uuid4(),
+                "persona_id": owner_b["id"],
+                "channel": "web",
+                "session_id": shared_sid,
+                "sender_type": "user",
+                "message_text": "Bob secret message",
+                "is_audio": False,
+                "audio_url": None,
+                "created_at": datetime.now(timezone.utc),
+            },
+        ],
+    )
+
+    # Scoped session ID helper includes channel and persona_id
+    scoped_tg = omnichannel.format_omnichannel_session_id("telegram", owner_a["id"], 999)
+    assert scoped_tg == f"telegram:{owner_a['id']}:999"
+    assert takeover._extract_external_id("telegram", scoped_tg) == "999"
+    assert takeover._extract_external_id("telegram", "999") == "999"
+
+    app = FastAPI()
+    app.include_router(takeover.router)
+
+    async def _override_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[require_clerk_user] = lambda: ClerkUser(sub="user_a")
+    client = TestClient(app)
+
+    resp = client.get(f"/api/takeover/{shared_sid}")
+    assert resp.status_code == 200
+    msgs = resp.json()["messages"]
+    assert [m["message_text"] for m in msgs] == ["Alice secret message"]
+    assert any("persona_id = :persona_id" in sql for sql, _ in fake_db.executed)
+
+
+def test_discord_rejects_non_numeric_channel_id(monkeypatch):
+    from routers import omnichannel, takeover
+
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "bot-tok")
+    monkeypatch.delenv("DISCORD_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_APP_URL", raising=False)
+
+    app = FastAPI()
+    app.include_router(omnichannel.router)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/webhooks/discord",
+        json={"channel_id": "123/../../guilds/evil", "content": "hello"},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ignored"}
+
+    import asyncio
+    delivered = asyncio.run(
+        takeover._dispatch_channel_reply("discord", "123/../../evil", "hello")
+    )
+    assert delivered is False
+
+
+def test_takeover_token_activates_session_for_audio_only_takeover(monkeypatch):
+    from db.session import get_db
+    from routers import takeover
+    from services.auth import ClerkUser, require_clerk_user
+
+    persona = _sample_persona(handle="harshal", clerk_user_id="user_owner_1")
+    session_id = "room_harshal_audio_only"
+    fake_db = _FakeDB(
+        personas=[persona],
+        conversation_logs=[
+            {
+                "id": uuid.uuid4(),
+                "persona_id": persona["id"],
+                "channel": "web",
+                "session_id": session_id,
+                "sender_type": "user",
+                "message_text": "Can we talk live?",
+                "is_audio": False,
+                "audio_url": None,
+                "created_at": datetime.now(timezone.utc),
+            }
+        ],
+    )
+
+    monkeypatch.setenv("LIVEKIT_API_KEY", "lk_key_test")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "lk_secret_test_must_be_32_chars_long!!")
+    monkeypatch.setenv("LIVEKIT_URL", "wss://test.livekit.cloud")
+
+    app = FastAPI()
+    app.include_router(takeover.router)
+
+    async def _override_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[require_clerk_user] = lambda: ClerkUser(sub="user_owner_1")
+    client = TestClient(app)
+
+    assert fake_db.takeover_sessions == []
+    resp = client.post(f"/api/takeover/{session_id}/token")
+    assert resp.status_code == 200
+    assert resp.json()["token"]
+    assert len(fake_db.takeover_sessions) == 1
+    assert fake_db.takeover_sessions[0]["is_active"] is True
+    assert fake_db.takeover_sessions[0]["triggered_by"] == "manual_takeover"

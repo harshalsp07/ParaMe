@@ -57,6 +57,16 @@ export default function TakeoverPage({
   const roomRef = useRef<Room | null>(null);
   const audioContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const connEpochRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      connEpochRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -113,6 +123,7 @@ export default function TakeoverPage({
   }, [messages.length]);
 
   const disconnectRoom = useCallback(async () => {
+    connEpochRef.current += 1;
     const existing = roomRef.current;
     roomRef.current = null;
     if (existing) {
@@ -125,8 +136,10 @@ export default function TakeoverPage({
     if (audioContainerRef.current) {
       audioContainerRef.current.innerHTML = '';
     }
-    setConnState('idle');
-    setMicEnabled(true);
+    if (mountedRef.current) {
+      setConnState('idle');
+      setMicEnabled(true);
+    }
   }, []);
 
   useEffect(() => {
@@ -137,10 +150,13 @@ export default function TakeoverPage({
 
   const connectToRoom = async () => {
     if (!sessionId || connState !== 'idle') return;
+    const epoch = ++connEpochRef.current;
     setError(null);
     setConnState('connecting');
+    let localRoom: Room | null = null;
     try {
       const token = await getToken();
+      if (!mountedRef.current || epoch !== connEpochRef.current) return;
       if (!token) {
         throw new Error('Authentication required to join room.');
       }
@@ -154,6 +170,7 @@ export default function TakeoverPage({
           },
         }
       );
+      if (!mountedRef.current || epoch !== connEpochRef.current) return;
       if (!res.ok) {
         const text = await res.text().catch(() => '');
         throw new Error(text || `Token request failed (HTTP ${res.status})`);
@@ -162,14 +179,17 @@ export default function TakeoverPage({
         token: string;
         livekit_url: string;
       };
+      if (!mountedRef.current || epoch !== connEpochRef.current) return;
 
       const room = new Room({
         adaptiveStream: true,
         dynacast: true,
       });
+      localRoom = room;
       roomRef.current = room;
 
       room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+        if (!mountedRef.current || epoch !== connEpochRef.current) return;
         if (track.kind === Track.Kind.Audio && audioContainerRef.current) {
           const el = track.attach();
           el.autoplay = true;
@@ -184,16 +204,50 @@ export default function TakeoverPage({
       });
 
       room.on(RoomEvent.Disconnected, () => {
-        setConnState('idle');
+        if (roomRef.current === room) {
+          roomRef.current = null;
+        }
+        if (audioContainerRef.current) {
+          audioContainerRef.current.innerHTML = '';
+        }
+        if (mountedRef.current && epoch === connEpochRef.current) {
+          setConnState('idle');
+          setMicEnabled(true);
+        }
       });
 
       await room.connect(data.livekit_url, data.token);
+      if (!mountedRef.current || epoch !== connEpochRef.current) {
+        await room.disconnect().catch(() => {});
+        if (roomRef.current === room) {
+          roomRef.current = null;
+        }
+        return;
+      }
+
       await room.localParticipant.setMicrophoneEnabled(true);
+      if (!mountedRef.current || epoch !== connEpochRef.current) {
+        await room.disconnect().catch(() => {});
+        if (roomRef.current === room) {
+          roomRef.current = null;
+        }
+        return;
+      }
+
       setMicEnabled(true);
       setConnState('connected');
+      setSession((prev) => (prev ? { ...prev, is_active: true } : prev));
     } catch (err) {
-      await disconnectRoom();
-      setError(err instanceof Error ? err.message : 'Unable to join LiveKit room.');
+      if (localRoom) {
+        await localRoom.disconnect().catch(() => {});
+        if (roomRef.current === localRoom) {
+          roomRef.current = null;
+        }
+      }
+      if (mountedRef.current && epoch === connEpochRef.current) {
+        await disconnectRoom();
+        setError(err instanceof Error ? err.message : 'Unable to join LiveKit room.');
+      }
     }
   };
 
@@ -262,6 +316,7 @@ export default function TakeoverPage({
 
   const releaseToAutopilot = async () => {
     if (!sessionId || releasing) return;
+    connEpochRef.current += 1;
     setReleasing(true);
     setError(null);
     try {

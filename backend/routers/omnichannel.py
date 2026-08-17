@@ -40,10 +40,15 @@ def get_tts_router() -> TTSRouter:
 
 
 def _is_production() -> bool:
-    env = (
-        os.environ.get("ENVIRONMENT", "") or os.environ.get("ENV", "")
-    ).strip().lower()
-    return env == "production"
+    for var in ("ENVIRONMENT", "ENV"):
+        if os.environ.get(var, "").strip().lower() in ("prod", "production"):
+            return True
+    return os.environ.get("NEXT_PUBLIC_APP_URL", "").strip().lower().startswith("https://")
+
+
+def format_omnichannel_session_id(channel: str, persona_id: Any, external_id: Any) -> str:
+    """Build a persona-scoped session ID so distinct personas never collide."""
+    return f"{channel.strip().lower()}:{persona_id}:{str(external_id).strip()}"
 
 
 def _safe_compare_digest(actual: str | None, expected: str) -> bool:
@@ -332,7 +337,6 @@ async def process_telegram_bg(
     bot_username: str | None = None,
 ) -> None:
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    session_id = str(chat_id)
     async with AsyncSessionLocal() as db:
         persona = await resolve_persona(
             db, channel="telegram", bot_username=bot_username
@@ -342,6 +346,7 @@ async def process_telegram_bg(
             return
 
         persona_id = str(persona.id)
+        session_id = format_omnichannel_session_id("telegram", persona_id, chat_id)
         await _log_message(
             db,
             persona_id=persona.id,
@@ -479,7 +484,6 @@ async def process_whatsapp_bg(
     if not (wa_token and wa_phone_id):
         return
 
-    session_id = phone_number
     async with AsyncSessionLocal() as db:
         persona = await resolve_persona(
             db, channel="whatsapp", phone_number_id=wa_phone_id
@@ -487,6 +491,8 @@ async def process_whatsapp_bg(
         if persona is None:
             logger.warning("No persona found for WhatsApp phone_number_id=%s", wa_phone_id)
             return
+
+        session_id = format_omnichannel_session_id("whatsapp", persona.id, phone_number)
 
         await _log_message(
             db,
@@ -535,14 +541,16 @@ async def _discord_reply_bg(
     guild_id: str | None = None,
 ) -> None:
     bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
-    if not bot_token:
+    clean_channel_id = str(channel_id).strip()
+    if not bot_token or not clean_channel_id.isdigit():
         return
-    session_id = str(channel_id)
     async with AsyncSessionLocal() as db:
         persona = await resolve_persona(db, channel="discord", guild_id=guild_id)
         if persona is None:
             logger.warning("No persona found for Discord guild_id=%s", guild_id)
             return
+
+        session_id = format_omnichannel_session_id("discord", persona.id, clean_channel_id)
 
         await _log_message(
             db,
@@ -572,7 +580,7 @@ async def _discord_reply_bg(
             message_text=reply_text,
         )
 
-    url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
+    url = f"https://discord.com/api/v10/channels/{clean_channel_id}/messages"
     headers = {
         "Authorization": f"Bot {bot_token}",
         "Content-Type": "application/json",
@@ -594,12 +602,12 @@ async def discord_webhook(request: Request, bg_tasks: BackgroundTasks):
         return {"type": 1}
 
     content = payload.get("content", "")
-    channel_id = payload.get("channel_id")
+    channel_id = str(payload.get("channel_id") or "").strip()
     guild_id = payload.get("guild_id")
     bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 
-    if not content or not channel_id or not bot_token:
+    if not content or not channel_id or not channel_id.isdigit() or not bot_token:
         return {"status": "ignored"}
 
-    bg_tasks.add_task(_discord_reply_bg, str(channel_id), content, guild_id=guild_id)
+    bg_tasks.add_task(_discord_reply_bg, channel_id, content, guild_id=guild_id)
     return {"status": "received"}

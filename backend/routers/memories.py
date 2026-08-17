@@ -177,7 +177,7 @@ async def create_memory(
                     status_code=400,
                     detail="photo must be image/jpeg, image/png, or image/webp",
                 )
-            data = await upload.read()
+            data = await upload.read(MAX_PHOTO_BYTES + 1)
             if len(data) > MAX_PHOTO_BYTES:
                 raise HTTPException(status_code=413, detail="photo exceeds 10 MB limit")
             if data:
