@@ -476,7 +476,7 @@ async def test_telegram_voice_fetches_getfile_once(monkeypatch):
 
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot-token-123")
     monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
-    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "test")
     monkeypatch.delenv("ENV", raising=False)
     monkeypatch.delenv("NEXT_PUBLIC_APP_URL", raising=False)
     monkeypatch.setattr(omnichannel, "AsyncSessionLocal", _make_async_session_factory(fake_db))
@@ -813,8 +813,22 @@ def test_is_production_handles_prod_and_https_app_url(monkeypatch):
 
     for var in ("ENVIRONMENT", "ENV", "NEXT_PUBLIC_APP_URL"):
         monkeypatch.delenv(var, raising=False)
-    assert omnichannel._is_production() is False
+    # Fail closed when env is unset
+    assert omnichannel._is_production() is True
 
+    # Fail closed on webhook when secret unset and env unset
+    monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
+    app = FastAPI()
+    app.include_router(omnichannel.router)
+    client = TestClient(app)
+    assert client.post("/webhooks/telegram", json={"message": {"chat": {"id": 1}}}).status_code == 401
+
+    # Explicit non-prod environments allow local/test runs without secrets
+    for non_prod in ("dev", "development", "local", "test"):
+        monkeypatch.setenv("ENVIRONMENT", non_prod)
+        assert omnichannel._is_production() is False
+
+    # prod / production always fail closed
     monkeypatch.setenv("ENVIRONMENT", "prod")
     assert omnichannel._is_production() is True
     monkeypatch.delenv("ENVIRONMENT", raising=False)
@@ -823,14 +837,10 @@ def test_is_production_handles_prod_and_https_app_url(monkeypatch):
     assert omnichannel._is_production() is True
     monkeypatch.delenv("ENV", raising=False)
 
+    # https:// NEXT_PUBLIC_APP_URL always fails closed even if ENVIRONMENT=dev
+    monkeypatch.setenv("ENVIRONMENT", "dev")
     monkeypatch.setenv("NEXT_PUBLIC_APP_URL", "https://parame.harshalsp.com")
     assert omnichannel._is_production() is True
-
-    # Fail closed on webhook when secret unset in prod
-    monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
-    app = FastAPI()
-    app.include_router(omnichannel.router)
-    client = TestClient(app)
     assert client.post("/webhooks/telegram", json={"message": {"chat": {"id": 1}}}).status_code == 401
 
 
@@ -1023,7 +1033,7 @@ def test_discord_rejects_non_numeric_channel_id(monkeypatch):
 
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "bot-tok")
     monkeypatch.delenv("DISCORD_PUBLIC_KEY", raising=False)
-    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "test")
     monkeypatch.delenv("ENV", raising=False)
     monkeypatch.delenv("NEXT_PUBLIC_APP_URL", raising=False)
 

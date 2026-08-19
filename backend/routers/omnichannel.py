@@ -39,11 +39,15 @@ def get_tts_router() -> TTSRouter:
     return _default_tts_router
 
 
+_NON_PROD_ENVS = frozenset({"dev", "development", "local", "test"})
+
+
 def _is_production() -> bool:
-    for var in ("ENVIRONMENT", "ENV"):
-        if os.environ.get(var, "").strip().lower() in ("prod", "production"):
-            return True
-    return os.environ.get("NEXT_PUBLIC_APP_URL", "").strip().lower().startswith("https://")
+    """Fail closed unless explicitly running in a non-production HTTP environment."""
+    if os.environ.get("NEXT_PUBLIC_APP_URL", "").strip().lower().startswith("https://"):
+        return True
+    env = (os.environ.get("ENVIRONMENT", "") or os.environ.get("ENV", "")).strip().lower()
+    return env not in _NON_PROD_ENVS
 
 
 def format_omnichannel_session_id(channel: str, persona_id: Any, external_id: Any) -> str:
