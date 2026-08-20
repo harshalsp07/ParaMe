@@ -5,7 +5,7 @@ function Label({ className, ...props }: React.LabelHTMLAttributes<HTMLLabelEleme
   return (
     <label
       className={cn(
-        "text-xs font-medium text-stone-300 leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70",
+        "font-mono text-[11px] font-medium uppercase tracking-[0.08em] text-ink-muted leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-60",
         className
       )}
       {...props}

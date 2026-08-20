@@ -1,16 +1,17 @@
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
-function Avatar({ className, ...props }: React.ImgHTMLAttributes<HTMLImageElement>) {
+function Avatar({ className, alt = "", ...props }: React.ImgHTMLAttributes<HTMLImageElement> & { alt?: string }) {
   return (
     <div
       className={cn(
-        "relative flex h-10 w-10 shrink-0 overflow-hidden rounded-full",
+        "relative flex h-10 w-10 shrink-0 overflow-hidden rounded-control border border-hairline bg-well",
         className
       )}
     >
       <img
-        className="aspect-square h-full w-full"
+        alt={alt}
+        className="aspect-square h-full w-full object-cover"
         {...props}
       />
     </div>

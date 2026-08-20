@@ -26,12 +26,10 @@ function Modal({ open, onOpenChange, children }: ModalProps) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
       <div
-        className="fixed inset-0 bg-black/80 backdrop-blur-sm"
+        className="fixed inset-0 bg-[color-mix(in_srgb,var(--bg-void)_84%,transparent)] backdrop-blur-sm"
         onClick={() => onOpenChange(false)}
       />
-      <div className="relative z-50 w-full max-w-lg mx-4">
-        {children}
-      </div>
+      <div className="relative z-50 w-full max-w-lg mx-4">{children}</div>
     </div>
   );
 }
@@ -40,7 +38,7 @@ function ModalContent({ className, ...props }: React.HTMLAttributes<HTMLDivEleme
   return (
     <div
       className={cn(
-        "relative rounded-2xl border border-white/10 bg-[#0e0d0a] p-6 shadow-2xl",
+        "relative rounded-card border border-strong bg-chassis p-6",
         className
       )}
       {...props}
@@ -60,7 +58,7 @@ function ModalHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
 function ModalTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
   return (
     <h2
-      className={cn("text-lg font-semibold text-white", className)}
+      className={cn("text-base font-semibold tracking-tight text-ink-primary", className)}
       {...props}
     />
   );
@@ -69,7 +67,7 @@ function ModalTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingEle
 function ModalDescription({ className, ...props }: React.HTMLAttributes<HTMLParagraphElement>) {
   return (
     <p
-      className={cn("text-sm text-stone-400", className)}
+      className={cn("text-xs text-ink-secondary", className)}
       {...props}
     />
   );
@@ -78,7 +76,7 @@ function ModalDescription({ className, ...props }: React.HTMLAttributes<HTMLPara
 function ModalFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn("flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2 mt-6", className)}
+      className={cn("flex flex-col-reverse sm:flex-row sm:justify-end sm:gap-2 mt-6", className)}
       {...props}
     />
   );

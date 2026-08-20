@@ -3,24 +3,24 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full text-sm font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/50 disabled:pointer-events-none disabled:opacity-50",
+  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-control text-[13px] font-medium transition-all duration-150 ease-detent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal focus-visible:ring-offset-2 focus-visible:ring-offset-void disabled:pointer-events-none disabled:opacity-45",
   {
     variants: {
       variant: {
         primary:
-          "bg-gradient-to-r from-amber-200 via-amber-400 to-amber-600 text-black shadow-[0_0_25px_rgba(212,175,55,0.35)] hover:shadow-[0_0_35px_rgba(212,175,55,0.5)] hover:translate-y-[-1px]",
+          "bg-signal text-signal-ink font-semibold hover:bg-signal-hover active:translate-y-[1px] border border-transparent",
         ghost:
-          "bg-white/5 border border-white/10 text-white hover:bg-white/10 hover:border-white/20",
+          "bg-transparent border border-strong text-ink-primary hover:bg-raised hover:border-ink-muted",
         destructive:
-          "bg-red-600 text-white hover:bg-red-500 shadow-[0_0_20px_rgba(239,68,68,0.35)]",
+          "bg-state-error text-void font-semibold hover:opacity-90 border border-transparent",
         icon:
-          "rounded-full p-2 bg-white/5 border border-white/10 text-stone-300 hover:bg-white/10 hover:text-white",
+          "rounded-control p-2 bg-well border border-hairline text-ink-secondary hover:bg-raised hover:border-strong hover:text-ink-primary",
       },
       size: {
-        default: "px-5 py-2.5",
+        default: "px-4 py-2.5",
         sm: "px-3 py-1.5 text-xs",
-        lg: "px-8 py-3.5 text-base",
-        icon: "h-10 w-10",
+        lg: "px-6 py-3 text-sm",
+        icon: "h-9 w-9",
       },
     },
     defaultVariants: {

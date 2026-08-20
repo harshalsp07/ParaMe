@@ -4,10 +4,8 @@ import { cn } from "@/lib/utils";
 function Separator({ className, orientation = "horizontal", ...props }: React.HTMLAttributes<HTMLDivElement> & { orientation?: "horizontal" | "vertical" }) {
   return (
     <div
-      role="none"
-      aria-orientation={orientation}
       className={cn(
-        "shrink-0 bg-white/10",
+        "shrink-0 bg-hairline",
         orientation === "horizontal" ? "h-[1px] w-full" : "h-full w-[1px]",
         className
       )}
