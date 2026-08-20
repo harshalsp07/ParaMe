@@ -17,6 +17,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from services import budget
+from services.auth import ClerkUser, require_clerk_user
 from services.brain import TwinBrain
 
 logger = logging.getLogger(__name__)
@@ -247,4 +249,68 @@ async def get_public_metrics(db: AsyncSession = Depends(get_db)):
         "sample_count": sample_count,
         "p50_ms": round(float(row.p50_ms), 1),
         "p95_ms": round(float(row.p95_ms), 1),
+    }
+
+
+@public_metrics_router.get("/budget")
+async def get_budget_metrics(
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return monthly Modal budget usage and overview counts for the signed-in owner."""
+    cap_cents = budget._budget_cap_cents()
+    persona_res = await db.execute(
+        text("SELECT id, handle FROM personas WHERE clerk_user_id = :sub LIMIT 1"),
+        {"sub": user.sub},
+    )
+    persona = persona_res.fetchone()
+
+    if persona is None:
+        return {
+            "provider": "modal",
+            "spent_cents": 0.0,
+            "cap_cents": cap_cents,
+            "pct": 0.0,
+            "persona_handle": None,
+            "counts": {"conversations": 0, "songs": 0, "memories": 0},
+        }
+
+    spent_cents = await budget.monthly_spend_cents(db, provider="modal")
+    pct = round((spent_cents / cap_cents) * 100.0, 1) if cap_cents > 0 else 100.0
+
+    conv_res = await db.execute(
+        text(
+            "SELECT COUNT(DISTINCT session_id) AS cnt "
+            "FROM conversation_logs WHERE persona_id = :persona_id"
+        ),
+        {"persona_id": persona.id},
+    )
+    conv_row = conv_res.fetchone()
+
+    song_res = await db.execute(
+        text("SELECT COUNT(*) AS cnt FROM songs WHERE persona_id = :persona_id"),
+        {"persona_id": persona.id},
+    )
+    song_row = song_res.fetchone()
+
+    mem_res = await db.execute(
+        text(
+            "SELECT COUNT(*) AS cnt "
+            "FROM persona_memories WHERE persona_id = :persona_id"
+        ),
+        {"persona_id": persona.id},
+    )
+    mem_row = mem_res.fetchone()
+
+    return {
+        "provider": "modal",
+        "spent_cents": round(float(spent_cents), 2),
+        "cap_cents": round(float(cap_cents), 2),
+        "pct": pct,
+        "persona_handle": persona.handle,
+        "counts": {
+            "conversations": int(conv_row.cnt or 0) if conv_row is not None else 0,
+            "songs": int(song_row.cnt or 0) if song_row is not None else 0,
+            "memories": int(mem_row.cnt or 0) if mem_row is not None else 0,
+        },
     }

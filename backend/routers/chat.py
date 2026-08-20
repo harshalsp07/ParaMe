@@ -8,15 +8,17 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from services.auth import require_clerk_user, require_persona_owner
 from services.brain import (
     DoneEvent,
     MemoryEvent,
@@ -42,6 +44,8 @@ class ChatRequest(BaseModel):
     session_id: str | None = None
     history: list[dict[str, str]] = Field(default_factory=list)
     speak: bool = False
+    draft_personality: dict[str, Any] | None = None
+    draft_system_prompt: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -298,20 +302,53 @@ async def chat_stream(
 @router.post("/chat", response_model=ChatResponse)
 async def chat(
     req: ChatRequest,
+    authorization: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
     brain: TwinBrain = Depends(get_brain),
 ):
-    persona = await _fetch_public_persona(db, req.persona_handle)
+    is_draft_preview = (
+        req.draft_personality is not None or req.draft_system_prompt is not None
+    )
+    if is_draft_preview:
+        user = await require_clerk_user(authorization)
+        base_persona = await require_persona_owner(db, req.persona_handle, user)
+        existing_traits = getattr(base_persona, "traits", None)
+        if isinstance(existing_traits, str):
+            try:
+                existing_traits = json.loads(existing_traits)
+            except ValueError:
+                existing_traits = {}
+        merged_traits = dict(existing_traits) if isinstance(existing_traits, dict) else {}
+        if req.draft_personality is not None:
+            merged_traits.update(req.draft_personality)
+        persona = SimpleNamespace(
+            id=base_persona.id,
+            handle=base_persona.handle,
+            display_name=base_persona.display_name,
+            bio=getattr(base_persona, "bio", ""),
+            system_prompt=(
+                req.draft_system_prompt
+                if req.draft_system_prompt is not None
+                else getattr(base_persona, "system_prompt", "")
+            ),
+            traits=merged_traits,
+            is_public=getattr(base_persona, "is_public", True),
+            active_voice_version=getattr(base_persona, "active_voice_version", 0),
+        )
+    else:
+        persona = await _fetch_public_persona(db, req.persona_handle)
+
     session_id = req.session_id or str(uuid.uuid4())
 
-    await _log_conversation_message(
-        db,
-        persona_id=persona.id,
-        channel=req.channel,
-        session_id=session_id,
-        sender_type="user",
-        message_text=req.message,
-    )
+    if not is_draft_preview:
+        await _log_conversation_message(
+            db,
+            persona_id=persona.id,
+            channel=req.channel,
+            session_id=session_id,
+            sender_type="user",
+            message_text=req.message,
+        )
 
     tokens: list[str] = []
     memories: list[dict[str, Any]] = []
@@ -347,7 +384,7 @@ async def chat(
         ) from exc
 
     reply_text = "".join(tokens).strip()
-    if reply_text:
+    if reply_text and not is_draft_preview:
         await _log_conversation_message(
             db,
             persona_id=persona.id,
