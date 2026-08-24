@@ -1,173 +1,253 @@
 'use client';
+
 import React, { useState } from 'react';
 import Link from 'next/link';
-import { ArrowRight, ArrowLeft, Check, Loader2, User, Mic, Image as ImageIcon, Database, Bot, Rocket } from 'lucide-react';
+import { useAuth, useUser } from '@clerk/nextjs';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Camera,
+  Check,
+  Loader2,
+  Mic,
+  Rocket,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { api } from '@/lib/api';
-import { useUser } from '@clerk/nextjs';
 
-const steps = [
-  { id: 'basics', label: 'Basics', icon: User },
-  { id: 'avatar', label: 'Avatar', icon: ImageIcon },
-  { id: 'voice', label: 'Voice', icon: Mic },
-  { id: 'memory', label: 'Memory', icon: Database },
-  { id: 'channels', label: 'Channels', icon: Bot },
-  { id: 'publish', label: 'Publish', icon: Rocket },
-];
+const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,49}$/;
+const DEFAULT_AVATAR_URL = 'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
 
 export default function OnboardingPage() {
   const { user } = useUser();
-  const [currentStep, setCurrentStep] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [form, setForm] = useState({
-    handle: user?.username || '',
-    display_name: user?.firstName || '',
-    bio: '',
-    system_prompt: '',
-    avatar_glb_url: 'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb',
-  });
+  const { getToken } = useAuth();
 
-  const update = (key: string, value: string) => setForm(prev => ({ ...prev, [key]: value }));
+  const [handle, setHandle] = useState(user?.username || '');
+  const [displayName, setDisplayName] = useState(user?.firstName || '');
+  const [bio, setBio] = useState('');
+  const [systemPrompt, setSystemPrompt] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [createdHandle, setCreatedHandle] = useState<string | null>(null);
 
-  const handleNext = async () => {
-    if (currentStep === steps.length - 1) {
-      setLoading(true);
-      await api.updatePersona(form.handle || 'harshal', form);
-      setLoading(false);
-      window.location.href = '/dashboard';
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const cleanHandle = handle.trim().toLowerCase();
+    if (!HANDLE_RE.test(cleanHandle)) {
+      setError('Handle must be 1–50 lowercase letters, digits, hyphens, or underscores.');
       return;
     }
-    setCurrentStep(prev => prev + 1);
+
+    const token = await getToken();
+    if (!token) {
+      setError('Please sign in to create your digital twin.');
+      return;
+    }
+
+    setSubmitting(true);
+    const { data, error: apiError } = await api.createPersona(
+      {
+        handle: cleanHandle,
+        display_name: displayName.trim() || cleanHandle,
+        bio: bio.trim(),
+        system_prompt:
+          systemPrompt.trim() ||
+          `You are the authentic AI digital twin of ${displayName.trim() || cleanHandle}.`,
+        avatar_glb_url: DEFAULT_AVATAR_URL,
+        is_public: true,
+      },
+      token
+    );
+    setSubmitting(false);
+
+    if (apiError || !data) {
+      setError(apiError || 'Unable to create persona right now.');
+      return;
+    }
+
+    setCreatedHandle(data.handle || cleanHandle);
   };
 
-  const handleBack = () => setCurrentStep(prev => prev - 1);
-
   return (
-    <div className="min-h-screen bg-[#070604] text-[#f5f1e8] flex flex-col">
-      <div className="max-w-2xl mx-auto w-full p-6 flex-1 flex flex-col justify-center">
-        <div className="space-y-8">
-          <div className="text-center space-y-2">
-            <h1 className="text-3xl font-bold text-white">Set Up Your Digital Twin</h1>
-            <p className="text-sm text-stone-400">Step {currentStep + 1} of {steps.length}</p>
-          </div>
+    <div className="min-h-screen bg-void text-ink-primary flex flex-col">
+      <header className="border-b border-hairline bg-chassis px-6 py-4">
+        <div className="mx-auto flex max-w-2xl items-center justify-between">
+          <Link href="/dashboard" className="inline-flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.06em] text-ink-secondary hover:text-ink-primary">
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Back to Operate</span>
+          </Link>
+          <Badge variant="default">Onboarding</Badge>
+        </div>
+      </header>
 
-          <div className="flex items-center justify-between">
-            {steps.map((step, idx) => {
-              const Icon = step.icon;
-              return (
-                <div key={step.id} className="flex flex-col items-center gap-1.5">
-                  <div className={cn(
-                    "w-10 h-10 rounded-full flex items-center justify-center transition-all",
-                    idx <= currentStep ? "bg-amber-400 text-black" : "bg-white/5 text-stone-500 border border-white/10"
-                  )}>
-                    {idx < currentStep ? <Check className="w-4 h-4" /> : <Icon className="w-4 h-4" />}
-                  </div>
-                  <span className="text-[10px] font-mono text-stone-400">{step.label}</span>
-                </div>
-              );
-            })}
-          </div>
-
+      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center p-6">
+        {createdHandle ? (
           <Card>
             <CardHeader>
-              <CardTitle>{steps[currentStep].label}</CardTitle>
+              <div className="flex items-center gap-2">
+                <span
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-control border"
+                  style={{
+                    borderColor: 'var(--state-live)',
+                    color: 'var(--state-live)',
+                    backgroundColor: 'color-mix(in srgb, var(--state-live) 12%, transparent)',
+                  }}
+                >
+                  <Check className="h-4 w-4" />
+                </span>
+                <CardTitle>Twin Created: @{createdHandle}</CardTitle>
+              </div>
               <CardDescription>
-                {currentStep === 0 && "Let's start with the basics of your persona."}
-                {currentStep === 1 && "Choose or upload your 3D avatar."}
-                {currentStep === 2 && "Record a voice sample for cloning."}
-                {currentStep === 3 && "Connect your memory sources."}
-                {currentStep === 4 && "Set up omnichannel integrations."}
-                {currentStep === 5 && "Review and publish your twin."}
+                Your twin is live on the default GLB avatar and T3 Edge-TTS voice right now. Optionally customize your face and voice in the studios below, or skip straight to the console.
               </CardDescription>
             </CardHeader>
-            <CardContent className="space-y-4">
-              {currentStep === 0 && (
-                <>
-                  <div className="space-y-2">
-                    <Label>Handle (URL slug)</Label>
-                    <Input value={form.handle} onChange={e => update('handle', e.target.value)} placeholder="harshal" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>Display Name</Label>
-                    <Input value={form.display_name} onChange={e => update('display_name', e.target.value)} placeholder="Harshal" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>Bio</Label>
-                    <Textarea value={form.bio} onChange={e => update('bio', e.target.value)} rows={3} placeholder="Short bio..." />
-                  </div>
-                </>
-              )}
-              {currentStep === 1 && (
-                <div className="space-y-2">
-                  <Label>Avatar GLB URL</Label>
-                  <Input value={form.avatar_glb_url} onChange={e => update('avatar_glb_url', e.target.value)} placeholder="https://..." />
-                  <p className="text-xs text-stone-500">Use Avaturn.me or Ready Player Me to generate a GLB URL.</p>
-                </div>
-              )}
-              {currentStep === 2 && (
-                <div className="space-y-2">
-                  <Label>Voice Sample</Label>
-                  <p className="text-xs text-stone-400">Record a 15-second sample in your dashboard voice tab.</p>
-                </div>
-              )}
-              {currentStep === 3 && (
-                <div className="space-y-2">
-                  <Label>System Prompt</Label>
-                  <Textarea value={form.system_prompt} onChange={e => update('system_prompt', e.target.value)} rows={4} placeholder="Describe how your twin should behave..." />
-                </div>
-              )}
-              {currentStep === 4 && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-white/5 border border-white/10">
-                    <span className="text-xs text-stone-300">Telegram Bot</span>
-                    <Badge variant="secondary">Coming Soon</Badge>
-                  </div>
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-white/5 border border-white/10">
-                    <span className="text-xs text-stone-300">WhatsApp</span>
-                    <Badge variant="secondary">Coming Soon</Badge>
-                  </div>
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-white/5 border border-white/10">
-                    <span className="text-xs text-stone-300">Discord</span>
-                    <Badge variant="secondary">Coming Soon</Badge>
-                  </div>
-                </div>
-              )}
-              {currentStep === 5 && (
-                <div className="space-y-3 text-xs text-stone-300">
-                  <p>Handle: <span className="text-amber-300 font-mono">/{form.handle || 'harshal'}</span></p>
-                  <p>Name: <span className="text-white">{form.display_name || 'Your Name'}</span></p>
-                  <p>Bio: {form.bio || 'No bio set'}</p>
-                  <p>Avatar: {form.avatar_glb_url ? 'Set' : 'Default'}</p>
-                </div>
-              )}
+            <CardContent className="grid gap-3 sm:grid-cols-2">
+              <Link
+                href="/dashboard/face"
+                className="flex flex-col gap-2 rounded-control border border-hairline bg-well p-4 transition-colors hover:border-signal"
+              >
+                <Camera className="h-4 w-4 text-signal" />
+                <div className="text-sm font-medium text-ink-primary">Face Studio</div>
+                <p className="text-xs text-ink-secondary">
+                  Upload a portrait for Gaussian splat reconstruction or link a custom GLB.
+                </p>
+              </Link>
+              <Link
+                href="/dashboard/voice"
+                className="flex flex-col gap-2 rounded-control border border-hairline bg-well p-4 transition-colors hover:border-signal"
+              >
+                <Mic className="h-4 w-4 text-signal" />
+                <div className="text-sm font-medium text-ink-primary">Voice Studio</div>
+                <p className="text-xs text-ink-secondary">
+                  Record guided takes to clone your speaking and singing voice.
+                </p>
+              </Link>
             </CardContent>
+            <CardFooter className="flex flex-wrap justify-between gap-3">
+              <Link href={`/u/${createdHandle}`} className="caliper-btn-ghost">
+                <span>View /u/{createdHandle}</span>
+              </Link>
+              <Link href="/dashboard" className="caliper-btn-signal">
+                <span>Skip to Operate</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </CardFooter>
           </Card>
+        ) : (
+          <form onSubmit={handleCreate}>
+            <Card>
+              <CardHeader>
+                <div className="caliper-label">Step 1 · Persona Identity</div>
+                <CardTitle className="text-xl">Create Your Digital Twin</CardTitle>
+                <CardDescription>
+                  Starts immediately with the default GLB avatar and T3 Edge-TTS voice — you can upgrade face and voice later in Face Studio &amp; Voice Studio.
+                </CardDescription>
+              </CardHeader>
 
-          <div className="flex items-center justify-between">
-            <Button
-              variant="ghost"
-              onClick={handleBack}
-              disabled={currentStep === 0}
-              className="text-xs"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" /> Back
-            </Button>
-            <Button onClick={handleNext} disabled={loading} className="text-xs">
-              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <span>{currentStep === steps.length - 1 ? 'Publish Twin' : 'Next'}</span>}
-              <ArrowRight className="w-3.5 h-3.5" />
-            </Button>
-          </div>
-        </div>
-      </div>
+              <CardContent className="space-y-4">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="onboarding-handle">Handle</Label>
+                    <Input
+                      id="onboarding-handle"
+                      required
+                      value={handle}
+                      onChange={(e) => setHandle(e.target.value)}
+                      placeholder="harshal"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="onboarding-display-name">Display Name</Label>
+                    <Input
+                      id="onboarding-display-name"
+                      required
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      placeholder="Harshal"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="onboarding-bio">Bio</Label>
+                  <Textarea
+                    id="onboarding-bio"
+                    rows={3}
+                    value={bio}
+                    onChange={(e) => setBio(e.target.value)}
+                    placeholder="Short public intro shown on your twin stage…"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="onboarding-system-prompt">System Prompt (Optional)</Label>
+                  <Textarea
+                    id="onboarding-system-prompt"
+                    rows={4}
+                    className="font-mono"
+                    value={systemPrompt}
+                    onChange={(e) => setSystemPrompt(e.target.value)}
+                    placeholder="Describe how your twin speaks, thinks, and greets visitors…"
+                  />
+                </div>
+
+                <div className="grid gap-2 rounded-control border border-hairline bg-well p-3 sm:grid-cols-2 text-xs text-ink-secondary">
+                  <div className="flex items-center gap-2">
+                    <Camera className="h-3.5 w-3.5 text-ink-muted" />
+                    <span>Default 3D GLB (skip allowed)</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Mic className="h-3.5 w-3.5 text-ink-muted" />
+                    <span>T3 Edge-TTS ready immediately</span>
+                  </div>
+                </div>
+
+                {error && (
+                  <div
+                    role="alert"
+                    className="rounded-control border px-3 py-2 text-xs"
+                    style={{
+                      borderColor: 'var(--state-error)',
+                      color: 'var(--state-error)',
+                      backgroundColor: 'color-mix(in srgb, var(--state-error) 10%, transparent)',
+                    }}
+                  >
+                    {error}
+                  </div>
+                )}
+              </CardContent>
+
+              <CardFooter className="flex items-center justify-between gap-3">
+                <Link href="/dashboard" className="caliper-btn-ghost">
+                  Cancel
+                </Link>
+                <Button type="submit" disabled={submitting}>
+                  {submitting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Rocket className="h-4 w-4" />
+                  )}
+                  <span>{submitting ? 'Creating…' : 'Create Twin'}</span>
+                </Button>
+              </CardFooter>
+            </Card>
+          </form>
+        )}
+      </main>
     </div>
   );
-}
-
-function cn(...classes: (string | boolean | undefined)[]) {
-  return classes.filter(Boolean).join(' ');
 }

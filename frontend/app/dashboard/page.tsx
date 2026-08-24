@@ -1,103 +1,271 @@
 'use client';
-import React, { useState, useEffect } from 'react';
+
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useUser, UserButton } from '@clerk/nextjs';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { useAuth, useUser } from '@clerk/nextjs';
 import {
-  Layers,
-  Mic,
-  Image as ImageIcon,
-  Share2,
-  Sparkles,
+  Activity,
+  ArrowRight,
+  Bot,
+  Camera,
   Check,
   Code,
-  Settings,
-  ExternalLink,
-  Shield,
-  Bot,
-  Sliders,
+  Copy,
   Database,
-  ArrowRight,
-  Loader2
+  ExternalLink,
+  Loader2,
+  MessageSquare,
+  Mic,
+  Music2,
+  Rocket,
+  Send,
+  Sliders,
 } from 'lucide-react';
+import { Sidebar } from '@/components/dashboard/Sidebar';
+import { BudgetMeter } from '@/components/dashboard/BudgetMeter';
 import { Button } from '@/components/ui/button';
-import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '@/components/ui/card';
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Slider } from '@/components/ui/slider';
-import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Separator } from '@/components/ui/separator';
-import { api } from '@/lib/api';
-import { cn } from '@/lib/utils';
-import AvaturnCreator from '@/components/AvaturnCreator';
-import VoiceRecorder from '@/components/VoiceRecorder';
+import {
+  api,
+  type AvatarVersionsResponse,
+  type BudgetMetricsResponse,
+  type Persona,
+  type PublicMetricsResponse,
+  type VoiceModelsResponse,
+} from '@/lib/api';
 
-export default function DashboardPage() {
+type DashTab = 'overview' | 'personality' | 'channels';
+
+function normalizeTab(raw: string | null): DashTab {
+  if (raw === 'personality' || raw === 'channels') return raw;
+  return 'overview';
+}
+
+function DashboardInner() {
   const { user, isLoaded } = useUser();
-  const [activeTab, setActiveTab] = useState('avatar');
-  const [persona, setPersona] = useState<{
-    id: string;
-    handle: string;
-    display_name: string;
-    bio: string;
-    system_prompt: string;
-    avatar_glb_url: string;
-    voice_config: Record<string, unknown>;
-    traits: Record<string, unknown>;
-  } | null>(null);
+  const { getToken } = useAuth();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+
+  const [tab, setTab] = useState<DashTab>(() => normalizeTab(searchParams.get('tab')));
+  const [persona, setPersona] = useState<Persona | null>(null);
+  const [handle, setHandle] = useState<string>('');
+  const [missingPersona, setMissingPersona] = useState(false);
   const [loading, setLoading] = useState(true);
+
+  const [budgetData, setBudgetData] = useState<BudgetMetricsResponse | null>(null);
+  const [latency, setLatency] = useState<PublicMetricsResponse | null>(null);
+  const [avatarInfo, setAvatarInfo] = useState<AvatarVersionsResponse | null>(null);
+  const [voiceInfo, setVoiceInfo] = useState<VoiceModelsResponse | null>(null);
+
+  // Personality Lab state
+  const [displayName, setDisplayName] = useState('');
+  const [bio, setBio] = useState('');
+  const [systemPrompt, setSystemPrompt] = useState('');
+  const [humor, setHumor] = useState<number[]>([70]);
+  const [formality, setFormality] = useState<number[]>([35]);
+  const [verbosity, setVerbosity] = useState<number[]>([50]);
   const [saving, setSaving] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Live Sample Preview state
+  const [previewPrompt, setPreviewPrompt] = useState('Introduce yourself in two sentences.');
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewReply, setPreviewReply] = useState<string | null>(null);
+  const [previewMood, setPreviewMood] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  // Channels state
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  const [avatarGlb, setAvatarGlb] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [systemBio, setSystemBio] = useState('');
-  const [warmth, setWarmth] = useState([80]);
-  const [pacing, setPacing] = useState([50]);
-  const [wit, setWit] = useState([75]);
+  useEffect(() => {
+    setTab(normalizeTab(searchParams.get('tab')));
+  }, [searchParams]);
+
+  const handleSelectTab = useCallback(
+    (next: DashTab) => {
+      setTab(next);
+      const url = next === 'overview' ? '/dashboard' : `/dashboard?tab=${next}`;
+      router.replace(url, { scroll: false });
+    },
+    [router]
+  );
 
   useEffect(() => {
-    async function loadPersona() {
-      if (!user) return;
-      const handle = user.username || 'harshal';
-      const { data } = await api.getPersona(handle);
-      if (data) {
-        setPersona(data);
-        setAvatarGlb(data.avatar_glb_url);
-        setDisplayName(data.display_name);
-        setSystemBio(data.system_prompt || '');
-        const traits = (data.traits as Record<string, number>) || {};
-        setWarmth([Math.round((traits.humor || 0.7) * 100)]);
-        setPacing([Math.round((traits.formality || 0.3) * 100)]);
-        setWit([Math.round((traits.verbosity || 0.5) * 100)]);
+    let cancelled = false;
+
+    async function load() {
+      if (!isLoaded) return;
+      if (!user) {
+        setLoading(false);
+        return;
       }
+
+      setLoading(true);
+      const token = await getToken();
+      const [budgetRes, pubMetricsRes] = await Promise.all([
+        token ? api.getBudgetMetrics(token) : Promise.resolve({ data: null, error: null }),
+        api.getPublicMetrics(),
+      ]);
+
+      if (cancelled) return;
+      if (budgetRes.data) setBudgetData(budgetRes.data);
+      if (pubMetricsRes.data) setLatency(pubMetricsRes.data);
+
+      const resolvedHandle =
+        budgetRes.data?.persona_handle || user.username || '';
+
+      if (!resolvedHandle) {
+        setMissingPersona(true);
+        setLoading(false);
+        return;
+      }
+
+      setHandle(resolvedHandle);
+      const personaRes = await api.getPersona(resolvedHandle);
+      if (cancelled) return;
+
+      if (!personaRes.data) {
+        setMissingPersona(!budgetRes.data?.persona_handle);
+        setLoading(false);
+        return;
+      }
+
+      const p = personaRes.data;
+      setMissingPersona(false);
+      setPersona(p);
+      setDisplayName(p.display_name || '');
+      setBio(p.bio || '');
+      setSystemPrompt(p.system_prompt || '');
+      const traits = (p.traits || {}) as Record<string, number>;
+      setHumor([Math.round((typeof traits.humor === 'number' ? traits.humor : 0.7) * 100)]);
+      setFormality([
+        Math.round((typeof traits.formality === 'number' ? traits.formality : 0.35) * 100),
+      ]);
+      setVerbosity([
+        Math.round((typeof traits.verbosity === 'number' ? traits.verbosity : 0.5) * 100),
+      ]);
+
+      if (token) {
+        const [avRes, voRes] = await Promise.all([
+          api.avatars.versions(resolvedHandle, token),
+          api.voice.listModels(resolvedHandle, token),
+        ]);
+        if (!cancelled) {
+          if (avRes.data) setAvatarInfo(avRes.data);
+          if (voRes.data) setVoiceInfo(voRes.data);
+        }
+      }
+
       setLoading(false);
     }
-    if (isLoaded) loadPersona();
-  }, [user, isLoaded]);
 
-  const handleSave = async () => {
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isLoaded, getToken]);
+
+  const handleSavePersonality = async () => {
     if (!persona) return;
     setSaving(true);
-    await api.updatePersona(persona.handle, {
-      display_name: displayName,
-      system_prompt: systemBio,
-      avatar_glb_url: avatarGlb,
-      voice_config: {
-        ...persona.voice_config,
-        voice: "en-US-ChristopherNeural",
+    setSaveNotice(null);
+    const token = await getToken();
+    if (!token) {
+      setSaving(false);
+      setSaveNotice({ ok: false, text: 'Session expired. Please sign in again.' });
+      return;
+    }
+
+    const { error } = await api.updatePersona(
+      persona.handle,
+      {
+        display_name: displayName.trim() || persona.display_name,
+        bio,
+        system_prompt: systemPrompt,
+        traits: {
+          ...persona.traits,
+          humor: Number((humor[0] / 100).toFixed(2)),
+          formality: Number((formality[0] / 100).toFixed(2)),
+          verbosity: Number((verbosity[0] / 100).toFixed(2)),
+        },
       },
-      traits: {
-        humor: warmth[0] / 100,
-        formality: pacing[0] / 100,
-        verbosity: wit[0] / 100,
-      },
-    });
+      token
+    );
+
     setSaving(false);
+    if (error) {
+      setSaveNotice({ ok: false, text: `Save failed: ${error}` });
+    } else {
+      setPersona((prev) =>
+        prev
+          ? {
+              ...prev,
+              display_name: displayName.trim() || prev.display_name,
+              bio,
+              system_prompt: systemPrompt,
+              traits: {
+                ...prev.traits,
+                humor: humor[0] / 100,
+                formality: formality[0] / 100,
+                verbosity: verbosity[0] / 100,
+              },
+            }
+          : prev
+      );
+      setSaveNotice({ ok: true, text: 'Personality & system prompt saved.' });
+    }
   };
 
-  const embedScript = `<script src="${process.env.NEXT_PUBLIC_APP_URL || 'https://parame.harshalsp.com'}/widget.js" data-twin="${persona?.handle || 'harshal'}"></script>`;
+  const handleRunPreview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!persona || !previewPrompt.trim()) return;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    setPreviewReply(null);
+    setPreviewMood(null);
+
+    const token = await getToken();
+    const { data, error } = await api.chat(
+      {
+        persona_handle: persona.handle,
+        message: previewPrompt.trim(),
+        channel: 'web',
+        draft_personality: {
+          humor: Number((humor[0] / 100).toFixed(2)),
+          formality: Number((formality[0] / 100).toFixed(2)),
+          verbosity: Number((verbosity[0] / 100).toFixed(2)),
+        },
+        draft_system_prompt: systemPrompt,
+      },
+      token
+    );
+
+    setPreviewLoading(false);
+    if (error || !data) {
+      setPreviewError(error || 'Preview request failed.');
+      return;
+    }
+    setPreviewReply(data.reply);
+    setPreviewMood(data.mood);
+  };
+
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://parame.harshalsp.com';
+  const embedScript = `<script src="${appUrl}/widget.js" data-twin="${handle || 'harshal'}"></script>`;
 
   const copyEmbed = () => {
     navigator.clipboard.writeText(embedScript);
@@ -107,249 +275,502 @@ export default function DashboardPage() {
 
   if (!isLoaded || loading) {
     return (
-      <div className="min-h-screen bg-[#070604] text-[#f5f1e8] flex items-center justify-center">
-        <Loader2 className="w-8 h-8 animate-spin text-amber-400" />
+      <div className="flex min-h-screen items-center justify-center bg-void text-ink-primary">
+        <div className="flex items-center gap-3 font-mono text-xs uppercase tracking-[0.08em] text-ink-secondary">
+          <Loader2 className="h-4 w-4 animate-spin text-signal" />
+          <span>Loading Operate console…</span>
+        </div>
       </div>
     );
   }
 
   if (!user) {
     return (
-      <div className="min-h-screen bg-[#070604] text-[#f5f1e8] flex items-center justify-center">
-        <div className="text-center space-y-4">
-          <div className="text-2xl font-bold text-white">Sign In Required</div>
-          <p className="text-stone-400 text-sm">Please sign in to access your Creator Studio.</p>
-          <Link href="/sign-in" className="ks-button-primary text-xs">
-            <span>Sign In</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </Link>
-        </div>
+      <div className="flex min-h-screen items-center justify-center bg-void p-6 text-ink-primary">
+        <Card className="w-full max-w-sm">
+          <CardHeader>
+            <CardTitle>Sign In Required</CardTitle>
+            <CardDescription>
+              Authenticate to manage your ParaMe digital twin.
+            </CardDescription>
+          </CardHeader>
+          <CardFooter>
+            <Link href="/sign-in" className="caliper-btn-signal w-full">
+              <span>Sign In</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </CardFooter>
+        </Card>
       </div>
     );
   }
 
-  const handle = user.username || 'harshal';
+  const activeAvatar = avatarInfo?.versions?.find((v) => v.is_active) ?? null;
+  const activeVoiceVer = voiceInfo?.active_voice_version ?? 0;
+  const activeVoiceModels = (voiceInfo?.models ?? []).filter((m) => m.active);
+  const email = user.primaryEmailAddress?.emailAddress || null;
 
   return (
-    <div className="min-h-screen bg-[#070604] text-[#f5f1e8] flex flex-col selection:bg-amber-500/30 selection:text-amber-200">
+    <div className="flex min-h-screen flex-col bg-void text-ink-primary lg:flex-row">
+      <Sidebar
+        active={tab}
+        handle={handle || null}
+        email={email}
+        onSelectTab={handleSelectTab}
+      />
 
-      <header className="border-b border-white/[0.07] bg-[#0a0806]/85 backdrop-blur-2xl px-6 py-4 sticky top-0 z-40">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
-          <div className="flex items-center gap-3.5">
-            <Link href="/" className="w-8 h-8 rounded-lg bg-gradient-to-br from-amber-200 via-amber-400 to-amber-600 p-[1px]">
-              <div className="w-full h-full bg-[#070604] rounded-[7px] flex items-center justify-center font-bold text-amber-300 text-sm">
-                P
-              </div>
-            </Link>
+      <div className="flex-1 min-w-0">
+        <header className="border-b border-hairline bg-void px-6 py-4">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
             <div>
-              <h1 className="text-sm font-semibold text-white">Creator Studio</h1>
-              <p className="text-[11px] font-mono text-stone-400">
-                {user.primaryEmailAddress?.emailAddress || user.firstName || 'Creator'}
-              </p>
+              <div className="caliper-label">
+                Operate / {tab === 'overview' ? 'Overview' : tab === 'personality' ? 'Personality Lab' : 'Channels'}
+              </div>
+              <h1 className="mt-1 text-xl font-semibold tracking-tight text-ink-primary">
+                {persona?.display_name || user.firstName || 'Creator Console'}
+              </h1>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {handle && (
+                <Link
+                  href={`/u/${handle}`}
+                  target="_blank"
+                  className="caliper-btn-ghost"
+                >
+                  <span>Live Twin</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </Link>
+              )}
+              <Link href="/dashboard/onboarding" className="caliper-btn-signal">
+                <Rocket className="h-3.5 w-3.5" />
+                <span>{missingPersona ? 'Create Twin' : 'Onboarding'}</span>
+              </Link>
             </div>
           </div>
+        </header>
 
-          <div className="flex items-center gap-3">
-            <Link
-              href={`/u/${handle}`}
-              target="_blank"
-              className="px-4 py-2 rounded-full bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-mono flex items-center gap-1.5 transition-all shadow-[0_0_15px_rgba(212,175,55,0.15)]"
-            >
-              <span>View Live Twin (/u/{handle})</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </Link>
+        <main className="mx-auto max-w-6xl space-y-6 p-6">
+          {missingPersona && (
+            <Card className="border-signal bg-signal-wash">
+              <CardHeader>
+                <CardTitle>No Digital Twin Yet</CardTitle>
+                <CardDescription className="text-ink-primary">
+                  Create your persona handle to unlock Face Studio, Voice Studio, Memory Vault, and Personality controls. Starts immediately on default GLB + T3 Edge-TTS.
+                </CardDescription>
+              </CardHeader>
+              <CardFooter>
+                <Link href="/dashboard/onboarding" className="caliper-btn-signal">
+                  <span>Start Onboarding</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </CardFooter>
+            </Card>
+          )}
 
-            <div className="pl-2 border-l border-white/10 flex items-center">
-              <UserButton afterSignOutUrl="/" />
-            </div>
-          </div>
-        </div>
-      </header>
-
-      <main className="max-w-7xl mx-auto w-full p-6 flex-1 space-y-8">
-
-        <Tabs value={activeTab} onValueChange={setActiveTab}>
-          <TabsList>
-            <TabsTrigger value="avatar" icon={<Layers className="w-3.5 h-3.5" />}>1. 3D Avatar (Avaturn)</TabsTrigger>
-            <TabsTrigger value="voice" icon={<Mic className="w-3.5 h-3.5" />}>2. Voice Calibration</TabsTrigger>
-            <TabsTrigger value="memory" icon={<Database className="w-3.5 h-3.5" />}>3. Memory Vault & RAG</TabsTrigger>
-            <TabsTrigger value="channels" icon={<Bot className="w-3.5 h-3.5" />}>4. Omnichannel & Embed</TabsTrigger>
-          </TabsList>
-
-          <TabsContent value="avatar">
+          {tab === 'overview' && (
             <div className="space-y-6">
-              <AvaturnCreator onAvatarExported={(url) => setAvatarGlb(url)} />
+              {/* Top KPI row */}
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                <Card>
+                  <CardHeader className="pb-2">
+                    <div className="flex items-center justify-between">
+                      <span className="caliper-label">Conversations</span>
+                      <MessageSquare className="h-3.5 w-3.5 text-ink-muted" />
+                    </div>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
+                      {budgetData?.counts.conversations ?? 0}
+                    </div>
+                    <p className="mt-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
+                      Unique sessions
+                    </p>
+                  </CardContent>
+                </Card>
 
-              <Card>
-                <CardHeader>
-                  <CardTitle>Active 3D Model Configuration</CardTitle>
-                  <CardDescription>Manage your ARKit 52 rigged mesh URL</CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  <div className="space-y-2">
-                    <Label>ARKit 52 Textured Mesh URL (.GLB)</Label>
-                    <Input
-                      value={avatarGlb}
-                      onChange={(e) => setAvatarGlb(e.target.value)}
-                      placeholder="https://models.readyplayer.me/..."
-                    />
-                  </div>
-                </CardContent>
-                <CardFooter>
-                  <Button onClick={handleSave} disabled={saving} className="w-full">
-                    {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                    <span>{saving ? 'Saving...' : 'Save Changes'}</span>
-                  </Button>
-                </CardFooter>
-              </Card>
+                <Card>
+                  <CardHeader className="pb-2">
+                    <div className="flex items-center justify-between">
+                      <span className="caliper-label">Songs</span>
+                      <Music2 className="h-3.5 w-3.5 text-ink-muted" />
+                    </div>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
+                      {budgetData?.counts.songs ?? 0}
+                    </div>
+                    <Link
+                      href="/dashboard/songs"
+                      className="mt-1 inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.06em] text-signal hover:underline"
+                    >
+                      Open vault <ArrowRight className="h-3 w-3" />
+                    </Link>
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-2">
+                    <div className="flex items-center justify-between">
+                      <span className="caliper-label">Memories</span>
+                      <Database className="h-3.5 w-3.5 text-ink-muted" />
+                    </div>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
+                      {budgetData?.counts.memories ?? 0}
+                    </div>
+                    <Link
+                      href="/dashboard/memories"
+                      className="mt-1 inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.06em] text-signal hover:underline"
+                    >
+                      Manage RAG <ArrowRight className="h-3 w-3" />
+                    </Link>
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-2">
+                    <div className="flex items-center justify-between">
+                      <span className="caliper-label">Measured Latency</span>
+                      <Activity className="h-3.5 w-3.5 text-state-live" />
+                    </div>
+                  </CardHeader>
+                  <CardContent>
+                    {latency && latency.p50_ms !== null ? (
+                      <>
+                        <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
+                          {Math.round(latency.p50_ms)} ms
+                        </div>
+                        <p className="mt-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted tabular-nums">
+                          P95 {latency.p95_ms !== null ? `${Math.round(latency.p95_ms)} ms` : '—'} · N={latency.sample_count}
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="font-mono text-lg font-medium text-ink-secondary">
+                          Collecting
+                        </div>
+                        <p className="mt-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted tabular-nums">
+                          {latency?.sample_count ?? 0}/10 samples (30d)
+                        </p>
+                      </>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+
+              {/* Budget + Active Models */}
+              <div className="grid gap-4 lg:grid-cols-3">
+                <BudgetMeter
+                  className="lg:col-span-2"
+                  provider={budgetData?.provider || 'modal'}
+                  spentCents={budgetData?.spent_cents ?? 0}
+                  capCents={budgetData?.cap_cents ?? 2500}
+                />
+
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Active Studio Builds</CardTitle>
+                    <CardDescription>Live face &amp; voice versions</CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="caliper-label">Face Version</div>
+                        <div className="mt-0.5 font-mono text-xs text-ink-primary">
+                          {activeAvatar
+                            ? `v${activeAvatar.version} · ${activeAvatar.kind.toUpperCase()}`
+                            : 'Default GLB'}
+                        </div>
+                      </div>
+                      <Link href="/dashboard/face" className="caliper-btn-ghost px-3 py-1.5 text-[11px]">
+                        <Camera className="h-3.5 w-3.5" />
+                        <span>Studio</span>
+                      </Link>
+                    </div>
+                    <Separator />
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="caliper-label">Voice Version</div>
+                        <div className="mt-0.5 font-mono text-xs text-ink-primary">
+                          {activeVoiceVer > 0
+                            ? `v${activeVoiceVer} · ${activeVoiceModels.length} tier${activeVoiceModels.length === 1 ? '' : 's'}`
+                            : 'T3 Edge-TTS'}
+                        </div>
+                      </div>
+                      <Link href="/dashboard/voice" className="caliper-btn-ghost px-3 py-1.5 text-[11px]">
+                        <Mic className="h-3.5 w-3.5" />
+                        <span>Studio</span>
+                      </Link>
+                    </div>
+                  </CardContent>
+                </Card>
+              </div>
             </div>
-          </TabsContent>
+          )}
 
-          <TabsContent value="voice">
-            <div className="space-y-6">
-              <VoiceRecorder handle={handle} />
-
-              <Card>
+          {tab === 'personality' && (
+            <div className="grid gap-6 lg:grid-cols-5">
+              <Card className="lg:col-span-3">
                 <CardHeader>
-                  <CardTitle className="flex items-center gap-2">
-                    <Sliders className="w-4 h-4 text-amber-400" />
-                    Voice Traits & Latent Modulation
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-6">
-                  <div className="space-y-2">
-                    <div className="flex justify-between text-xs text-stone-400 font-mono">
-                      <span>Warmth & Resonance</span>
-                      <span className="text-amber-300">{warmth[0]}%</span>
-                    </div>
-                    <Slider value={warmth} onValueChange={setWarmth} max={100} />
-                  </div>
-                  <div className="space-y-2">
-                    <div className="flex justify-between text-xs text-stone-400 font-mono">
-                      <span>Pacing / Cadence</span>
-                      <span className="text-amber-300">{pacing[0]}%</span>
-                    </div>
-                    <Slider value={pacing} onValueChange={setPacing} max={100} />
-                  </div>
-                  <div className="space-y-2">
-                    <div className="flex justify-between text-xs text-stone-400 font-mono">
-                      <span>Wit & Conciseness</span>
-                      <span className="text-amber-300">{wit[0]}%</span>
-                    </div>
-                    <Slider value={wit} onValueChange={setWit} max={100} />
-                  </div>
-                </CardContent>
-                <CardFooter>
-                  <Button onClick={handleSave} disabled={saving} className="w-full">
-                    {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                    <span>{saving ? 'Saving...' : 'Save Voice Traits'}</span>
-                  </Button>
-                </CardFooter>
-              </Card>
-            </div>
-          </TabsContent>
-
-          <TabsContent value="memory">
-            <div className="space-y-6">
-              <Card>
-                <CardHeader>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-3">
                     <div>
                       <CardTitle className="flex items-center gap-2">
-                        <ImageIcon className="w-4 h-4 text-amber-400" />
-                        Autobiographical Memory Archive
+                        <Sliders className="h-4 w-4 text-signal" />
+                        Personality Lab
                       </CardTitle>
-                      <CardDescription>Connect Google Photos to automatically index life moments</CardDescription>
+                      <CardDescription>
+                        Tune traits and system prompt. Preview unsaved drafts live before publishing.
+                      </CardDescription>
                     </div>
-                    <Button variant="ghost" size="sm" className="text-xs">
-                      Connect Google Photos
-                    </Button>
+                    <Badge variant="secondary">Draft Live</Badge>
                   </div>
                 </CardHeader>
-                <CardContent className="space-y-4">
+                <CardContent className="space-y-5">
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="space-y-2">
+                      <Label htmlFor="dash-display-name">Display Name</Label>
+                      <Input
+                        id="dash-display-name"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="dash-bio">Public Bio</Label>
+                      <Input
+                        id="dash-bio"
+                        value={bio}
+                        onChange={(e) => setBio(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <Separator />
+
+                  <div className="space-y-4">
+                    <div className="space-y-2">
+                      <div className="flex justify-between font-mono text-[11px] uppercase tracking-[0.06em]">
+                        <Label htmlFor="trait-humor">Humor</Label>
+                        <span className="tabular-nums text-signal">{humor[0]}%</span>
+                      </div>
+                      <Slider
+                        id="trait-humor"
+                        value={humor}
+                        onValueChange={setHumor}
+                        min={0}
+                        max={100}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex justify-between font-mono text-[11px] uppercase tracking-[0.06em]">
+                        <Label htmlFor="trait-formality">Formality</Label>
+                        <span className="tabular-nums text-signal">{formality[0]}%</span>
+                      </div>
+                      <Slider
+                        id="trait-formality"
+                        value={formality}
+                        onValueChange={setFormality}
+                        min={0}
+                        max={100}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex justify-between font-mono text-[11px] uppercase tracking-[0.06em]">
+                        <Label htmlFor="trait-verbosity">Verbosity</Label>
+                        <span className="tabular-nums text-signal">{verbosity[0]}%</span>
+                      </div>
+                      <Slider
+                        id="trait-verbosity"
+                        value={verbosity}
+                        onValueChange={setVerbosity}
+                        min={0}
+                        max={100}
+                      />
+                    </div>
+                  </div>
+
                   <div className="space-y-2">
-                    <Label>Persona Autobiographical System Prompt</Label>
+                    <Label htmlFor="dash-system-prompt">System Prompt</Label>
                     <Textarea
-                      rows={5}
-                      value={systemBio}
-                      onChange={(e) => setSystemBio(e.target.value)}
-                      className="font-mono"
+                      id="dash-system-prompt"
+                      rows={6}
+                      className="font-mono leading-relaxed"
+                      value={systemPrompt}
+                      onChange={(e) => setSystemPrompt(e.target.value)}
+                      placeholder="Describe how your twin thinks, speaks, and references memories…"
                     />
                   </div>
+
+                  {saveNotice && (
+                    <div
+                      className="rounded-control border px-3 py-2 font-mono text-[11px]"
+                      style={{
+                        borderColor: saveNotice.ok ? 'var(--state-live)' : 'var(--state-error)',
+                        color: saveNotice.ok ? 'var(--state-live)' : 'var(--state-error)',
+                        backgroundColor: saveNotice.ok
+                          ? 'color-mix(in srgb, var(--state-live) 10%, transparent)'
+                          : 'color-mix(in srgb, var(--state-error) 10%, transparent)',
+                      }}
+                    >
+                      {saveNotice.text}
+                    </div>
+                  )}
                 </CardContent>
                 <CardFooter>
-                  <Button onClick={handleSave} disabled={saving} className="w-full">
-                    {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                    <span>{saving ? 'Saving...' : 'Save System Prompt'}</span>
+                  <Button
+                    onClick={handleSavePersonality}
+                    disabled={saving || !persona}
+                    className="w-full"
+                  >
+                    {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                    <span>{saving ? 'Saving…' : 'Save Personality'}</span>
                   </Button>
                 </CardFooter>
               </Card>
-            </div>
-          </TabsContent>
 
-          <TabsContent value="channels">
-            <div className="space-y-6">
-              <Card>
+              <Card className="lg:col-span-2 flex flex-col">
                 <CardHeader>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <CardTitle className="flex items-center gap-2">
-                        <Code className="w-4 h-4 text-amber-400" />
-                        Embeddable Web Widget
-                      </CardTitle>
-                      <CardDescription>Add your 3D digital twin to your personal website</CardDescription>
+                  <CardTitle>Live Sample Preview</CardTitle>
+                  <CardDescription>
+                    Calls <code className="font-mono text-ink-primary">POST /api/twin/chat</code> with unsaved draft traits. Does not log to analytics.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="flex-1 space-y-4">
+                  <form onSubmit={handleRunPreview} className="space-y-3">
+                    <div className="space-y-2">
+                      <Label htmlFor="preview-prompt">Test Message</Label>
+                      <Textarea
+                        id="preview-prompt"
+                        rows={3}
+                        value={previewPrompt}
+                        onChange={(e) => setPreviewPrompt(e.target.value)}
+                        placeholder="Ask your draft twin a question…"
+                      />
                     </div>
                     <Button
-                      onClick={copyEmbed}
-                      size="sm"
-                      className="text-xs"
+                      type="submit"
+                      variant="ghost"
+                      disabled={previewLoading || !persona || !previewPrompt.trim()}
+                      className="w-full"
                     >
-                      {copiedSnippet ? <Check className="w-3.5 h-3.5" /> : <Share2 className="w-3.5 h-3.5" />}
-                      <span>{copiedSnippet ? 'Copied!' : 'Copy Script Tag'}</span>
+                      {previewLoading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      <span>{previewLoading ? 'Sampling…' : 'Run Draft Preview'}</span>
+                    </Button>
+                  </form>
+
+                  {previewError && (
+                    <div
+                      className="rounded-control border p-3 text-xs"
+                      style={{
+                        borderColor: 'var(--state-error)',
+                        color: 'var(--state-error)',
+                        backgroundColor: 'color-mix(in srgb, var(--state-error) 10%, transparent)',
+                      }}
+                    >
+                      {previewError}
+                    </div>
+                  )}
+
+                  {previewReply && (
+                    <div className="space-y-2 rounded-control border border-hairline bg-well p-3.5">
+                      <div className="flex items-center justify-between">
+                        <span className="caliper-label">Draft Reply</span>
+                        {previewMood && <Badge variant="default">{previewMood}</Badge>}
+                      </div>
+                      <p className="text-xs leading-relaxed text-ink-primary">{previewReply}</p>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+          )}
+
+          {tab === 'channels' && (
+            <div className="space-y-6">
+              <Card>
+                <CardHeader>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <CardTitle className="flex items-center gap-2">
+                        <Code className="h-4 w-4 text-signal" />
+                        Embeddable Web Widget
+                      </CardTitle>
+                      <CardDescription>
+                        Drop your digital twin onto any website with a single script tag.
+                      </CardDescription>
+                    </div>
+                    <Button onClick={copyEmbed} size="sm">
+                      {copiedSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      <span>{copiedSnippet ? 'Copied' : 'Copy Script'}</span>
                     </Button>
                   </div>
                 </CardHeader>
                 <CardContent>
-                  <div className="p-3.5 rounded-xl bg-black/60 border border-white/[0.08] font-mono text-xs text-amber-200/90 overflow-x-auto">
+                  <div className="overflow-x-auto rounded-control border border-hairline bg-well p-3.5 font-mono text-xs text-ink-primary">
                     <code>{embedScript}</code>
                   </div>
                 </CardContent>
               </Card>
 
-              <div className="grid md:grid-cols-2 gap-6">
+              <div className="grid gap-4 md:grid-cols-2">
                 <Card>
                   <CardHeader>
-                    <div className="flex items-center justify-between">
-                      <CardTitle>Telegram Bot & VIP Live Takeover</CardTitle>
+                    <div className="flex items-center justify-between gap-2">
+                      <CardTitle className="flex items-center gap-2">
+                        <Bot className="h-4 w-4 text-ink-muted" />
+                        Telegram &amp; Live Takeover
+                      </CardTitle>
                       <Badge variant="success">Active</Badge>
                     </div>
                   </CardHeader>
                   <CardContent>
-                    <p className="text-xs text-stone-400 leading-relaxed">
-                      Transcribes incoming voice notes and pings you on Telegram with a 1-click live takeover button whenever someone discusses hiring or contracts.
+                    <p className="text-xs leading-relaxed text-ink-secondary">
+                      Transcribes incoming voice notes and pings your Telegram with a one-click takeover console link whenever VIP or contract topics arise.
                     </p>
                   </CardContent>
                 </Card>
 
                 <Card>
                   <CardHeader>
-                    <div className="flex items-center justify-between">
-                      <CardTitle>Meta WhatsApp Cloud API</CardTitle>
+                    <div className="flex items-center justify-between gap-2">
+                      <CardTitle className="flex items-center gap-2">
+                        <MessageSquare className="h-4 w-4 text-ink-muted" />
+                        WhatsApp Cloud API
+                      </CardTitle>
                       <Badge variant="secondary">Configured</Badge>
                     </div>
                   </CardHeader>
                   <CardContent>
-                    <p className="text-xs text-stone-400 leading-relaxed">
-                      Free 1,000 service conversations/month to respond to inquiries on WhatsApp automatically.
+                    <p className="text-xs leading-relaxed text-ink-secondary">
+                      Responds to inbound service conversations through the Meta Cloud API webhook with full RAG memory recall.
                     </p>
                   </CardContent>
                 </Card>
               </div>
             </div>
-          </TabsContent>
-        </Tabs>
-
-      </main>
+          )}
+        </main>
+      </div>
     </div>
+  );
+}
+
+export default function DashboardPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-void text-ink-primary">
+          <Loader2 className="h-5 w-5 animate-spin text-signal" />
+        </div>
+      }
+    >
+      <DashboardInner />
+    </Suspense>
   );
 }

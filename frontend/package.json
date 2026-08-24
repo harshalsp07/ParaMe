@@ -6,7 +6,7 @@
     "dev": "next dev",
     "prebuild": "node scripts/copy-wasm.mjs",
     "build": "next build",
-    "build:cloudflare": "opennextjs-cloudflare build",
+    "build:cloudflare": "node scripts/copy-wasm.mjs && opennextjs-cloudflare build",
     "deploy": "opennextjs-cloudflare build && wrangler deploy",
     "start": "next start",
     "lint": "next lint",

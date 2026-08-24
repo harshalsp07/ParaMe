@@ -146,6 +146,49 @@ export interface PublicMetricsResponse {
   p95_ms: number | null;
 }
 
+export interface BudgetMetricsResponse {
+  provider: string;
+  spent_cents: number;
+  cap_cents: number;
+  pct: number;
+  persona_handle: string | null;
+  counts: {
+    conversations: number;
+    songs: number;
+    memories: number;
+  };
+}
+
+export interface CreatePersonaRequest {
+  handle: string;
+  display_name?: string;
+  bio?: string;
+  system_prompt?: string;
+  avatar_glb_url?: string;
+  is_public?: boolean;
+  voice_config?: Record<string, unknown>;
+  traits?: Record<string, unknown>;
+  social_links?: Record<string, unknown>;
+}
+
+export interface CreatePersonaResponse {
+  status: string;
+  id: string;
+  handle: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  image_url: string | null;
+  media_url: string | null;
+  caption: string;
+  narrative_text: string;
+  source_type: string;
+  metadata: Record<string, unknown>;
+  date: string | null;
+  score?: number;
+}
+
 export interface LyricWordTiming {
   word?: string;
   text?: string;
@@ -656,8 +699,21 @@ export const api = {
   getPersona: (handle: string) =>
     request<Persona>(`/api/personas/${encodeURIComponent(handle)}`),
 
+  createPersona: (payload: CreatePersonaRequest, token: string) =>
+    request<CreatePersonaResponse>(`/api/personas`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    }),
+
   getPublicMetrics: () =>
     request<PublicMetricsResponse>(`/api/metrics/public`),
+
+  getBudgetMetrics: (token: string) =>
+    request<BudgetMetricsResponse>(`/api/metrics/budget`, {
+      method: 'GET',
+      headers: authHeaders(token),
+    }),
 
   updatePersona: (
     handle: string,
@@ -673,16 +729,77 @@ export const api = {
       }
     ),
 
-  chat: (payload: {
-    persona_handle: string;
-    message: string;
-    channel?: string;
-    session_id?: string;
-  }) =>
+  chat: (
+    payload: {
+      persona_handle: string;
+      message: string;
+      channel?: string;
+      session_id?: string;
+      draft_personality?: Record<string, number>;
+      draft_system_prompt?: string;
+    },
+    token?: string | null
+  ) =>
     request<ChatResponse>(`/api/twin/chat`, {
       method: 'POST',
+      headers: authHeaders(token),
       body: JSON.stringify(payload),
     }),
+
+  listMemories: (handle: string, q?: string, limit = 50) => {
+    const params = new URLSearchParams({ handle, limit: String(limit) });
+    if (q && q.trim()) {
+      params.set('q', q.trim());
+    }
+    return request<{ memories: MemoryItem[]; count: number }>(
+      `/api/memories?${params.toString()}`
+    );
+  },
+
+  async createMemory(
+    payload:
+      | FormData
+      | {
+          handle: string;
+          narrative_text: string;
+          source_type?: string;
+          captured_at?: string;
+          media_url?: string;
+        },
+    token: string
+  ): Promise<{ data: MemoryItem | null; error: string | null }> {
+    try {
+      const isFormData = typeof FormData !== 'undefined' && payload instanceof FormData;
+      const headers: HeadersInit = isFormData
+        ? authHeaders(token)
+        : { 'Content-Type': 'application/json', ...authHeaders(token) };
+      const res = await fetch(`${API_BASE}/api/memories`, {
+        method: 'POST',
+        headers,
+        body: isFormData ? payload : JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        return { data: null, error: text || `HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as MemoryItem;
+      return { data, error: null };
+    } catch (err) {
+      return {
+        data: null,
+        error: err instanceof Error ? err.message : 'Network error',
+      };
+    }
+  },
+
+  deleteMemory: (memoryId: string, token: string) =>
+    request<{ status: string; id: string }>(
+      `/api/memories/${encodeURIComponent(memoryId)}`,
+      {
+        method: 'DELETE',
+        headers: authHeaders(token),
+      }
+    ),
 
   async chatStream(
     req: ChatStreamRequest,
