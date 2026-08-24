@@ -5,6 +5,14 @@ import { pathToFileURL } from 'url';
 import { NextRequest } from 'next/server';
 import middleware from '@/middleware';
 
+function unwrapRes(value: Response | void | null | undefined): Response {
+  expect(value).toBeDefined();
+  if (!value) {
+    throw new Error('Expected middleware response to be defined');
+  }
+  return value;
+}
+
 describe('middleware API proxy', () => {
   const originalApiBaseUrl = process.env.API_BASE_URL;
 
@@ -20,9 +28,7 @@ describe('middleware API proxy', () => {
     process.env.API_BASE_URL = 'https://api.example.com';
     const req = new NextRequest('https://app.example.com/api/personas/harshal?include=bio');
 
-    const res = await middleware(req, {} as never);
-
-    expect(res).toBeDefined();
+    const res = unwrapRes(await middleware(req, {} as never));
     expect(res.headers.get('x-middleware-rewrite')).toBe(
       'https://api.example.com/api/personas/harshal?include=bio'
     );
@@ -32,9 +38,7 @@ describe('middleware API proxy', () => {
     delete process.env.API_BASE_URL;
     const req = new NextRequest('https://app.example.com/api/personas/harshal');
 
-    const res = await middleware(req, {} as never);
-
-    expect(res).toBeDefined();
+    const res = unwrapRes(await middleware(req, {} as never));
     expect(res.status).toBe(503);
     expect(res.headers.get('x-middleware-rewrite')).toBeNull();
     const body = await res.json();
@@ -45,9 +49,7 @@ describe('middleware API proxy', () => {
     process.env.API_BASE_URL = '   ';
     const req = new NextRequest('https://app.example.com/api/personas/harshal');
 
-    const res = await middleware(req, {} as never);
-
-    expect(res).toBeDefined();
+    const res = unwrapRes(await middleware(req, {} as never));
     expect(res.status).toBe(503);
     expect(res.headers.get('x-middleware-rewrite')).toBeNull();
     const body = await res.json();
@@ -58,9 +60,7 @@ describe('middleware API proxy', () => {
     process.env.API_BASE_URL = 'not-a-url';
     const req = new NextRequest('https://app.example.com/api/personas/harshal');
 
-    const res = await middleware(req, {} as never);
-
-    expect(res).toBeDefined();
+    const res = unwrapRes(await middleware(req, {} as never));
     expect(res.status).toBe(503);
     expect(res.headers.get('x-middleware-rewrite')).toBeNull();
     const body = await res.json();
@@ -71,9 +71,7 @@ describe('middleware API proxy', () => {
     process.env.API_BASE_URL = 'https://api.example.com';
     const req = new NextRequest('https://app.example.com/api/configure');
 
-    const res = await middleware(req, {} as never);
-
-    expect(res).toBeDefined();
+    const res = unwrapRes(await middleware(req, {} as never));
     expect(res.headers.get('x-middleware-rewrite')).toBe('https://api.example.com/api/configure');
   });
 
@@ -85,7 +83,7 @@ describe('middleware API proxy', () => {
     delete process.env.CLERK_SECRET_KEY;
     try {
       const req = new NextRequest('https://app.example.com/api/config');
-      const res = await middleware(req, {} as never);
+      const res = unwrapRes(await middleware(req, {} as never));
       expect(res.headers.get('x-middleware-rewrite')).toBeNull();
       expect(res.headers.get('x-middleware-next')).toBe('1');
     } finally {
@@ -118,9 +116,7 @@ describe('middleware Clerk fail-closed guard', () => {
     delete env.CLERK_SECRET_KEY;
     const req = new NextRequest('https://app.example.com/dashboard');
 
-    const res = await middleware(req, {} as never);
-
-    expect(res).toBeDefined();
+    const res = unwrapRes(await middleware(req, {} as never));
     expect(res.status).toBe(503);
     expect(res.headers.get('x-middleware-next')).toBeNull();
     const body = await res.json();
@@ -133,9 +129,7 @@ describe('middleware Clerk fail-closed guard', () => {
     delete env.CLERK_SECRET_KEY;
     const req = new NextRequest('https://app.example.com/');
 
-    const res = await middleware(req, {} as never);
-
-    expect(res).toBeDefined();
+    const res = unwrapRes(await middleware(req, {} as never));
     expect(res.headers.get('x-middleware-next')).toBe('1');
   });
 });
