@@ -148,9 +148,10 @@ export interface PublicMetricsResponse {
 
 export interface BudgetMetricsResponse {
   provider: string;
-  spent_cents: number;
-  cap_cents: number;
-  pct: number;
+  scope?: 'deployment_shared' | 'restricted' | 'none' | string;
+  spent_cents: number | null;
+  cap_cents: number | null;
+  pct: number | null;
   persona_handle: string | null;
   counts: {
     conversations: number;

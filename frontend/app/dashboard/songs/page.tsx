@@ -41,14 +41,21 @@ export default function SongsDashboardPage() {
       }
 
       const token = await getToken();
-      let resolvedHandle = user.username || '';
-      if (token) {
-        const budgetRes = await api.getBudgetMetrics(token);
-        if (budgetRes.data?.persona_handle) {
-          resolvedHandle = budgetRes.data.persona_handle;
+      if (!token) {
+        if (!cancelled) {
+          setError('Session unavailable. Please sign in again.');
+          setLoading(false);
         }
+        return;
       }
+      const budgetRes = await api.getBudgetMetrics(token);
       if (cancelled) return;
+      if (budgetRes.error || !budgetRes.data) {
+        setError(`Unable to resolve your persona: ${budgetRes.error || 'Unknown error'}`);
+        setLoading(false);
+        return;
+      }
+      const resolvedHandle = budgetRes.data.persona_handle || '';
       setHandle(resolvedHandle);
 
       if (resolvedHandle) {

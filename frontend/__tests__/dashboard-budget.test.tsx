@@ -3,8 +3,16 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { BudgetMeter } from '@/components/dashboard/BudgetMeter';
 import OnboardingPage from '@/app/dashboard/onboarding/page';
+import DashboardPage from '@/app/dashboard/page';
 
 const mockGetToken = jest.fn(async () => 'clerk-test-jwt-123');
+const mockReplace = jest.fn();
+const mockSearchParams = new URLSearchParams();
+
+jest.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: mockReplace }),
+  useSearchParams: () => mockSearchParams,
+}));
 
 jest.mock('@clerk/nextjs', () => ({
   useUser: () => ({
@@ -69,6 +77,102 @@ describe('BudgetMeter color states', () => {
     expect(
       screen.getByText(/HD voice & singing paused; T2\/T3 calls stay online/i)
     ).toBeInTheDocument();
+  });
+
+  it('renders explicit unavailable state on error instead of $0.00 NOMINAL', () => {
+    render(<BudgetMeter spentCents={null} capCents={null} error="HTTP 500" />);
+    const meter = screen.getByTestId('budget-meter');
+    expect(meter).toHaveAttribute('data-state', 'unavailable');
+    expect(screen.getByText('UNAVAILABLE')).toBeInTheDocument();
+    expect(screen.getByText(/Budget telemetry unavailable/i)).toBeInTheDocument();
+    expect(screen.queryByText(/NOMINAL/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\$0\.00/)).not.toBeInTheDocument();
+  });
+
+  it('renders restricted state when deployment spend is operator-gated', () => {
+    render(<BudgetMeter spentCents={null} capCents={null} restricted />);
+    const meter = screen.getByTestId('budget-meter');
+    expect(meter).toHaveAttribute('data-state', 'restricted');
+    expect(screen.getByText(/SHARED CAP/i)).toBeInTheDocument();
+    expect(screen.getByText(/visible only to operators/i)).toBeInTheDocument();
+    expect(screen.queryByText(/NOMINAL/i)).not.toBeInTheDocument();
+  });
+});
+
+describe('DashboardPage persona isolation & budget error handling', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    mockGetToken.mockClear();
+  });
+
+  it('does not fall back to user.username when budget returns persona_handle: null', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL): Promise<Partial<Response>> => {
+      const url = String(input);
+      if (url.includes('/api/metrics/budget')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            provider: 'modal',
+            scope: 'none',
+            spent_cents: 0,
+            cap_cents: 2500,
+            pct: 0,
+            persona_handle: null,
+            counts: { conversations: 0, songs: 0, memories: 0 },
+          }),
+          text: async () => '',
+        };
+      }
+      if (url.includes('/api/metrics/public')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ sample_count: 0, p50_ms: null, p95_ms: null }),
+          text: async () => '',
+        };
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    }) as unknown as typeof fetch;
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/No Digital Twin Yet/i)).toBeInTheDocument();
+    });
+
+    const calledUrls = (global.fetch as jest.Mock).mock.calls.map(([u]) => String(u));
+    expect(calledUrls.some((u) => u.includes('/api/personas/ada'))).toBe(false);
+  });
+
+  it('renders unavailable budget state and dashes when /api/metrics/budget fails', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/metrics/budget')) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({}),
+          text: async () => 'Internal Server Error',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ sample_count: 0, p50_ms: null, p95_ms: null }),
+        text: async () => '',
+      };
+    }) as unknown as typeof fetch;
+
+    render(<DashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('budget-meter')).toHaveAttribute('data-state', 'unavailable');
+    });
+    expect(screen.queryByText(/NOMINAL/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\$0\.00/)).not.toBeInTheDocument();
   });
 });
 

@@ -192,12 +192,60 @@ async def test_budget_metrics_returns_owner_spend_and_counts(clerk_env):
     assert res.status_code == 200
     assert res.json() == {
         "provider": "modal",
+        "scope": "deployment_shared",
         "spent_cents": 1500.0,
         "cap_cents": 2000.0,
         "pct": 75.0,
         "persona_handle": "ada",
         "counts": {"conversations": 7, "songs": 4, "memories": 12},
     }
+
+
+@pytest.mark.asyncio
+async def test_budget_metrics_admin_allowlist_restricts_global_spend(
+    clerk_env, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ADMIN_CLERK_USER_IDS", "user_admin")
+    db = _DashboardFakeDB(
+        personas=[
+            {
+                "id": uuid.uuid4(),
+                "clerk_user_id": "user_creator",
+                "handle": "grace",
+            },
+            {
+                "id": uuid.uuid4(),
+                "clerk_user_id": "user_admin",
+                "handle": "ada",
+            },
+        ],
+        spent_cents=1250.0,
+    )
+    app = _make_app(db, _RecordingBrain())
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        r_creator = await client.get(
+            "/api/metrics/budget",
+            headers={"Authorization": f"Bearer {_sign_jwt('user_creator')}"},
+        )
+        assert r_creator.status_code == 200
+        assert r_creator.json() == {
+            "provider": "modal",
+            "scope": "restricted",
+            "spent_cents": None,
+            "cap_cents": None,
+            "pct": None,
+            "persona_handle": "grace",
+            "counts": {"conversations": 7, "songs": 4, "memories": 12},
+        }
+
+        r_admin = await client.get(
+            "/api/metrics/budget",
+            headers={"Authorization": f"Bearer {_sign_jwt('user_admin')}"},
+        )
+        assert r_admin.status_code == 200
+        assert r_admin.json()["scope"] == "deployment_shared"
+        assert r_admin.json()["spent_cents"] == 1250.0
 
 
 @pytest.mark.asyncio
@@ -295,3 +343,84 @@ async def test_chat_draft_requires_owner_auth_and_applies_overrides(clerk_env):
         assert r_pub.status_code == 200
         assert rec_brain.last_persona.system_prompt == "Saved prompt"
         assert len(db.conversation_logs) == 2
+
+
+@pytest.mark.asyncio
+async def test_chat_draft_validation_rejects_oversized_and_invalid_traits(clerk_env):
+    from pydantic import ValidationError
+
+    persona = {
+        "id": uuid.uuid4(),
+        "clerk_user_id": "user_owner",
+        "handle": "ada",
+        "display_name": "Ada",
+        "bio": "",
+        "system_prompt": "Saved prompt",
+        "avatar_glb_url": "https://example.com/a.glb",
+        "avatar_provider": "lam",
+        "voice_provider": "modal",
+        "voice_config": {},
+        "traits": {},
+        "social_links": {},
+        "is_public": True,
+        "active_avatar_id": None,
+        "active_voice_version": 1,
+        "consent_verified_at": None,
+        "consent_embedding_key": None,
+    }
+    db = _DashboardFakeDB(personas=[persona])
+    app = _make_app(db, _RecordingBrain())
+    owner_token = _sign_jwt("user_owner")
+    headers = {"Authorization": f"Bearer {owner_token}"}
+
+    bad_payloads = [
+        {
+            "persona_handle": "ada",
+            "message": "Hi",
+            "draft_system_prompt": "x" * 4001,
+        },
+        {
+            "persona_handle": "ada",
+            "message": "Hi",
+            "draft_personality": {"humor": 1.5},
+        },
+        {
+            "persona_handle": "ada",
+            "message": "Hi",
+            "draft_personality": {"humor": -0.1},
+        },
+        {
+            "persona_handle": "ada",
+            "message": "Hi",
+            "draft_personality": {"humor": "high"},
+        },
+        {
+            "persona_handle": "ada",
+            "message": "Hi",
+            "draft_personality": {"humor": True},
+        },
+        {
+            "persona_handle": "ada",
+            "message": "Hi",
+            "draft_personality": {"bad-key!": 0.5},
+        },
+        {
+            "persona_handle": "ada",
+            "message": "Hi",
+            "draft_personality": {f"k{i}": 0.5 for i in range(17)},
+        },
+    ]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for body in bad_payloads:
+            res = await client.post("/api/twin/chat", json=body, headers=headers)
+            assert res.status_code == 422, f"Expected 422 for {body!r}, got {res.status_code}"
+
+    # Direct Pydantic validation for non-finite floats (NaN/Inf cannot be serialized in strict JSON)
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValidationError):
+            chat.ChatRequest(
+                persona_handle="ada",
+                message="Hi",
+                draft_personality={"humor": non_finite},
+            )

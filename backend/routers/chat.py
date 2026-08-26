@@ -6,6 +6,8 @@ import base64
 import inspect
 import json
 import logging
+import math
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
@@ -13,7 +15,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -37,6 +39,11 @@ router = APIRouter(prefix="/api/twin", tags=["Twin Chat"])
 TtsHookFn = Callable[[str, Any], Awaitable[dict[str, Any]]]
 
 
+_TRAIT_KEY_RE = re.compile(r"^[a-zA-Z0-9_]{1,40}$")
+MAX_DRAFT_TRAITS = 16
+MAX_DRAFT_SYSTEM_PROMPT_CHARS = 4000
+
+
 class ChatRequest(BaseModel):
     persona_handle: str
     message: str = Field(..., min_length=1)
@@ -44,8 +51,34 @@ class ChatRequest(BaseModel):
     session_id: str | None = None
     history: list[dict[str, str]] = Field(default_factory=list)
     speak: bool = False
-    draft_personality: dict[str, Any] | None = None
-    draft_system_prompt: str | None = None
+    draft_personality: dict[str, float] | None = None
+    draft_system_prompt: str | None = Field(
+        default=None,
+        max_length=MAX_DRAFT_SYSTEM_PROMPT_CHARS,
+    )
+
+    @field_validator("draft_personality", mode="before")
+    @classmethod
+    def _validate_draft_personality(cls, value: Any) -> dict[str, float] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("draft_personality must be an object mapping trait names to numbers")
+        if len(value) > MAX_DRAFT_TRAITS:
+            raise ValueError(f"draft_personality cannot contain more than {MAX_DRAFT_TRAITS} traits")
+        validated: dict[str, float] = {}
+        for raw_key, raw_val in value.items():
+            if not isinstance(raw_key, str) or not _TRAIT_KEY_RE.fullmatch(raw_key):
+                raise ValueError(
+                    "draft_personality keys must be 1-40 alphanumeric or underscore characters"
+                )
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                raise ValueError(f"draft_personality[{raw_key!r}] must be a number between 0.0 and 1.0")
+            num = float(raw_val)
+            if not math.isfinite(num) or num < 0.0 or num > 1.0:
+                raise ValueError(f"draft_personality[{raw_key!r}] must be finite and within [0.0, 1.0]")
+            validated[raw_key] = num
+        return validated
 
 
 class ChatResponse(BaseModel):

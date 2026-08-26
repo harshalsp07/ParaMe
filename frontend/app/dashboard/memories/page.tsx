@@ -61,14 +61,24 @@ export default function MemoriesDashboardPage() {
         return;
       }
       const token = await getToken();
-      let resolvedHandle = user.username || '';
-      if (token) {
-        const budgetRes = await api.getBudgetMetrics(token);
-        if (budgetRes.data?.persona_handle) {
-          resolvedHandle = budgetRes.data.persona_handle;
+      if (!token) {
+        if (!cancelled) {
+          setNotice({ ok: false, text: 'Session unavailable. Please sign in again.' });
+          setLoading(false);
         }
+        return;
       }
+      const budgetRes = await api.getBudgetMetrics(token);
       if (cancelled) return;
+      if (budgetRes.error || !budgetRes.data) {
+        setNotice({
+          ok: false,
+          text: `Unable to resolve your persona: ${budgetRes.error || 'Unknown error'}`,
+        });
+        setLoading(false);
+        return;
+      }
+      const resolvedHandle = budgetRes.data.persona_handle || '';
       setHandle(resolvedHandle);
       if (resolvedHandle) {
         await loadMemories(resolvedHandle);

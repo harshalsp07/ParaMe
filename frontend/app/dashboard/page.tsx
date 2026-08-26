@@ -68,6 +68,7 @@ function DashboardInner() {
   const [loading, setLoading] = useState(true);
 
   const [budgetData, setBudgetData] = useState<BudgetMetricsResponse | null>(null);
+  const [budgetError, setBudgetError] = useState<string | null>(null);
   const [latency, setLatency] = useState<PublicMetricsResponse | null>(null);
   const [avatarInfo, setAvatarInfo] = useState<AvatarVersionsResponse | null>(null);
   const [voiceInfo, setVoiceInfo] = useState<VoiceModelsResponse | null>(null);
@@ -116,20 +117,44 @@ function DashboardInner() {
       }
 
       setLoading(true);
+      setBudgetError(null);
       const token = await getToken();
+      if (!token) {
+        if (!cancelled) {
+          setBudgetData(null);
+          setBudgetError('Authentication token unavailable');
+          setHandle('');
+          setPersona(null);
+          setMissingPersona(false);
+          setLoading(false);
+        }
+        return;
+      }
+
       const [budgetRes, pubMetricsRes] = await Promise.all([
-        token ? api.getBudgetMetrics(token) : Promise.resolve({ data: null, error: null }),
+        api.getBudgetMetrics(token),
         api.getPublicMetrics(),
       ]);
 
       if (cancelled) return;
-      if (budgetRes.data) setBudgetData(budgetRes.data);
       if (pubMetricsRes.data) setLatency(pubMetricsRes.data);
 
-      const resolvedHandle =
-        budgetRes.data?.persona_handle || user.username || '';
+      if (budgetRes.error || !budgetRes.data) {
+        setBudgetData(null);
+        setBudgetError(budgetRes.error || 'Failed to load budget metrics');
+        setHandle('');
+        setPersona(null);
+        setMissingPersona(false);
+        setLoading(false);
+        return;
+      }
+
+      setBudgetData(budgetRes.data);
+      const resolvedHandle = budgetRes.data.persona_handle;
 
       if (!resolvedHandle) {
+        setHandle('');
+        setPersona(null);
         setMissingPersona(true);
         setLoading(false);
         return;
@@ -140,7 +165,8 @@ function DashboardInner() {
       if (cancelled) return;
 
       if (!personaRes.data) {
-        setMissingPersona(!budgetRes.data?.persona_handle);
+        setPersona(null);
+        setMissingPersona(false);
         setLoading(false);
         return;
       }
@@ -381,7 +407,7 @@ function DashboardInner() {
                   </CardHeader>
                   <CardContent>
                     <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
-                      {budgetData?.counts.conversations ?? 0}
+                      {budgetData ? budgetData.counts.conversations : '—'}
                     </div>
                     <p className="mt-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
                       Unique sessions
@@ -398,7 +424,7 @@ function DashboardInner() {
                   </CardHeader>
                   <CardContent>
                     <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
-                      {budgetData?.counts.songs ?? 0}
+                      {budgetData ? budgetData.counts.songs : '—'}
                     </div>
                     <Link
                       href="/dashboard/songs"
@@ -418,7 +444,7 @@ function DashboardInner() {
                   </CardHeader>
                   <CardContent>
                     <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
-                      {budgetData?.counts.memories ?? 0}
+                      {budgetData ? budgetData.counts.memories : '—'}
                     </div>
                     <Link
                       href="/dashboard/memories"
@@ -465,8 +491,10 @@ function DashboardInner() {
                 <BudgetMeter
                   className="lg:col-span-2"
                   provider={budgetData?.provider || 'modal'}
-                  spentCents={budgetData?.spent_cents ?? 0}
-                  capCents={budgetData?.cap_cents ?? 2500}
+                  spentCents={budgetData ? budgetData.spent_cents : null}
+                  capCents={budgetData ? budgetData.cap_cents : null}
+                  restricted={budgetData?.scope === 'restricted'}
+                  error={budgetError}
                 />
 
                 <Card>

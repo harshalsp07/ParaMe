@@ -252,12 +252,28 @@ async def get_public_metrics(db: AsyncSession = Depends(get_db)):
     }
 
 
+def _can_view_deployment_spend(user_sub: str) -> bool:
+    """Allow deployment-wide Modal spend when ADMIN_CLERK_USER_IDS is unset or includes user_sub."""
+    raw = os.environ.get("ADMIN_CLERK_USER_IDS", "").strip()
+    if not raw:
+        return True
+    allowed = {entry.strip() for entry in raw.split(",") if entry.strip()}
+    return user_sub in allowed
+
+
 @public_metrics_router.get("/budget")
 async def get_budget_metrics(
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Return monthly Modal budget usage and overview counts for the signed-in owner."""
+    """Return monthly Modal budget usage and overview counts for the signed-in owner.
+
+    Note: ``usage_ledger`` tracks the shared deployment-wide Modal budget cap (it has
+    no ``persona_id`` column). In single-operator deployments (``ADMIN_CLERK_USER_IDS``
+    unset), any persona owner sees ``scope="deployment_shared"``. When
+    ``ADMIN_CLERK_USER_IDS`` is configured, non-admin creators receive ``None`` for
+    spend/cap/pct with ``scope="restricted"`` while still receiving their own counts.
+    """
     cap_cents = budget._budget_cap_cents()
     persona_res = await db.execute(
         text("SELECT id, handle FROM personas WHERE clerk_user_id = :sub LIMIT 1"),
@@ -268,15 +284,30 @@ async def get_budget_metrics(
     if persona is None:
         return {
             "provider": "modal",
+            "scope": "none",
             "spent_cents": 0.0,
-            "cap_cents": cap_cents,
+            "cap_cents": round(float(cap_cents), 2),
             "pct": 0.0,
             "persona_handle": None,
             "counts": {"conversations": 0, "songs": 0, "memories": 0},
         }
 
-    spent_cents = await budget.monthly_spend_cents(db, provider="modal")
-    pct = round((spent_cents / cap_cents) * 100.0, 1) if cap_cents > 0 else 100.0
+    can_view_spend = _can_view_deployment_spend(user.sub)
+    if can_view_spend:
+        spent_cents = await budget.monthly_spend_cents(db, provider="modal")
+        spend_payload: dict[str, Any] = {
+            "scope": "deployment_shared",
+            "spent_cents": round(float(spent_cents), 2),
+            "cap_cents": round(float(cap_cents), 2),
+            "pct": round((spent_cents / cap_cents) * 100.0, 1) if cap_cents > 0 else 100.0,
+        }
+    else:
+        spend_payload = {
+            "scope": "restricted",
+            "spent_cents": None,
+            "cap_cents": None,
+            "pct": None,
+        }
 
     conv_res = await db.execute(
         text(
@@ -304,9 +335,7 @@ async def get_budget_metrics(
 
     return {
         "provider": "modal",
-        "spent_cents": round(float(spent_cents), 2),
-        "cap_cents": round(float(cap_cents), 2),
-        "pct": pct,
+        **spend_payload,
         "persona_handle": persona.handle,
         "counts": {
             "conversations": int(conv_row.cnt or 0) if conv_row is not None else 0,

@@ -1,15 +1,15 @@
 'use client';
 
 import React from 'react';
-import { AlertTriangle, Gauge } from 'lucide-react';
+import { AlertTriangle, Gauge, Lock } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-export type BudgetVisualState = 'live' | 'warn' | 'error';
+export type BudgetVisualState = 'live' | 'warn' | 'error' | 'unavailable' | 'restricted';
 
 export function resolveBudgetState(spentCents: number, capCents: number): {
   pct: number;
   displayPct: number;
-  state: BudgetVisualState;
+  state: 'live' | 'warn' | 'error';
   colorVar: string;
   barClass: string;
   iconClass: string;
@@ -63,10 +63,12 @@ function formatUsd(cents: number): string {
 }
 
 export interface BudgetMeterProps {
-  spentCents: number;
-  capCents: number;
+  spentCents: number | null;
+  capCents: number | null;
   provider?: string;
   loading?: boolean;
+  error?: string | null;
+  restricted?: boolean;
   className?: string;
 }
 
@@ -75,11 +77,83 @@ export function BudgetMeter({
   capCents,
   provider = 'modal',
   loading = false,
+  error = null,
+  restricted = false,
   className,
 }: BudgetMeterProps) {
+  if (!loading && error) {
+    return (
+      <div
+        data-testid="budget-meter"
+        data-state="unavailable"
+        className={cn(
+          'rounded-card border border-hairline bg-chassis p-5 space-y-4 transition-colors duration-150 ease-detent hover:border-strong',
+          className
+        )}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
+              <Gauge className="h-3.5 w-3.5 text-state-error" />
+              <span>Monthly GPU Budget ({provider.toUpperCase()})</span>
+            </div>
+            <div className="flex items-baseline gap-2 font-mono tabular-nums">
+              <span className="text-2xl font-medium text-ink-secondary">—</span>
+              <span className="text-xs text-ink-muted">/ —</span>
+            </div>
+          </div>
+          <span className="inline-flex items-center rounded-badge border border-[color-mix(in_srgb,var(--state-error)_45%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_12%,transparent)] px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em] text-state-error">
+            UNAVAILABLE
+          </span>
+        </div>
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-control border border-[color-mix(in_srgb,var(--state-error)_55%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2.5 text-xs text-state-error"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <p className="leading-snug text-ink-primary">
+            Budget telemetry unavailable ({error}). Spend status is unknown.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!loading && (restricted || spentCents === null || capCents === null)) {
+    return (
+      <div
+        data-testid="budget-meter"
+        data-state="restricted"
+        className={cn(
+          'rounded-card border border-hairline bg-chassis p-5 space-y-4 transition-colors duration-150 ease-detent hover:border-strong',
+          className
+        )}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
+              <Lock className="h-3.5 w-3.5 text-ink-muted" />
+              <span>Monthly GPU Budget ({provider.toUpperCase()})</span>
+            </div>
+            <div className="flex items-baseline gap-2 font-mono tabular-nums">
+              <span className="text-2xl font-medium text-ink-secondary">—</span>
+              <span className="text-xs text-ink-muted">/ —</span>
+            </div>
+          </div>
+          <span className="inline-flex items-center rounded-badge border border-hairline bg-well px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em] text-ink-secondary">
+            SHARED CAP
+          </span>
+        </div>
+        <p className="text-xs text-ink-secondary leading-relaxed">
+          Deployment-wide GPU spend is visible only to operators.
+        </p>
+      </div>
+    );
+  }
+
   const { pct, displayPct, state, barClass, iconClass, badgeClass } = resolveBudgetState(
-    spentCents,
-    capCents
+    spentCents ?? 0,
+    capCents ?? 0
   );
 
   const badgeLabel =
@@ -102,10 +176,10 @@ export function BudgetMeter({
           </div>
           <div className="flex items-baseline gap-2 font-mono tabular-nums">
             <span className="text-2xl font-medium text-ink-primary">
-              {loading ? '—' : formatUsd(spentCents)}
+              {loading ? '—' : formatUsd(spentCents ?? 0)}
             </span>
             <span className="text-xs text-ink-secondary">
-              / {loading ? '—' : formatUsd(capCents)}
+              / {loading ? '—' : formatUsd(capCents ?? 0)}
             </span>
           </div>
         </div>
