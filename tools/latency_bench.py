@@ -31,6 +31,9 @@ DEFAULT_SAMPLE_RATE = 48_000
 DEFAULT_CHANNELS = 1
 DEFAULT_FRAME_MS = 20
 DEFAULT_RMS_THRESHOLD = 500.0
+DEFAULT_TRAILING_SILENCE_MS = 600
+DEFAULT_COOLDOWN_SILENCE_MS = 800.0
+DEFAULT_COOLDOWN_MAX_S = 10.0
 MAX_P50_MS = 1200.0
 MAX_P95_MS = 2000.0
 
@@ -53,13 +56,17 @@ def percentile(values: Sequence[float], pct: float) -> float:
     return ordered[low] * (1.0 - weight) + ordered[high] * weight
 
 
-def compute_summary(samples_ms: Sequence[float]) -> dict[str, float | int]:
+def compute_summary(
+    samples_ms: Sequence[float],
+    timeout_count: int = 0,
+) -> dict[str, float | int]:
     """Return latency summary statistics rounded to 1 decimal place."""
     if not samples_ms:
         raise ValueError("compute_summary() requires at least one sample")
     ordered = sorted(float(v) for v in samples_ms)
     return {
         "count": len(ordered),
+        "timeout_count": int(timeout_count),
         "min_ms": round(ordered[0], 1),
         "max_ms": round(ordered[-1], 1),
         "mean_ms": round(sum(ordered) / len(ordered), 1),
@@ -74,8 +81,11 @@ def evaluate_thresholds(
     max_p50_ms: float = MAX_P50_MS,
     max_p95_ms: float = MAX_P95_MS,
 ) -> tuple[bool, list[str]]:
-    """Evaluate p50/p95 latency budgets; fail only when strictly above threshold."""
+    """Evaluate p50/p95 latency budgets and fail if any turn timed out."""
     reasons: list[str] = []
+    timeout_count = int(summary.get("timeout_count", 0))
+    if timeout_count > 0:
+        reasons.append(f"{timeout_count} turn(s) timed out")
     p50 = float(summary["p50_ms"])
     p95 = float(summary["p95_ms"])
     if p50 > max_p50_ms:
@@ -288,6 +298,61 @@ def post_latency_summary(
         return res.json()
 
 
+async def push_paced_silence(
+    source: Any,
+    silence_frame: Any,
+    num_frames: int,
+    frame_ms: float = DEFAULT_FRAME_MS,
+    start_at: float | None = None,
+) -> int:
+    """Capture silence frames on a monotonic `frame_ms` schedule."""
+    if num_frames <= 0:
+        return 0
+    interval_s = frame_ms / 1000.0
+    next_frame_at = time.perf_counter() if start_at is None else start_at
+    sent = 0
+    for _ in range(num_frames):
+        now = time.perf_counter()
+        wait_s = next_frame_at - now
+        if wait_s > 0:
+            await asyncio.sleep(wait_s)
+        await source.capture_frame(silence_frame)
+        sent += 1
+        next_frame_at += interval_s
+    return sent
+
+
+async def wait_for_agent_silence(
+    queue: asyncio.Queue[tuple[float, bytes]],
+    rms_threshold: float = DEFAULT_RMS_THRESHOLD,
+    silence_ms: float = DEFAULT_COOLDOWN_SILENCE_MS,
+    max_wait_s: float = DEFAULT_COOLDOWN_MAX_S,
+    poll_s: float = 0.05,
+) -> tuple[bool, int]:
+    """Drain queued agent audio until sustained silence holds for `silence_ms`."""
+    start = time.perf_counter()
+    deadline = start + max_wait_s
+    last_loud_at = start
+    drained = 0
+
+    while True:
+        now = time.perf_counter()
+        if (now - last_loud_at) * 1000.0 >= silence_ms:
+            return (True, drained)
+        remaining = deadline - now
+        if remaining <= 0:
+            return (False, drained)
+
+        try:
+            _ts_ms, pcm = await asyncio.wait_for(queue.get(), timeout=min(poll_s, remaining))
+        except asyncio.TimeoutError:
+            continue
+
+        drained += 1
+        if pcm16_rms(pcm) >= rms_threshold:
+            last_loud_at = time.perf_counter()
+
+
 async def run_live_benchmark(args: argparse.Namespace) -> tuple[dict[str, float | int], bool, list[str]]:
     """Connect headless LiveKit client, execute spoken turns, and collect e2e latencies."""
     from livekit import rtc
@@ -319,6 +384,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> tuple[dict[str, float 
             stream_tasks.append(asyncio.create_task(_pump_remote_audio(track)))
 
     samples_ms: list[float] = []
+    timeout_count = 0
     try:
         print(f"Connecting to LiveKit room '{room_name}' at {livekit_url} for @{args.handle}...")
         await room.connect(livekit_url, token)
@@ -356,7 +422,8 @@ async def run_live_benchmark(args: argparse.Namespace) -> tuple[dict[str, float 
                     f"(got {sample_rate}Hz, {channels}ch)"
                 )
 
-            # Stream recorded/synthesized question frame-by-frame in real time.
+            # Stream recorded/synthesized question frame-by-frame on a monotonic 20ms schedule.
+            next_frame_at = time.perf_counter()
             for offset in range(0, len(pcm), frame_bytes):
                 chunk = pcm[offset : offset + frame_bytes]
                 if len(chunk) < frame_bytes:
@@ -367,45 +434,73 @@ async def run_live_benchmark(args: argparse.Namespace) -> tuple[dict[str, float 
                     num_channels=DEFAULT_CHANNELS,
                     samples_per_channel=frame_samples,
                 )
+                wait_s = next_frame_at - time.perf_counter()
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
                 await source.capture_frame(frame)
-                await asyncio.sleep(DEFAULT_FRAME_MS / 1000.0)
+                next_frame_at += DEFAULT_FRAME_MS / 1000.0
 
             end_of_speech_ms = time.perf_counter() * 1000.0
 
-            # Push trailing silence (600 ms) while awaiting first non-silent agent packet.
+            # Pace trailing silence (600 ms) independently of agent_audio_queue reads.
             turn_frames: list[tuple[float, bytes]] = []
             deadline = time.perf_counter() + args.timeout_s
             onset_ms: float | None = None
-            silence_frames_sent = 0
-            max_silence_frames = int(600 / DEFAULT_FRAME_MS)
-
-            while time.perf_counter() < deadline:
-                if silence_frames_sent < max_silence_frames:
-                    await source.capture_frame(silence_frame)
-                    silence_frames_sent += 1
-                try:
-                    item = await asyncio.wait_for(agent_audio_queue.get(), timeout=0.05)
-                except asyncio.TimeoutError:
-                    continue
-                turn_frames.append(item)
-                onset_ms = detect_audio_onset_ms(
-                    turn_frames,
-                    end_of_speech_ms=end_of_speech_ms,
-                    rms_threshold=args.rms_threshold,
-                    min_consecutive=args.min_consecutive_frames,
+            max_silence_frames = int(DEFAULT_TRAILING_SILENCE_MS / DEFAULT_FRAME_MS)
+            silence_task = asyncio.create_task(
+                push_paced_silence(
+                    source,
+                    silence_frame,
+                    num_frames=max_silence_frames,
+                    frame_ms=DEFAULT_FRAME_MS,
+                    start_at=next_frame_at,
                 )
-                if onset_ms is not None:
-                    break
+            )
+            try:
+                while time.perf_counter() < deadline:
+                    remaining = deadline - time.perf_counter()
+                    try:
+                        item = await asyncio.wait_for(
+                            agent_audio_queue.get(),
+                            timeout=min(0.05, max(0.001, remaining)),
+                        )
+                    except asyncio.TimeoutError:
+                        continue
+                    turn_frames.append(item)
+                    onset_ms = detect_audio_onset_ms(
+                        turn_frames,
+                        end_of_speech_ms=end_of_speech_ms,
+                        rms_threshold=args.rms_threshold,
+                        min_consecutive=args.min_consecutive_frames,
+                    )
+                    if onset_ms is not None:
+                        break
+            finally:
+                if not silence_task.done():
+                    silence_task.cancel()
+                await asyncio.gather(silence_task, return_exceptions=True)
 
             if onset_ms is None:
+                timeout_count += 1
                 print(f"Turn {idx}/{turns}: TIMEOUT (> {args.timeout_s:.1f}s)", file=sys.stderr)
                 continue
 
             samples_ms.append(onset_ms)
             print(f"Turn {idx}/{turns}: {onset_ms:.1f}ms")
 
-            # Brief cooldown between turns to let agent finish speaking.
-            await asyncio.sleep(0.5)
+            # Wait for sustained agent silence so Turn i tail never triggers Turn i+1.
+            if idx < turns:
+                quiet, _drained = await wait_for_agent_silence(
+                    agent_audio_queue,
+                    rms_threshold=args.rms_threshold,
+                    silence_ms=args.cooldown_silence_ms,
+                    max_wait_s=args.cooldown_max_s,
+                )
+                if not quiet:
+                    print(
+                        f"Warning: agent did not return to silence within {args.cooldown_max_s:.1f}s after turn {idx}.",
+                        file=sys.stderr,
+                    )
     finally:
         for task in stream_tasks:
             task.cancel()
@@ -414,13 +509,15 @@ async def run_live_benchmark(args: argparse.Namespace) -> tuple[dict[str, float 
         await room.disconnect()
 
     if not samples_ms:
-        raise RuntimeError("No valid latency samples collected from LiveKit room")
+        raise RuntimeError(
+            f"No valid latency samples collected from LiveKit room ({timeout_count} timeout(s))"
+        )
 
-    summary = compute_summary(samples_ms)
+    summary = compute_summary(samples_ms, timeout_count=timeout_count)
     passed, reasons = evaluate_thresholds(summary)
 
     print(
-        f"\nLatency summary ({summary['count']}/{turns} turns): "
+        f"\nLatency summary ({summary['count']}/{turns} turns, {summary['timeout_count']} timeout(s)): "
         f"p50={summary['p50_ms']:.1f}ms  p95={summary['p95_ms']:.1f}ms  p99={summary['p99_ms']:.1f}ms  "
         f"(min={summary['min_ms']:.1f}ms, max={summary['max_ms']:.1f}ms)"
     )
@@ -497,6 +594,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=2,
         help="Consecutive non-silent frames required to trigger onset (default: 2)",
+    )
+    parser.add_argument(
+        "--cooldown-silence-ms",
+        type=float,
+        default=DEFAULT_COOLDOWN_SILENCE_MS,
+        help="Sustained agent silence required between turns in ms (default: 800)",
+    )
+    parser.add_argument(
+        "--cooldown-max-s",
+        type=float,
+        default=DEFAULT_COOLDOWN_MAX_S,
+        help="Max seconds to wait for agent silence between turns (default: 10)",
     )
     parser.add_argument(
         "--no-post",

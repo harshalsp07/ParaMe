@@ -187,15 +187,19 @@ function readWebGl2Info(): WebGl2Info {
         renderer: 'N/A',
       };
     }
-    const debugExt = gl.getExtension('WEBGL_debug_renderer_info');
-    const vendor = debugExt
-      ? String(gl.getParameter(debugExt.UNMASKED_VENDOR_WEBGL) ?? 'Unknown')
-      : String(gl.getParameter(gl.VENDOR) ?? 'Unknown');
-    const renderer = debugExt
-      ? String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) ?? 'Unknown')
-      : String(gl.getParameter(gl.RENDERER) ?? 'Unknown');
-    const version = String(gl.getParameter(gl.VERSION) ?? 'WebGL2');
-    return { supported: true, version, vendor, renderer };
+    try {
+      const debugExt = gl.getExtension('WEBGL_debug_renderer_info');
+      const vendor = debugExt
+        ? String(gl.getParameter(debugExt.UNMASKED_VENDOR_WEBGL) ?? 'Unknown')
+        : String(gl.getParameter(gl.VENDOR) ?? 'Unknown');
+      const renderer = debugExt
+        ? String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) ?? 'Unknown')
+        : String(gl.getParameter(gl.RENDERER) ?? 'Unknown');
+      const version = String(gl.getParameter(gl.VERSION) ?? 'WebGL2');
+      return { supported: true, version, vendor, renderer };
+    } finally {
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }
   } catch {
     return {
       supported: false,

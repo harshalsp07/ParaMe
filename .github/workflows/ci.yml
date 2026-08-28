@@ -130,13 +130,25 @@ jobs:
       - run: npm run build
       - name: Run Lighthouse CI budgets on /u/harshal
         run: |
-          npm run start -- -p 3000 &
+          npm run start -- -p 3000 > /tmp/next-lhci.log 2>&1 &
           SERVER_PID=$!
           trap "kill ${SERVER_PID} 2>/dev/null || true" EXIT
+          READY=0
           for i in $(seq 1 30); do
             if curl -sf http://localhost:3000/u/harshal >/dev/null 2>&1; then
+              READY=1
               break
+            fi
+            if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+              echo "Next.js server exited prematurely." >&2
+              cat /tmp/next-lhci.log >&2 || true
+              exit 1
             fi
             sleep 1
           done
+          if [ "${READY}" -ne 1 ]; then
+            echo "Timed out waiting for http://localhost:3000/u/harshal." >&2
+            cat /tmp/next-lhci.log >&2 || true
+            exit 1
+          fi
           npx --yes @lhci/cli@0.14.x autorun --config=./lighthouserc.json

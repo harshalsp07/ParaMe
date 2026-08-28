@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import base64
 import json
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -157,3 +159,83 @@ def test_threshold_evaluation_and_cli_exit_codes(monkeypatch):
 
     monkeypatch.setattr(lb, "run_live_benchmark", fake_fail)
     assert lb.main(["--handle", "harshal", "--full", "--no-post"]) == 1
+
+
+def test_partial_timeouts_fail_threshold_gate():
+    summary = lb.compute_summary([800.0], timeout_count=19)
+    assert summary["count"] == 1
+    assert summary["timeout_count"] == 19
+    ok, reasons = lb.evaluate_thresholds(summary)
+    assert ok is False
+    assert any("19 turn(s) timed out" in r for r in reasons)
+
+    clean = lb.compute_summary([800.0, 900.0], timeout_count=0)
+    ok, reasons = lb.evaluate_thresholds(clean)
+    assert ok is True
+    assert reasons == []
+
+
+def test_push_paced_silence_uses_monotonic_schedule():
+    timestamps: list[float] = []
+
+    class FakeSource:
+        async def capture_frame(self, _frame):
+            timestamps.append(time.perf_counter())
+
+    async def _run():
+        return await lb.push_paced_silence(FakeSource(), object(), num_frames=4, frame_ms=20.0)
+
+    sent = asyncio.run(_run())
+    assert sent == 4
+    assert len(timestamps) == 4
+    # 4 frames spaced at 20ms => total span >= ~50ms (never dumped back-to-back in <10ms)
+    span_ms = (timestamps[-1] - timestamps[0]) * 1000.0
+    assert span_ms >= 45.0
+
+
+def test_wait_for_agent_silence_drains_loud_tail_and_respects_cap():
+    silent = _make_pcm16(0, 160)
+    loud = _make_pcm16(2000, 160)
+
+    async def _run_returns_quiet():
+        q: asyncio.Queue[tuple[float, bytes]] = asyncio.Queue()
+
+        async def _producer():
+            # Emit 2 loud frames then stop so sustained silence completes quickly
+            await q.put((0.0, loud))
+            await asyncio.sleep(0.03)
+            await q.put((30.0, loud))
+            await asyncio.sleep(0.02)
+            await q.put((50.0, silent))
+
+        prod = asyncio.create_task(_producer())
+        quiet, drained = await lb.wait_for_agent_silence(
+            q, rms_threshold=500.0, silence_ms=100.0, max_wait_s=1.0, poll_s=0.02
+        )
+        await prod
+        return quiet, drained
+
+    quiet, drained = asyncio.run(_run_returns_quiet())
+    assert quiet is True
+    assert drained == 3
+
+    async def _run_cap_timeout():
+        q: asyncio.Queue[tuple[float, bytes]] = asyncio.Queue()
+        stop = asyncio.Event()
+
+        async def _loud_loop():
+            while not stop.is_set():
+                await q.put((time.perf_counter() * 1000.0, loud))
+                await asyncio.sleep(0.015)
+
+        prod = asyncio.create_task(_loud_loop())
+        quiet, drained = await lb.wait_for_agent_silence(
+            q, rms_threshold=500.0, silence_ms=120.0, max_wait_s=0.12, poll_s=0.02
+        )
+        stop.set()
+        await prod
+        return quiet, drained
+
+    quiet_cap, drained_cap = asyncio.run(_run_cap_timeout())
+    assert quiet_cap is False
+    assert drained_cap >= 1

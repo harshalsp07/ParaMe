@@ -132,6 +132,22 @@ describe('middleware Clerk fail-closed guard', () => {
     const res = unwrapRes(await middleware(req, {} as never));
     expect(res.headers.get('x-middleware-next')).toBe('1');
   });
+
+  it('passes through public /lab/bench and query params in production when CLERK_SECRET_KEY is missing', async () => {
+    env.NODE_ENV = 'production';
+    env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = 'pk_test_configured';
+    delete env.CLERK_SECRET_KEY;
+
+    const bare = unwrapRes(await middleware(new NextRequest('https://app.example.com/lab/bench'), {} as never));
+    expect(bare.status).toBe(200);
+    expect(bare.headers.get('x-middleware-next')).toBe('1');
+
+    const withQuery = unwrapRes(
+      await middleware(new NextRequest('https://app.example.com/lab/bench?renderer=mesh'), {} as never)
+    );
+    expect(withQuery.status).toBe(200);
+    expect(withQuery.headers.get('x-middleware-next')).toBe('1');
+  });
 });
 
 describe('next.config.mjs rewrites', () => {
