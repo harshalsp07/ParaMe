@@ -559,6 +559,20 @@ class TwinBrain:
             if chunk:
                 return chunk
 
+    async def retrieve_memories(
+        self,
+        db: Any,
+        persona_id: str,
+        user_text: str,
+        limit: int = 4,
+    ) -> tuple[list[MemoryHit], float]:
+        rag_start = time.perf_counter()
+        memories: list[MemoryHit] = await self._search_fn(
+            db, persona_id, user_text, limit=limit
+        )
+        rag_ms = round((time.perf_counter() - rag_start) * 1000.0, 1)
+        return memories, rag_ms
+
     async def respond(
         self,
         db: Any,
@@ -567,16 +581,20 @@ class TwinBrain:
         user_text: str,
         channel: str,
         session_id: str,
+        *,
+        memories: list[MemoryHit] | None = None,
+        rag_ms: float | None = None,
     ) -> AsyncIterator[BrainEvent]:
         start_total = time.perf_counter()
         persona_id = str(_persona_field(persona, "id"))
         safe_history = list(history or [])
 
-        rag_start = time.perf_counter()
-        memories: list[MemoryHit] = await self._search_fn(
-            db, persona_id, user_text, limit=4
-        )
-        rag_ms = round((time.perf_counter() - rag_start) * 1000.0, 1)
+        if memories is None:
+            memories, rag_ms = await self.retrieve_memories(
+                db, persona_id, user_text, limit=4
+            )
+        elif rag_ms is None:
+            rag_ms = 0.0
 
         for hit in memories:
             yield MemoryEvent(

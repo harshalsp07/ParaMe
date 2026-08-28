@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.session import get_db
+from db.session import AsyncSessionLocal, get_db
 from services import budget
 from services.auth import ClerkUser, require_clerk_user
 from services.brain import TwinBrain
@@ -31,6 +31,10 @@ MIN_PUBLIC_METRIC_SAMPLES = 10
 
 def get_brain() -> TwinBrain:
     return TwinBrain()
+
+
+def get_session_factory():
+    return AsyncSessionLocal
 
 
 def require_internal_secret(
@@ -90,6 +94,7 @@ async def internal_brain_stream(
     request: Request,
     db: AsyncSession = Depends(get_db),
     brain: TwinBrain = Depends(get_brain),
+    session_factory=Depends(get_session_factory),
 ):
     result = await db.execute(
         text(
@@ -109,15 +114,33 @@ async def internal_brain_stream(
     session_id = req.session_id or str(uuid.uuid4())
 
     async def _ndjson_generator():
-        brain_stream = brain.respond(
-            db,
-            persona,
-            req.history,
-            req.message,
-            req.channel,
-            session_id,
-        )
+        brain_stream: Any = None
         try:
+            # Open a short-lived session for RAG only so FastAPI closing Depends(get_db)
+            # before streaming never breaks iteration and no connection is held across
+            # slow LLM awaits.
+            async with session_factory() as rag_db:
+                try:
+                    memories, rag_ms = await brain.retrieve_memories(
+                        rag_db,
+                        str(persona.id),
+                        req.message,
+                        limit=4,
+                    )
+                except Exception:
+                    await rag_db.rollback()
+                    raise
+
+            brain_stream = brain.respond(
+                None,
+                persona,
+                req.history,
+                req.message,
+                req.channel,
+                session_id,
+                memories=memories,
+                rag_ms=rag_ms,
+            )
             # Disconnect cancellation during a slow brain_stream.__anext__() relies
             # on ASGI cancellation; we also check explicitly at each yield boundary.
             async for event in brain_stream:
@@ -126,10 +149,10 @@ async def internal_brain_stream(
                 yield json.dumps(event.to_dict()) + "\n"
         except Exception:
             logger.exception("NDJSON brain stream error for session %s", session_id)
-            await db.rollback()
             yield json.dumps({"type": "error", "detail": "Brain stream failed."}) + "\n"
         finally:
-            await _maybe_aclose(brain_stream)
+            if brain_stream is not None:
+                await _maybe_aclose(brain_stream)
 
     return StreamingResponse(
         _ndjson_generator(),
@@ -274,7 +297,8 @@ async def get_budget_metrics(
     ``ADMIN_CLERK_USER_IDS`` is configured, non-admin creators receive ``None`` for
     spend/cap/pct with ``scope="restricted"`` while still receiving their own counts.
     """
-    cap_cents = budget._budget_cap_cents()
+    can_view_spend = _can_view_deployment_spend(user.sub)
+    cap_cents = budget.get_budget_cap_cents() if can_view_spend else None
     persona_res = await db.execute(
         text("SELECT id, handle FROM personas WHERE clerk_user_id = :sub LIMIT 1"),
         {"sub": user.sub},
@@ -285,15 +309,14 @@ async def get_budget_metrics(
         return {
             "provider": "modal",
             "scope": "none",
-            "spent_cents": 0.0,
-            "cap_cents": round(float(cap_cents), 2),
-            "pct": 0.0,
+            "spent_cents": 0.0 if can_view_spend else None,
+            "cap_cents": round(float(cap_cents), 2) if cap_cents is not None else None,
+            "pct": 0.0 if can_view_spend else None,
             "persona_handle": None,
             "counts": {"conversations": 0, "songs": 0, "memories": 0},
         }
 
-    can_view_spend = _can_view_deployment_spend(user.sub)
-    if can_view_spend:
+    if can_view_spend and cap_cents is not None:
         spent_cents = await budget.monthly_spend_cents(db, provider="modal")
         spend_payload: dict[str, Any] = {
             "scope": "deployment_shared",

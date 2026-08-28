@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.session import get_db
+from db.session import AsyncSessionLocal, get_db
 from services.auth import require_clerk_user, require_persona_owner
 from services.brain import (
     DoneEvent,
@@ -74,7 +74,12 @@ class ChatRequest(BaseModel):
                 )
             if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
                 raise ValueError(f"draft_personality[{raw_key!r}] must be a number between 0.0 and 1.0")
-            num = float(raw_val)
+            try:
+                num = float(raw_val)
+            except (OverflowError, ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"draft_personality[{raw_key!r}] must be a finite number between 0.0 and 1.0"
+                ) from exc
             if not math.isfinite(num) or num < 0.0 or num > 1.0:
                 raise ValueError(f"draft_personality[{raw_key!r}] must be finite and within [0.0, 1.0]")
             validated[raw_key] = num
@@ -102,6 +107,10 @@ def get_tts_router() -> TTSRouter:
 def get_tts_fn() -> TtsHookFn | None:
     """Optional injectable TTS override; None uses the default TTSRouter."""
     return None
+
+
+def get_session_factory():
+    return AsyncSessionLocal
 
 
 def _format_sse(event_name: str, data: dict[str, Any]) -> str:
@@ -182,7 +191,14 @@ async def chat_stream(
     brain: TwinBrain = Depends(get_brain),
     tts_fn: TtsHookFn | None = Depends(get_tts_fn),
     tts_router: TTSRouter = Depends(get_tts_router),
+    session_factory=Depends(get_session_factory),
 ):
+    if req.draft_personality is not None or req.draft_system_prompt is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Draft overrides are only supported on POST /api/twin/chat.",
+        )
+
     persona = await _fetch_public_persona(db, req.persona_handle)
     session_id = req.session_id or str(uuid.uuid4())
 
@@ -213,18 +229,36 @@ async def chat_stream(
         )
 
     async def _sse_generator():
-        brain_stream = brain.respond(
-            db,
-            persona,
-            req.history,
-            req.message,
-            req.channel,
-            session_id,
-        )
+        brain_stream: Any = None
         reply_parts: list[str] = []
         completed = False
 
         try:
+            # Open a short-lived session for RAG only so FastAPI closing Depends(get_db)
+            # before streaming never breaks iteration and no connection is held across
+            # slow LLM or TTS awaits.
+            async with session_factory() as rag_db:
+                try:
+                    memories, rag_ms = await brain.retrieve_memories(
+                        rag_db,
+                        str(persona.id),
+                        req.message,
+                        limit=4,
+                    )
+                except Exception:
+                    await rag_db.rollback()
+                    raise
+
+            brain_stream = brain.respond(
+                None,
+                persona,
+                req.history,
+                req.message,
+                req.channel,
+                session_id,
+                memories=memories,
+                rag_ms=rag_ms,
+            )
             # Disconnect cancellation during a slow brain_stream.__anext__() relies
             # on ASGI cancellation; we also check explicitly at each yield boundary
             # and on both sides of optional TTS synthesis awaits.
@@ -294,14 +328,19 @@ async def chat_stream(
                 elif isinstance(event, DoneEvent):
                     final_reply = "".join(reply_parts).strip()
                     if final_reply:
-                        await _log_conversation_message(
-                            db,
-                            persona_id=persona.id,
-                            channel=req.channel,
-                            session_id=session_id,
-                            sender_type="persona",
-                            message_text=final_reply,
-                        )
+                        async with session_factory() as log_db:
+                            try:
+                                await _log_conversation_message(
+                                    log_db,
+                                    persona_id=persona.id,
+                                    channel=req.channel,
+                                    session_id=session_id,
+                                    sender_type="persona",
+                                    message_text=final_reply,
+                                )
+                            except Exception:
+                                await log_db.rollback()
+                                raise
                     completed = True
                     yield _format_sse(
                         "done",
@@ -313,14 +352,14 @@ async def chat_stream(
                     )
         except Exception:
             logger.exception("SSE chat stream error for session %s", session_id)
-            await db.rollback()
             if not completed:
                 yield _format_sse(
                     "error",
                     {"detail": "Unable to generate a response right now."},
                 )
         finally:
-            await _maybe_aclose(brain_stream)
+            if brain_stream is not None:
+                await _maybe_aclose(brain_stream)
 
     return StreamingResponse(
         _sse_generator(),

@@ -32,7 +32,8 @@ def _validate_non_negative_finite(value: float, name: str) -> float:
     return num
 
 
-def _budget_cap_cents() -> float:
+def get_budget_cap_cents() -> float:
+    """Return the configured monthly Modal budget cap in cents."""
     raw = os.environ.get("MODAL_BUDGET_CENTS", "").strip()
     if not raw:
         return DEFAULT_MODAL_BUDGET_CENTS
@@ -43,6 +44,9 @@ def _budget_cap_cents() -> float:
     if not math.isfinite(cap) or cap < 0.0:
         raise ValueError("MODAL_BUDGET_CENTS must be a finite non-negative number")
     return cap
+
+
+_budget_cap_cents = get_budget_cap_cents
 
 
 async def monthly_spend_cents(db: AsyncSession, provider: str = "modal") -> float:
@@ -74,7 +78,7 @@ async def allow(
 ) -> tuple[bool, float]:
     """Check whether projected monthly spend stays within 90% of the budget cap."""
     est = _validate_non_negative_finite(est_cost_cents, "est_cost_cents")
-    cap = _budget_cap_cents()
+    cap = get_budget_cap_cents()
     spent = await monthly_spend_cents(db, provider=provider)
 
     if cap <= 0.0:
