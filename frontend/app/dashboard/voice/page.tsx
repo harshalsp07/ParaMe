@@ -37,10 +37,10 @@ import {
 } from '@/lib/api';
 import {
   analyzeTake,
-  downsampleMono,
   encodeMonoWav16,
   MIN_DURATION_S,
   NOISY_ROOM_FLOOR_DB,
+  resampleMonoHighQuality,
   type TakeAnalysis,
 } from '@/lib/twin/wav-encoder';
 import { cn } from '@/lib/utils';
@@ -158,6 +158,7 @@ export default function VoiceStudioPage() {
   // Audio capture refs
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -234,6 +235,16 @@ export default function VoiceStudioPage() {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
+    }
+    if (workletNodeRef.current) {
+      try {
+        workletNodeRef.current.port.postMessage({ type: 'stop' });
+        workletNodeRef.current.port.onmessage = null;
+      } catch {
+        // Port may already be closed.
+      }
+      workletNodeRef.current.disconnect();
+      workletNodeRef.current = null;
     }
     if (processorRef.current) {
       processorRef.current.onaudioprocess = null;
@@ -326,39 +337,44 @@ export default function VoiceStudioPage() {
       offset += chunk.length;
     }
     const sourceRate = inputSampleRateRef.current;
+    const capturePromptId = activePrompt?.id ?? null;
+    const captureKind = activeKind;
     cleanupAudioGraph();
 
-    if (!activePrompt || merged.length === 0) {
+    if (!capturePromptId || merged.length === 0) {
       return;
     }
 
-    const mono22k = downsampleMono(merged, sourceRate, TARGET_SAMPLE_RATE);
-    const analysis = analyzeTake(mono22k, TARGET_SAMPLE_RATE);
-    const wavBlob = encodeMonoWav16(mono22k, TARGET_SAMPLE_RATE);
+    void (async () => {
+      const mono22k = await resampleMonoHighQuality(merged, sourceRate, TARGET_SAMPLE_RATE);
+      if (!mountedRef.current) return;
+      const analysis = analyzeTake(mono22k, TARGET_SAMPLE_RATE);
+      const wavBlob = encodeMonoWav16(mono22k, TARGET_SAMPLE_RATE);
 
-    if (prevPendingUrlRef.current) {
-      URL.revokeObjectURL(prevPendingUrlRef.current);
-    }
-    const blobUrl = URL.createObjectURL(wavBlob);
-    prevPendingUrlRef.current = blobUrl;
+      if (prevPendingUrlRef.current) {
+        URL.revokeObjectURL(prevPendingUrlRef.current);
+      }
+      const blobUrl = URL.createObjectURL(wavBlob);
+      prevPendingUrlRef.current = blobUrl;
 
-    // Keep latest real recording separately for A/B player comparison.
-    if (prevRealClipUrlRef.current) {
-      URL.revokeObjectURL(prevRealClipUrlRef.current);
-    }
-    const realUrl = URL.createObjectURL(wavBlob);
-    prevRealClipUrlRef.current = realUrl;
-    setLastRealClipUrl(realUrl);
+      // Keep latest real recording separately for A/B player comparison.
+      if (prevRealClipUrlRef.current) {
+        URL.revokeObjectURL(prevRealClipUrlRef.current);
+      }
+      const realUrl = URL.createObjectURL(wavBlob);
+      prevRealClipUrlRef.current = realUrl;
+      setLastRealClipUrl(realUrl);
 
-    setPendingTake({
-      promptId: activePrompt.id,
-      kind: activeKind,
-      blob: wavBlob,
-      url: blobUrl,
-      analysis,
-    });
-    setUploadMessage(null);
-    setUploadPct(null);
+      setPendingTake({
+        promptId: capturePromptId,
+        kind: captureKind,
+        blob: wavBlob,
+        url: blobUrl,
+        analysis,
+      });
+      setUploadMessage(null);
+      setUploadPct(null);
+    })();
   }, [isRecording, activePrompt, activeKind, cleanupAudioGraph]);
 
   const startRecording = useCallback(async () => {
@@ -388,7 +404,6 @@ export default function VoiceStudioPage() {
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
 
       chunksRef.current = [];
       noiseHistoryRef.current = [];
@@ -397,16 +412,41 @@ export default function VoiceStudioPage() {
       audioCtxRef.current = ctx;
       sourceRef.current = source;
       analyserRef.current = analyser;
-      processorRef.current = processor;
-
-      processor.onaudioprocess = (ev) => {
-        const channel = ev.inputBuffer.getChannelData(0);
-        chunksRef.current.push(new Float32Array(channel));
-      };
 
       source.connect(analyser);
-      analyser.connect(processor);
-      processor.connect(ctx.destination);
+
+      let usedWorklet = false;
+      if (ctx.audioWorklet && typeof AudioWorkletNode === 'function') {
+        try {
+          await ctx.audioWorklet.addModule('/worklets/pcm-capture-worklet.js');
+          if (!mountedRef.current || reqId !== recordReqIdRef.current) {
+            cleanupAudioGraph();
+            return;
+          }
+          const workletNode = new AudioWorkletNode(ctx, 'pcm-capture-processor');
+          workletNode.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
+            if (ev.data instanceof ArrayBuffer) {
+              chunksRef.current.push(new Float32Array(ev.data));
+            }
+          };
+          workletNodeRef.current = workletNode;
+          analyser.connect(workletNode);
+          usedWorklet = true;
+        } catch {
+          // Fall back cleanly to ScriptProcessorNode if worklet fails to load.
+        }
+      }
+
+      if (!usedWorklet) {
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        processorRef.current = processor;
+        processor.onaudioprocess = (ev) => {
+          const channel = ev.inputBuffer.getChannelData(0);
+          chunksRef.current.push(new Float32Array(channel));
+        };
+        analyser.connect(processor);
+        processor.connect(ctx.destination);
+      }
 
       if (prevPendingUrlRef.current) {
         URL.revokeObjectURL(prevPendingUrlRef.current);

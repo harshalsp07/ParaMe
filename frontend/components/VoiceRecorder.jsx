@@ -3,7 +3,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import Link from 'next/link';
 import { useAuth } from '@/lib/auth-client';
 import { Mic, Square, Upload, CheckCircle, AlertCircle, ArrowUpRight } from 'lucide-react';
-import { encodeMonoWav16, downsampleMono, analyzeTake } from '@/lib/twin/wav-encoder';
+import { encodeMonoWav16, resampleMonoHighQuality, analyzeTake } from '@/lib/twin/wav-encoder';
 
 const TARGET_SAMPLE_RATE = 22050;
 
@@ -22,6 +22,7 @@ export default function VoiceRecorder({ handle = 'harshal', onUploadSuccess }) {
   const [uploadStatus, setUploadStatus] = useState(null);
 
   const audioCtxRef = useRef(null);
+  const workletNodeRef = useRef(null);
   const processorRef = useRef(null);
   const sourceRef = useRef(null);
   const streamRef = useRef(null);
@@ -44,6 +45,16 @@ export default function VoiceRecorder({ handle = 'harshal', onUploadSuccess }) {
   }, []);
 
   const cleanupGraph = () => {
+    if (workletNodeRef.current) {
+      try {
+        workletNodeRef.current.port.postMessage({ type: 'stop' });
+        workletNodeRef.current.port.onmessage = null;
+      } catch {
+        // Port already closed.
+      }
+      workletNodeRef.current.disconnect();
+      workletNodeRef.current = null;
+    }
     if (processorRef.current) {
       processorRef.current.onaudioprocess = null;
       processorRef.current.disconnect();
@@ -77,22 +88,40 @@ export default function VoiceRecorder({ handle = 'harshal', onUploadSuccess }) {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx();
       const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
-
       chunksRef.current = [];
       sampleRateRef.current = ctx.sampleRate || 48000;
       streamRef.current = stream;
       audioCtxRef.current = ctx;
       sourceRef.current = source;
-      processorRef.current = processor;
 
-      processor.onaudioprocess = (event) => {
-        const input = event.inputBuffer.getChannelData(0);
-        chunksRef.current.push(new Float32Array(input));
-      };
+      let usedWorklet = false;
+      if (ctx.audioWorklet && typeof AudioWorkletNode === 'function') {
+        try {
+          await ctx.audioWorklet.addModule('/worklets/pcm-capture-worklet.js');
+          const workletNode = new AudioWorkletNode(ctx, 'pcm-capture-processor');
+          workletNode.port.onmessage = (ev) => {
+            if (ev.data instanceof ArrayBuffer) {
+              chunksRef.current.push(new Float32Array(ev.data));
+            }
+          };
+          workletNodeRef.current = workletNode;
+          source.connect(workletNode);
+          usedWorklet = true;
+        } catch {
+          // Fallback to ScriptProcessorNode below.
+        }
+      }
 
-      source.connect(processor);
-      processor.connect(ctx.destination);
+      if (!usedWorklet) {
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        processorRef.current = processor;
+        processor.onaudioprocess = (event) => {
+          const input = event.inputBuffer.getChannelData(0);
+          chunksRef.current.push(new Float32Array(input));
+        };
+        source.connect(processor);
+        processor.connect(ctx.destination);
+      }
 
       setIsRecording(true);
       setDuration(0);
@@ -134,19 +163,21 @@ export default function VoiceRecorder({ handle = 'harshal', onUploadSuccess }) {
     const inputRate = sampleRateRef.current;
     cleanupGraph();
 
-    const mono = downsampleMono(merged, inputRate, TARGET_SAMPLE_RATE);
-    const stats = analyzeTake(mono, TARGET_SAMPLE_RATE);
-    const wavBlob = encodeMonoWav16(mono, TARGET_SAMPLE_RATE);
+    void (async () => {
+      const mono = await resampleMonoHighQuality(merged, inputRate, TARGET_SAMPLE_RATE);
+      const stats = analyzeTake(mono, TARGET_SAMPLE_RATE);
+      const wavBlob = encodeMonoWav16(mono, TARGET_SAMPLE_RATE);
 
-    if (prevUrlRef.current) {
-      URL.revokeObjectURL(prevUrlRef.current);
-    }
-    const url = URL.createObjectURL(wavBlob);
-    prevUrlRef.current = url;
+      if (prevUrlRef.current) {
+        URL.revokeObjectURL(prevUrlRef.current);
+      }
+      const url = URL.createObjectURL(wavBlob);
+      prevUrlRef.current = url;
 
-    setAnalysis(stats);
-    setAudioBlob(wavBlob);
-    setAudioUrl(url);
+      setAnalysis(stats);
+      setAudioBlob(wavBlob);
+      setAudioUrl(url);
+    })();
   };
 
   const uploadVoiceSample = async () => {
@@ -207,7 +238,7 @@ export default function VoiceRecorder({ handle = 'harshal', onUploadSuccess }) {
           </p>
         </div>
         <div className="font-mono text-xs tabular-nums text-ink-secondary">
-          {Math.floor(duration / 60)}:{String(duration % 60).padStart(2, '0')} / 0:30
+          {Math.floor(duration / 60)}:{String(duration % 60).padStart(2, '0')}
         </div>
       </div>
 

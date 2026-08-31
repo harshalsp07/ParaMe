@@ -93,6 +93,48 @@ export function downsampleMono(
 }
 
 /**
+ * Resamples mono Float32 PCM using the browser's native `OfflineAudioContext`
+ * anti-aliased resampler when available, falling back cleanly to `downsampleMono`
+ * in non-browser/test environments.
+ */
+export async function resampleMonoHighQuality(
+  samples: Float32Array,
+  inputRate: number,
+  outputRate: number
+): Promise<Float32Array> {
+  if (samples.length === 0 || !Number.isFinite(inputRate) || !Number.isFinite(outputRate)) {
+    return new Float32Array(0);
+  }
+  if (inputRate <= 0 || outputRate <= 0 || Math.abs(inputRate - outputRate) < 1) {
+    return samples;
+  }
+  const OfflineCtor =
+    typeof window !== 'undefined'
+      ? window.OfflineAudioContext ||
+        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+          .webkitOfflineAudioContext
+      : undefined;
+  if (typeof OfflineCtor !== 'function') {
+    return downsampleMono(samples, inputRate, outputRate);
+  }
+  try {
+    const safeOutRate = Math.max(8000, Math.round(outputRate));
+    const outLength = Math.max(1, Math.round((samples.length * safeOutRate) / inputRate));
+    const offline = new OfflineCtor(1, outLength, safeOutRate);
+    const srcBuf = offline.createBuffer(1, samples.length, Math.round(inputRate));
+    srcBuf.getChannelData(0).set(samples);
+    const srcNode = offline.createBufferSource();
+    srcNode.buffer = srcBuf;
+    srcNode.connect(offline.destination);
+    srcNode.start(0);
+    const rendered = await offline.startRendering();
+    return new Float32Array(rendered.getChannelData(0));
+  } catch {
+    return downsampleMono(samples, inputRate, outputRate);
+  }
+}
+
+/**
  * Writes a canonical 44-byte RIFF/WAVE header followed by mono 16-bit little-endian PCM samples.
  */
 export function encodeMonoWav16(samples: Float32Array, sampleRate: number): Blob {
