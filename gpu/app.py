@@ -1,17 +1,49 @@
-"""Modal application entrypoint for ParaMe serverless voice services.
+"""Modal application entrypoint for ParaMe serverless voice & avatar services.
 
 Deploy after authenticating Modal and creating the `parame-secrets` secret:
     modal deploy gpu/app.py
+
+Modal requires `@app.function` and `@app.cls` decorators to live at module
+global scope unless `serialized=True`. The `register_*` helpers in each
+sibling module remain intact for unit/contract tests.
 """
 
 from __future__ import annotations
 
-from gpu.build_face import BUILD_FACE_RESOURCE_CONFIG, register_build_face_fn
-from gpu.common import SECRETS_NAME, WEIGHTS_VOLUME_NAME
-from gpu.sing import SING_RESOURCE_CONFIG, register_sing_fn
-from gpu.speak_piper import PIPER_RESOURCE_CONFIG, register_piper_modal_cls
-from gpu.speak_s1mini import S1MINI_RESOURCE_CONFIG, register_s1mini_modal_cls
-from gpu.train_voice import TRAIN_VOICE_RESOURCE_CONFIG, register_train_voice_fn
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from gpu.build_face import (
+    BUILD_FACE_RESOURCE_CONFIG,
+    build_face_image,
+    run_build_face_pipeline,
+)
+from gpu.common import SECRETS_NAME, WEIGHTS_MOUNT_PATH, WEIGHTS_VOLUME_NAME
+from gpu.sing import SING_RESOURCE_CONFIG, run_sing_pipeline, sing_image
+from gpu.speak_piper import (
+    DEFAULT_CACHE_DIR as PIPER_DEFAULT_CACHE_DIR,
+    PIPER_RESOURCE_CONFIG,
+    PiperModelCache,
+    PiperService,
+    build_piper_image,
+    create_piper_app,
+)
+from gpu.speak_s1mini import (
+    S1MINI_RESOURCE_CONFIG,
+    ReferenceCache,
+    S1MiniService,
+    _load_s1mini_model,
+    _run_fish_speech_backend,
+    build_s1mini_image,
+    create_s1mini_app,
+)
+from gpu.train_voice import (
+    TRAIN_VOICE_RESOURCE_CONFIG,
+    build_train_voice_image,
+    run_train_voice_pipeline,
+)
 
 APP_NAME = "parame-voice"
 BUILD_FACE_CONFIG = dict(BUILD_FACE_RESOURCE_CONFIG)
@@ -29,11 +61,124 @@ if _modal is not None:
     app = _modal.App(APP_NAME)
     weights_volume = _modal.Volume.from_name(WEIGHTS_VOLUME_NAME, create_if_missing=True)
     parame_secrets = _modal.Secret.from_name(SECRETS_NAME)
-    build_face = register_build_face_fn(app, _modal, weights_volume, parame_secrets)
-    PiperCPU = register_piper_modal_cls(app, _modal, weights_volume, parame_secrets)
-    S1MiniL4 = register_s1mini_modal_cls(app, _modal, weights_volume, parame_secrets)
-    sing = register_sing_fn(app, _modal, weights_volume, parame_secrets)
-    train_voice = register_train_voice_fn(app, _modal, weights_volume, parame_secrets)
+
+    _fbx_wheel_url = os.environ.get("FBX_SDK_WHEEL_URL", "").strip()
+    if _fbx_wheel_url.startswith("https://"):
+        @app.function(
+            image=build_face_image(_modal, fbx_wheel_url=_fbx_wheel_url),
+            volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+            secrets=[parame_secrets],
+            **BUILD_FACE_RESOURCE_CONFIG,
+        )
+        def build_face(
+            job_id: str,
+            handle: str,
+            photo_key: str,
+            version: int,
+            webhook_base_url: str | None = None,
+        ) -> dict[str, Any]:
+            return run_build_face_pipeline(
+                job_id=job_id,
+                handle=handle,
+                photo_key=photo_key,
+                version=version,
+                webhook_base_url=webhook_base_url,
+                volume=weights_volume,
+            )
+    else:
+        build_face = None
+
+    @app.cls(
+        image=build_piper_image(_modal),
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **PIPER_RESOURCE_CONFIG,
+    )
+    class PiperCPU:
+        @_modal.enter()
+        def start(self) -> None:
+            t0 = time.monotonic()
+            cache_dir = Path(os.environ.get("PIPER_CACHE_DIR", str(PIPER_DEFAULT_CACHE_DIR)))
+            self._service = PiperService(
+                model_cache=PiperModelCache(cache_dir=cache_dir),
+                cold_ms=0,
+            )
+            self._service.cold_ms = int(round((time.monotonic() - t0) * 1000.0))
+
+        @_modal.asgi_app()
+        def api(self):
+            return create_piper_app(self._service)
+
+    @app.cls(
+        image=build_s1mini_image(_modal),
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **S1MINI_RESOURCE_CONFIG,
+    )
+    class S1MiniL4:
+        @_modal.enter()
+        def start(self) -> None:
+            t0 = time.monotonic()
+            model_dir = os.environ.get(
+                "FISH_SPEECH_MODEL_DIR",
+                f"{WEIGHTS_MOUNT_PATH}/openaudio-s1-mini",
+            )
+            engine = _load_s1mini_model(model_dir, volume=weights_volume)
+            cold_ms = int(round((time.monotonic() - t0) * 1000.0))
+            self._service = S1MiniService(
+                ref_cache=ReferenceCache(),
+                synth_backend=lambda refs, text: _run_fish_speech_backend(engine, refs, text),
+                ready=True,
+                cold_ms=cold_ms,
+            )
+
+        @_modal.asgi_app()
+        def api(self):
+            return create_s1mini_app(self._service)
+
+    @app.function(
+        image=sing_image(_modal),
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **SING_RESOURCE_CONFIG,
+    )
+    def sing(
+        job_id: str,
+        song_id: str,
+        handle: str,
+        lyrics: str,
+        style_tags: str,
+        duration_s: int,
+        rvc_key: str | None = None,
+        seed_vc_ref_key: str | None = None,
+        target_median_f0_hz: float | None = None,
+        webhook_base_url: str | None = None,
+    ) -> dict[str, Any]:
+        return run_sing_pipeline(
+            job_id=job_id,
+            song_id=song_id,
+            handle=handle,
+            lyrics=lyrics,
+            style_tags=style_tags,
+            duration_s=duration_s,
+            rvc_key=rvc_key,
+            seed_vc_ref_key=seed_vc_ref_key,
+            target_median_f0_hz=target_median_f0_hz,
+            webhook_base_url=webhook_base_url,
+        )
+
+    @app.function(
+        image=build_train_voice_image(_modal),
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **TRAIN_VOICE_RESOURCE_CONFIG,
+    )
+    def train_voice(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return run_train_voice_pipeline(
+            job_id=job_id,
+            payload=payload,
+            volume=weights_volume,
+        )
 else:
     app = None
     weights_volume = None

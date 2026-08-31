@@ -527,10 +527,18 @@ shutil.copy(src=str(template_dir / "animation.glb"), dst=str(oac_dir / "animatio
 os.remove(saved_head_path)
 
 zip_path = out_dir / "head.zip"
+required_oac_files = ("offset.ply", "skin.glb", "animation.glb", "vertex_order.json")
+missing_oac = [name for name in required_oac_files if not (oac_dir / name).is_file()]
+if missing_oac:
+    raise RuntimeError(f"LAM OAC export missing required files: {missing_oac}")
 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    # gaussian-splat-renderer-for-lam requires an explicit directory entry (`head/`)
+    dir_info = zipfile.ZipInfo("head/")
+    dir_info.external_attr = (0o040755 << 16) | 0x10
+    zf.writestr(dir_info, b"")
     for item in sorted(oac_dir.rglob("*")):
         if item.is_file():
-            zf.write(item, arcname=str(item.relative_to(oac_dir)))
+            zf.write(item, arcname=f"head/{item.relative_to(oac_dir).as_posix()}")
 
 if "comp_rgb" in res:
     rgb = res["comp_rgb"].detach().cpu().numpy()

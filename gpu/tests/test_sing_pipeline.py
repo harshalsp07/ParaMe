@@ -696,7 +696,7 @@ def test_upload_headers_and_opus_encoding_commands(tmp_path):
 
 def test_invalid_inputs_and_path_traversal_rejected():
     from gpu.common import R2Client
-    from gpu.sing import run_sing_pipeline, song_asset_keys, validate_song_id, validate_voice_asset_key
+    from gpu.sing import ARKIT_52_NAMES, run_sing_pipeline, song_asset_keys, validate_song_id, validate_voice_asset_key
 
     s3, _, _ = _make_fake_r2()
     r2 = R2Client(client=s3)
@@ -718,18 +718,28 @@ def test_invalid_inputs_and_path_traversal_rejected():
         with pytest.raises(ValueError):
             validate_voice_asset_key("harshal", bad_key, "rvc_key")
 
-    with pytest.raises(ValueError, match="rvc_key or seed_vc_ref_key"):
-        run_sing_pipeline(
-            job_id="j1",
-            song_id="song-1",
-            handle="harshal",
-            lyrics="hi",
-            style_tags="pop",
-            duration_s=30,
-            rvc_key=None,
-            seed_vc_ref_key=None,
-            r2=r2,
-        )
+    # When neither rvc_key nor seed_vc_ref_key is provided, run_sing_pipeline keeps ACE-Step's sung vocals.
+    hooks_no_conv: list[dict[str, Any]] = []
+    res_no_conv = run_sing_pipeline(
+        job_id="j1",
+        song_id="song-1",
+        handle="harshal",
+        lyrics="hi",
+        style_tags="pop",
+        duration_s=30,
+        rvc_key=None,
+        seed_vc_ref_key=None,
+        r2=r2,
+        composer=lambda _l, _s, _d, out: out.write_bytes(b"RIFFwav"),
+        runner=_make_fake_runner([]),
+        expression_runner=lambda _v, out_j, _w: out_j.write_text(
+            json.dumps({"fps": 30, "names": list(ARKIT_52_NAMES), "frames": [[0.0] * 52]}),
+            encoding="utf-8",
+        ),
+        word_transcriber=lambda _v: [{"word": "hi", "start": 0.0, "end": 0.3}],
+        webhook_fn=lambda _url, body: hooks_no_conv.append(body),
+    )
+    assert res_no_conv["converter_used"] == "ace_step_original"
 
     with pytest.raises(ValueError):
         run_sing_pipeline(
@@ -802,8 +812,8 @@ def test_app_registration_import_safety_and_pinned_shas():
     )
     from gpu.train_voice import APPLIO_COMMIT_SHA as TRAIN_APPLIO_SHA
 
-    assert gpu_app.SING_CONFIG == {"gpu": "L4", "timeout": 600}
-    assert SING_RESOURCE_CONFIG == {"gpu": "L4", "timeout": 600}
+    assert gpu_app.SING_CONFIG == {"gpu": ["A10G", "L4"], "timeout": 600}
+    assert SING_RESOURCE_CONFIG == {"gpu": ["A10G", "L4"], "timeout": 600}
 
     assert ACE_STEP_REPO_URL == "https://github.com/ACE-Music/ACE-Step-1.5.git"
     for sha in (
@@ -850,7 +860,7 @@ def test_app_registration_import_safety_and_pinned_shas():
     fake_modal = SimpleNamespace(Image=_FakeImage)
     fn = register_sing_fn(_FakeApp(), fake_modal, object(), object())
     assert callable(fn)
-    assert registered_kwargs[0]["gpu"] == "L4"
+    assert registered_kwargs[0]["gpu"] == ["A10G", "L4"]
     assert registered_kwargs[0]["timeout"] == 600
 
     img = sing_image(fake_modal)

@@ -143,7 +143,7 @@ ARKIT_52_NAMES: tuple[str, ...] = (
 _ARKIT_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(ARKIT_52_NAMES)}
 
 SING_RESOURCE_CONFIG: dict[str, Any] = {
-    "gpu": "L4",
+    "gpu": ["A10G", "L4"],
     "timeout": 600,
 }
 
@@ -578,18 +578,37 @@ save_dir = Path(save_dir_s)
 save_dir.mkdir(parents=True, exist_ok=True)
 
 dit_handler = AceStepHandler()
-dit_handler.initialize_service(project_root=str(Path.cwd()), config_path="acestep-v15-turbo", device="cuda")
+init_res = dit_handler.initialize_service(
+    project_root=str(Path.cwd()),
+    config_path="acestep-v15-turbo",
+    device="cuda",
+)
+print("ACE_STEP_INIT:", repr(init_res), flush=True)
+if isinstance(init_res, tuple) and len(init_res) >= 2 and not init_res[1]:
+    raise RuntimeError(f"ACE-Step-1.5 initialize_service failed: {init_res[0]}")
+
 llm_handler = LLMHandler()
 
 params = GenerationParams(
     caption=req["style_tags"],
     lyrics=req["lyrics"],
     duration=float(req["duration_s"]),
+    vocal_language="en",
+    inference_steps=8,
+    thinking=False,
+    use_cot_metas=False,
+    use_cot_caption=False,
+    use_cot_language=False,
 )
 config = GenerationConfig(batch_size=1, audio_format="wav")
 result = generate_music(dit_handler, llm_handler, params, config, save_dir=str(save_dir))
-if not result.audios:
-    raise RuntimeError("ACE-Step-1.5 returned no generated audio files")
+if not getattr(result, "success", True) or not result.audios:
+    status_msg = getattr(result, "status_message", "")
+    err_msg = getattr(result, "error", "")
+    raise RuntimeError(
+        f"ACE-Step-1.5 returned no generated audio files "
+        f"(success={getattr(result, 'success', None)}, error={err_msg!r}, status={status_msg!r})"
+    )
 print(result.audios[0]["path"])
 """.lstrip()
 
@@ -605,7 +624,13 @@ def _default_runner(cmd: Sequence[str], cwd: Path | None = None) -> subprocess.C
         timeout=SUBPROCESS_TIMEOUT_SECONDS,
     )
     if proc.returncode != 0:
-        logger.error("Subprocess failed rc=%s cmd=%s stderr=%s", proc.returncode, cmd[0], proc.stderr[-500:])
+        logger.error(
+            "Subprocess failed rc=%s cmd=%s stdout=%s stderr=%s",
+            proc.returncode,
+            cmd[0],
+            proc.stdout[-1000:],
+            proc.stderr[-2000:],
+        )
         raise RuntimeError(f"Singing command failed: {cmd[0]} (exit {proc.returncode})")
     return proc
 
@@ -668,13 +693,78 @@ def _default_f0_estimator(audio_path: Path) -> float | None:
         return None
 
 
+def _ensure_lam_a2e_assets(lam_dir: Path, weights_dir: Path) -> Path:
+    """Download & cache `3DAIGC/LAM_audio2exp` assets/checkpoint into `weights_dir/lam_a2e`."""
+    import tarfile
+
+    cache_root = weights_dir / "lam_a2e"
+    sentinel = cache_root / ".ready"
+    candidates = [
+        cache_root / "pretrained_models" / "lam_audio2exp_streaming.tar",
+        cache_root / "lam_audio2exp_streaming.tar",
+        lam_dir / LAM_A2E_DEFAULT_WEIGHT,
+    ]
+    existing = next((p for p in candidates if p.is_file()), None)
+    if existing is None or not sentinel.exists():
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+        cache_root.mkdir(parents=True, exist_ok=True)
+        for tar_name in ("LAM_audio2exp_assets.tar", "LAM_audio2exp_streaming.tar"):
+            logger.info("Downloading %s from 3DAIGC/LAM_audio2exp...", tar_name)
+            archive = Path(hf_hub_download(repo_id="3DAIGC/LAM_audio2exp", filename=tar_name))
+            with tarfile.open(archive, "r:*") as tf:
+                tf.extractall(path=cache_root)
+        sentinel.write_text("ok\n", encoding="utf-8")
+
+    # Symlink extracted assets/pretrained_models dirs into lam_dir if present
+    for sub in ("assets", "pretrained_models"):
+        src = cache_root / sub
+        dst = lam_dir / sub
+        if src.is_dir() and not dst.exists():
+            dst.symlink_to(src)
+
+    found = next(
+        (
+            p
+            for p in (
+                cache_root / "pretrained_models" / "lam_audio2exp_streaming.tar",
+                lam_dir / LAM_A2E_DEFAULT_WEIGHT,
+                *sorted(cache_root.rglob("*.pth")),
+                *sorted(cache_root.rglob("lam_audio2exp_streaming.tar")),
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if found is None:
+        raise FileNotFoundError(
+            f"LAM_Audio2Expression checkpoint not found after extracting into {cache_root}"
+        )
+    return found
+
+
+def _patch_lam_a2e_wav2vec(lam_dir: Path) -> None:
+    """Force eager attention in LAM_Audio2Expression Wav2Vec2Model under transformers>=4.51."""
+    wav2vec_py = lam_dir / "models" / "encoder" / "wav2vec.py"
+    if not wav2vec_py.is_file():
+        return
+    src = wav2vec_py.read_text(encoding="utf-8")
+    needle = "        self.config.output_attentions = True"
+    replacement = (
+        "        self.config._attn_implementation = 'eager'\n"
+        "        self.config.output_attentions = True"
+    )
+    if needle in src and "_attn_implementation = 'eager'" not in src:
+        wav2vec_py.write_text(src.replace(needle, replacement, 1), encoding="utf-8")
+
+
 def _default_expression_runner(vocals_wav: Path, out_json: Path, weights_dir: Path) -> None:
     """Run pinned `aigc3d/LAM_Audio2Expression` headless inference on converted vocals."""
     lam_dir = Path(LAM_A2E_ROOT_DIR)
     save_dir = out_json.parent / "lam_a2e_run"
     save_dir.mkdir(parents=True, exist_ok=True)
-    cached_ckpt = weights_dir / "lam_a2e" / "lam_audio2exp_streaming.tar"
-    weight_arg = str(cached_ckpt) if cached_ckpt.is_file() else LAM_A2E_DEFAULT_WEIGHT
+    _patch_lam_a2e_wav2vec(lam_dir)
+    weight_path = _ensure_lam_a2e_assets(lam_dir, weights_dir)
     _default_runner(
         [
             "python",
@@ -684,9 +774,10 @@ def _default_expression_runner(vocals_wav: Path, out_json: Path, weights_dir: Pa
             "--options",
             f"save_path={save_dir}",
             f"save_json_path={out_json}",
-            f"weight={weight_arg}",
+            f"weight={weight_path}",
             f"audio_input={vocals_wav}",
             f"fps={EXPRESSIONS_FPS}",
+            "ex_vol=False",
         ],
         cwd=lam_dir,
     )
@@ -694,12 +785,33 @@ def _default_expression_runner(vocals_wav: Path, out_json: Path, weights_dir: Pa
 
 def _default_word_transcriber(vocals_wav: Path) -> list[dict[str, Any]]:
     """Transcribe word timestamps via lazy `SYSTRAN/faster-whisper` (`small`, MIT)."""
+    import ctypes
+    import site
+
     from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-    model = WhisperModel(WHISPER_MODEL_SIZE, device="cuda", compute_type="float16")
-    segments, _info = model.transcribe(str(vocals_wav), word_timestamps=True)
+    # Preload pip-installed CUDA 12 libs (cublas/cudnn) if present so ctranslate2 finds libcublas.so.12.
+    for sp in site.getsitepackages():
+        for lib_glob in ("nvidia/cublas/lib/libcublas.so.12", "nvidia/cudnn/lib/libcudnn.so.9"):
+            cand = Path(sp) / lib_glob
+            if cand.is_file():
+                try:
+                    ctypes.CDLL(str(cand), mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+
+    try:
+        model = WhisperModel(WHISPER_MODEL_SIZE, device="cuda", compute_type="float16")
+        segments, _info = model.transcribe(str(vocals_wav), word_timestamps=True)
+        seg_list = list(segments)
+    except RuntimeError as exc:
+        logger.warning("faster-whisper CUDA failed (%s); falling back to CPU int8", exc)
+        model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
+        segments, _info = model.transcribe(str(vocals_wav), word_timestamps=True)
+        seg_list = list(segments)
+
     words: list[dict[str, Any]] = []
-    for seg in segments:
+    for seg in seg_list:
         for word in getattr(seg, "words", None) or ():
             words.append({"word": word.word, "start": float(word.start), "end": float(word.end)})
     return words
@@ -760,8 +872,6 @@ def run_sing_pipeline(
         if seed_vc_ref_key is not None
         else None
     )
-    if clean_rvc_key is None and clean_seed_vc_ref_key is None:
-        raise ValueError("At least one of rvc_key or seed_vc_ref_key is required")
 
     clean_target_f0_hz: float | None = None
     if target_median_f0_hz is not None:
@@ -943,6 +1053,13 @@ def run_sing_pipeline(
             if not generated_wavs:
                 raise RuntimeError("seed-vc subprocess did not produce a converted WAV file")
             shutil.copy2(generated_wavs[0], converted_vocals_wav)
+        elif clean_rvc_key is None and clean_seed_vc_ref_key is None:
+            converter_used = "ace_step_original"
+            logger.info(
+                "No custom voice model configured for handle=%s; keeping ACE-Step sung vocals directly",
+                clean_handle,
+            )
+            shutil.copy2(vocals_wav, converted_vocals_wav)
         else:
             failure_code = "converter_model_missing"
             raise FileNotFoundError("Neither RVC model nor seed-vc reference audio was found in R2")
@@ -1053,13 +1170,14 @@ def run_sing_pipeline(
 def sing_image(modal_mod: Any):
     """Build Modal L4 image for singing pipeline with GPL-3.0 `seed-vc` isolated in its own venv."""
     return (
-        modal_mod.Image.debian_slim(python_version="3.10")
+        modal_mod.Image.debian_slim(python_version="3.11")
         .apt_install("git", "ffmpeg", "libsndfile1", "python3-venv", "build-essential")
         .run_commands(
-            # MIT: ACE-Music/ACE-Step-1.5
+            # MIT: ACE-Music/ACE-Step-1.5 (install bundled local nano-vllm first, cu128 PyTorch index)
             f"git clone {ACE_STEP_REPO_URL} {ACE_STEP_ROOT_DIR}",
             f"git -C {ACE_STEP_ROOT_DIR} checkout {ACE_STEP_COMMIT_SHA}",
-            f"pip install --no-cache-dir {ACE_STEP_ROOT_DIR}",
+            f"pip install --no-cache-dir {ACE_STEP_ROOT_DIR}/acestep/third_parts/nano-vllm",
+            f"pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cu128 {ACE_STEP_ROOT_DIR}",
             # MIT: facebookresearch/demucs
             f"git clone {DEMUCS_REPO_URL} /opt/demucs",
             f"git -C /opt/demucs checkout {DEMUCS_COMMIT_SHA}",
@@ -1081,6 +1199,16 @@ def sing_image(modal_mod: Any):
             f"git clone {FASTER_WHISPER_REPO_URL} /opt/faster-whisper",
             f"git -C /opt/faster-whisper checkout {FASTER_WHISPER_COMMIT_SHA}",
             "pip install --no-cache-dir /opt/faster-whisper boto3 httpx librosa",
+        )
+        .run_commands(
+            # Force matching cu128 builds so later packages cannot mix PyTorch cu130 with torchvision cu128.
+            "pip install --no-cache-dir --force-reinstall --index-url https://download.pytorch.org/whl/cu128 'torch>=2.7,<2.9' 'torchvision>=0.22,<0.24' 'torchaudio>=2.7,<2.9'",
+            "python -c \"import torch, torchvision, torchaudio; print('TORCH_OK', torch.__version__, torchvision.__version__, torchaudio.__version__, torch.version.cuda)\"",
+        )
+        .run_commands(
+            # LAM_Audio2Expression pins transformers==4.36.2, which breaks ACE-Step-1.5 (requires >=4.51,<4.58).
+            "pip install --no-cache-dir 'transformers>=4.51.0,<4.58.0'",
+            "python -c \"from transformers.configuration_utils import layer_type_validation; from acestep.models.common.configuration_acestep_v15 import AceStepConfig; from transformers import Wav2Vec2Model; print('TRANSFORMERS_OK', __import__('transformers').__version__)\"",
         )
         .add_local_python_source("gpu")
     )
