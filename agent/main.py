@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover - exercised when plugin is absent
 
 from agent.twin_llm import TwinBrainLLM
 from agent.twin_tools import TwinToolContext, build_twin_tools
-from agent.twin_tts import DEFAULT_EDGE_VOICE, TwinTTS
+from agent.twin_tts import DEFAULT_EDGE_VOICE, DirectFishTTS, TwinTTS, is_direct_fish_enabled
 
 load_dotenv()
 
@@ -226,7 +226,10 @@ def build_stt(persona: dict[str, Any] | None, display_name: str) -> Any:
             "smart_format": True,
             "punctuate": True,
             "no_delay": True,
-            "endpointing_ms": 250,
+            "filler_words": False,
+            "vad_events": True,
+            "endpointing_ms": 350,
+            "utterance_end_ms": 1000,
         }
         try:
             params = inspect.signature(deepgram.STT).parameters
@@ -417,17 +420,29 @@ def _should_use_cloud_turn_detector() -> bool:
 def _vad_kwargs() -> dict[str, float]:
     use_turn_detector = _should_use_cloud_turn_detector()
     return {
-        "min_speech_duration": 0.06,
-        "min_silence_duration": 0.32 if use_turn_detector else 0.42,
-        "prefix_padding_duration": 0.35,
-        "activation_threshold": 0.52,
-        "deactivation_threshold": 0.35,
+        "min_speech_duration": 0.12,
+        "min_silence_duration": 0.35 if use_turn_detector else 0.45,
+        "prefix_padding_duration": 0.30,
+        "activation_threshold": 0.62,
+        "deactivation_threshold": 0.42,
     }
 
 
+def _should_use_local_vad(is_streaming_stt: bool) -> bool:
+    """Skip CPU-heavy local Silero VAD when Deepgram cloud VAD handles endpointing."""
+    raw = os.environ.get("USE_LOCAL_VAD", "auto").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return not is_streaming_stt
+
+
 def prewarm(proc: JobProcess) -> None:
-    """Load Silero VAD once inside the single worker process with crisp turn-taking thresholds."""
-    proc.userdata["vad"] = silero.VAD.load(**_vad_kwargs())
+    """Load Silero VAD only when local VAD is enabled (saves RAM/CPU with Deepgram)."""
+    is_streaming = resolve_stt_provider(None) == "deepgram"
+    if _should_use_local_vad(is_streaming):
+        proc.userdata["vad"] = silero.VAD.load(**_vad_kwargs())
 
 
 async def entrypoint(ctx: JobContext) -> None:
@@ -465,7 +480,6 @@ async def entrypoint(ctx: JobContext) -> None:
         voice_cfg = persona.get("voice_config") if isinstance(persona.get("voice_config"), dict) else {}
         voice = str(voice_cfg.get("voice") or DEFAULT_EDGE_VOICE)
 
-        vad = ctx.proc.userdata.get("vad") or silero.VAD.load(**_vad_kwargs())
         memory_cache: dict[str, dict[str, Any]] = {}
         last_timings: dict[str, float | None] = {
             "rag_ms": None,
@@ -494,48 +508,64 @@ async def entrypoint(ctx: JobContext) -> None:
             memory_cache=memory_cache,
             on_timings=_on_brain_timings,
         )
-        twin_tts = TwinTTS(
-            api_base_url=BACKEND_API_URL,
-            persona_handle=persona_handle,
-            voice=voice,
-            client=http_client,
-            on_ttfb=_on_tts_ttfb,
-        )
-        # Fetch initial voice tier hint once; TwinTTS confirms and locks the real X-TTS-Tier on turn 1.
-        await twin_tts.resolve_tier()
+        if is_direct_fish_enabled():
+            fish_ref = str(voice_cfg.get("fish_ref_id") or "").strip() or None
+            twin_tts: Any = DirectFishTTS(
+                reference_id=fish_ref,
+                client=http_client,
+                on_ttfb=_on_tts_ttfb,
+            )
+            logger.info("Using DirectFishTTS model=%s (raw 24kHz PCM streaming)", twin_tts.model)
+        else:
+            twin_tts = TwinTTS(
+                api_base_url=BACKEND_API_URL,
+                persona_handle=persona_handle,
+                voice=voice,
+                client=http_client,
+                on_ttfb=_on_tts_ttfb,
+            )
+            # Fetch initial voice tier hint once; TwinTTS confirms and locks the real X-TTS-Tier on turn 1.
+            await twin_tts.resolve_tier()
 
         stt = build_stt(persona, display_name)
         stt_provider = str(getattr(stt, "_parame_provider", resolve_stt_provider(persona)))
         is_streaming_stt = stt_provider == "deepgram"
 
+        use_local_vad = _should_use_local_vad(is_streaming_stt)
+        session_vad = (ctx.proc.userdata.get("vad") or silero.VAD.load(**_vad_kwargs())) if use_local_vad else None
+
         cloud_turn_detector = _should_use_cloud_turn_detector()
-        turn_kwargs: dict[str, Any] = (
-            build_turn_handling(LIVEKIT_MODE) if cloud_turn_detector else {"turn_detection": "vad"}
-        )
-        min_endpointing = 0.25 if is_streaming_stt else 0.4
+        if is_streaming_stt and not use_local_vad:
+            turn_kwargs: dict[str, Any] = {"turn_detection": "stt"}
+        elif cloud_turn_detector:
+            turn_kwargs = build_turn_handling(LIVEKIT_MODE)
+        else:
+            turn_kwargs = {"turn_detection": "vad"}
+        min_endpointing = 0.35 if is_streaming_stt else 0.45
         turn_kwargs["min_endpointing_delay"] = min_endpointing
 
         session = AgentSession(
-            vad=vad,
+            vad=session_vad,
             stt=stt,
             llm=brain_llm,
             tts=twin_tts,
             preemptive_generation=True,
-            max_endpointing_delay=1.2,
+            max_endpointing_delay=1.4,
             allow_interruptions=True,
             min_interruption_words=2 if is_streaming_stt else 0,
-            min_interruption_duration=0.35 if is_streaming_stt else 0.45,
-            false_interruption_timeout=0.8,
+            min_interruption_duration=0.45 if is_streaming_stt else 0.55,
+            false_interruption_timeout=1.0,
             resume_false_interruption=True,
-            aec_warmup_duration=0.4,
+            aec_warmup_duration=0.6,
             **turn_kwargs,
         )
         logger.info(
-            "Voice session started handle=%s stt_provider=%s streaming_stt=%s turn_detector=%s",
+            "Voice session started handle=%s stt_provider=%s local_vad=%s tts_tier=%s turn_detector=%s",
             persona_handle,
             stt_provider,
-            is_streaming_stt,
-            type(turn_kwargs.get("turn_detection")).__name__,
+            use_local_vad,
+            twin_tts.locked_tier,
+            turn_kwargs.get("turn_detection"),
         )
 
         async def _play_filler(filler_name: str) -> None:

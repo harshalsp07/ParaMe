@@ -790,7 +790,7 @@ async def test_build_stt_selects_deepgram_nova3_and_groq_fallback(monkeypatch):
     assert captured["interim_results"] is True
     assert captured["smart_format"] is True
     assert captured["no_delay"] is True
-    assert captured["endpointing_ms"] == 250
+    assert captured["endpointing_ms"] == 350
     assert "Harshal" in captured["keyterm"]
     assert any("ParaMe" == k for k in captured["keyterm"])
 
@@ -933,3 +933,61 @@ async def test_twin_tts_streams_pcm_and_falls_back_on_404():
         await s2.aclose()
         assert len(frames1) > 0 and len(frames2) > 0
         assert fallback_paths == ["/api/tts/stream", "/api/tts", "/api/tts"]
+
+
+@pytest.mark.asyncio
+async def test_direct_fish_tts_streams_raw_24k_pcm_and_handles_odd_bytes():
+    from agent.twin_tts import DirectFishTTS
+
+    seen: dict[str, Any] = {}
+    raw_pcm = struct.pack("<960h", *([10000] * 960))
+    # Split mid-sample to verify odd-byte carry across HTTP chunks.
+    part1, part2 = raw_pcm[:501], raw_pcm[501:]
+
+    class _OddChunkStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield part1
+            yield part2
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["model"] = request.headers.get("model")
+        seen["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, headers={"content-type": "audio/pcm"}, stream=_OddChunkStream())
+
+    ttfb_seen: list[float] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        fish = DirectFishTTS(
+            api_key="fk-test",
+            model="s2.1-pro-free",
+            client=client,
+            on_ttfb=ttfb_seen.append,
+        )
+        stream = fish.synthesize("<mood name=\"warm\" intensity=\"0.7\" /> Hello from Fish!")
+        frames = [ev.frame async for ev in stream]
+        await stream.aclose()
+
+    assert seen["url"] == "https://api.fish.audio/v1/tts"
+    assert seen["model"] == "s2.1-pro-free"
+    assert seen["body"]["format"] == "pcm"
+    assert seen["body"]["sample_rate"] == 24000
+    assert seen["body"]["latency"] == "balanced"
+    assert seen["body"]["text"] == "Hello from Fish!"
+    assert "reference_id" not in seen["body"]
+    # LiveKit AudioEmitter appends a 10 ms (240-sample) silence tail frame on end_segment().
+    assert sum(f.samples_per_channel for f in frames) >= 960
+    assert all(f.sample_rate == 24000 for f in frames)
+    all_samples = struct.unpack(f"<{sum(f.samples_per_channel for f in frames)}h", b"".join(bytes(f.data) for f in frames))
+    assert all_samples[:960] == (10000,) * 960
+    assert all(s == 0 for s in all_samples[960:])
+    assert len(ttfb_seen) == 1 and ttfb_seen[0] >= 0.0
+
+
+def test_should_use_local_vad_skips_silero_for_deepgram(monkeypatch):
+    from agent.main import _should_use_local_vad
+
+    monkeypatch.delenv("USE_LOCAL_VAD", raising=False)
+    assert _should_use_local_vad(True) is False
+    assert _should_use_local_vad(False) is True
+    monkeypatch.setenv("USE_LOCAL_VAD", "1")
+    assert _should_use_local_vad(True) is True

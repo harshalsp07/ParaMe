@@ -662,3 +662,195 @@ class TwinTTSChunkedStream(tts.ChunkedStream):
             if idx & FRAME_YIELD_MASK == FRAME_YIELD_MASK:
                 await asyncio.sleep(0)
         output_emitter.flush()
+
+
+FISH_DEFAULT_BASE_URL = "https://api.fish.audio"
+FISH_DEFAULT_MODEL = "s2.1-pro-free"
+FISH_PCM_SAMPLE_RATE = 24000
+
+
+def is_direct_fish_enabled() -> bool:
+    """Return True when Fish Audio direct PCM streaming is configured for the agent."""
+    provider = os.environ.get("VOICE_T1_PROVIDER", "").strip().lower()
+    api_key = os.environ.get("FISH_AUDIO_API_KEY", "").strip()
+    return provider == "fish_api" and bool(api_key)
+
+
+class DirectFishTTS(tts.TTS):
+    """Direct Fish Audio HTTP streaming TTS emitting raw 24 kHz s16le PCM.
+
+    Bypasses the backend HTTP hop and PyAV decoding completely (zero decoder CPU
+    on constrained VMs; benchmarked ~650 ms TTFB on ``s2.1-pro-free``).
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        model: str | None = None,
+        reference_id: str | None = None,
+        base_url: str | None = None,
+        latency_mode: str | None = None,
+        sample_rate: int = FISH_PCM_SAMPLE_RATE,
+        num_channels: int = DEFAULT_NUM_CHANNELS,
+        client: httpx.AsyncClient | None = None,
+        on_ttfb: Callable[[float], None] | None = None,
+        fillers_dir: Path | None = None,
+    ) -> None:
+        super().__init__(
+            capabilities=tts.TTSCapabilities(streaming=False, aligned_transcript=False),
+            sample_rate=sample_rate,
+            num_channels=num_channels,
+        )
+        self._api_key = (api_key if api_key is not None else os.environ.get("FISH_AUDIO_API_KEY", "")).strip()
+        self._model = (model if model is not None else os.environ.get("FISH_AUDIO_MODEL", FISH_DEFAULT_MODEL)).strip() or FISH_DEFAULT_MODEL
+        self._reference_id = (
+            reference_id if reference_id is not None else os.environ.get("FISH_AUDIO_REFERENCE_ID", "")
+        ).strip() or None
+        self._base_url = (
+            base_url if base_url is not None else os.environ.get("FISH_AUDIO_BASE_URL", FISH_DEFAULT_BASE_URL)
+        ).strip().rstrip("/") or FISH_DEFAULT_BASE_URL
+        raw_latency = (
+            latency_mode if latency_mode is not None else os.environ.get("FISH_AUDIO_LATENCY_MODE", "balanced")
+        ).strip().lower()
+        self._latency_mode = raw_latency if raw_latency in ("normal", "balanced") else "balanced"
+        self._client = client
+        self._on_ttfb = on_ttfb
+        self._fillers_dir = fillers_dir or FILLERS_DIR
+
+    @property
+    def locked_tier(self) -> str:
+        return "fish_api"
+
+    @property
+    def tier_confirmed(self) -> bool:
+        return True
+
+    @property
+    def model(self) -> str:
+        return f"fish:{self._model}"
+
+    @property
+    def provider(self) -> str:
+        return "fish-audio"
+
+    def load_filler(self, name: str) -> list[rtc.AudioFrame]:
+        return load_filler_frames(
+            name,
+            fillers_dir=self._fillers_dir,
+            sample_rate=self.sample_rate,
+            num_channels=self.num_channels,
+        )
+
+    async def resolve_tier(self) -> str:
+        return "fish_api"
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> _DirectFishChunkedStream:
+        return _DirectFishChunkedStream(
+            tts_adapter=self,
+            input_text=text,
+            conn_options=conn_options,
+        )
+
+
+class _DirectFishChunkedStream(tts.ChunkedStream):
+    def __init__(
+        self,
+        *,
+        tts_adapter: DirectFishTTS,
+        input_text: str,
+        conn_options: APIConnectOptions,
+    ) -> None:
+        super().__init__(tts=tts_adapter, input_text=input_text, conn_options=conn_options)
+        self._tts_adapter = tts_adapter
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        clean_text = strip_mood_tags(self._input_text)
+        output_emitter.initialize(
+            request_id=f"fish-{uuid.uuid4().hex[:12]}",
+            sample_rate=self._tts_adapter.sample_rate,
+            num_channels=self._tts_adapter.num_channels,
+            mime_type="audio/pcm",
+            stream=True,
+        )
+        segment_id = f"seg-{uuid.uuid4().hex[:12]}"
+        output_emitter.start_segment(segment_id=segment_id)
+        if not clean_text:
+            output_emitter.flush()
+            output_emitter.end_segment()
+            return
+
+        payload: dict[str, object] = {
+            "text": clean_text,
+            "format": "pcm",
+            "sample_rate": self._tts_adapter.sample_rate,
+            "latency": self._tts_adapter._latency_mode,
+        }
+        if self._tts_adapter._reference_id:
+            payload["reference_id"] = self._tts_adapter._reference_id
+
+        headers = {
+            "Authorization": f"Bearer {self._tts_adapter._api_key}",
+            "Content-Type": "application/json",
+            "model": self._tts_adapter._model,
+        }
+        url = f"{self._tts_adapter._base_url}/v1/tts"
+        owns_client = self._tts_adapter._client is None
+        client = self._tts_adapter._client or httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=3.0, read=20.0, write=5.0, pool=3.0)
+        )
+        started = time.perf_counter()
+        ttfb_recorded = False
+        frame_samples = max(1, int(self._tts_adapter.sample_rate * DEFAULT_FRAME_MS / 1000))
+        byte_stream = AudioByteStream(
+            sample_rate=self._tts_adapter.sample_rate,
+            num_channels=self._tts_adapter.num_channels,
+            samples_per_channel=frame_samples,
+        )
+        # Retain any odd trailing byte across network chunks so s16le samples stay aligned.
+        pending = bytearray()
+        frame_idx = 0
+        try:
+            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                if resp.status_code != 200:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                    raise APIStatusError(
+                        f"Fish Audio TTS failed with HTTP {resp.status_code}",
+                        status_code=resp.status_code,
+                        body=body,
+                    )
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    if not ttfb_recorded:
+                        ttfb_recorded = True
+                        if self._tts_adapter._on_ttfb is not None:
+                            self._tts_adapter._on_ttfb((time.perf_counter() - started) * 1000.0)
+                    pending.extend(chunk)
+                    usable = len(pending) - (len(pending) % 2)
+                    if usable <= 0:
+                        continue
+                    pcm_bytes = bytes(pending[:usable])
+                    del pending[:usable]
+                    limited = soft_limit_s16_pcm(pcm_bytes, num_channels=self._tts_adapter.num_channels)
+                    for frame in byte_stream.push(limited):
+                        output_emitter.push_frame(frame)
+                        frame_idx += 1
+                        if frame_idx & FRAME_YIELD_MASK == 0:
+                            await asyncio.sleep(0)
+            for frame in byte_stream.flush():
+                output_emitter.push_frame(frame)
+            output_emitter.flush()
+        except (APIStatusError, APIConnectionError):
+            raise
+        except httpx.HTTPError as exc:
+            raise APIConnectionError(f"Fish Audio HTTP error: {type(exc).__name__}") from exc
+        finally:
+            output_emitter.end_segment()
+            if owns_client:
+                await client.aclose()
