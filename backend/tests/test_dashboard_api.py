@@ -424,3 +424,81 @@ async def test_chat_draft_validation_rejects_oversized_and_invalid_traits(clerk_
                 message="Hi",
                 draft_personality={"humor": non_finite},
             )
+
+    # Oversized arbitrary-precision int must raise ValidationError / HTTP 422, not OverflowError (500)
+    with pytest.raises(ValidationError):
+        chat.ChatRequest(
+            persona_handle="ada",
+            message="Hi",
+            draft_personality={"humor": 10**400},
+        )
+
+    raw_overflow_json = (
+        '{"persona_handle":"ada","message":"Hi","draft_personality":{"humor":'
+        + ("1" + "0" * 400)
+        + "}}"
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        r_overflow = await client.post(
+            "/api/twin/chat",
+            content=raw_overflow_json,
+            headers={**headers, "Content-Type": "application/json"},
+        )
+        assert r_overflow.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_budget_metrics_restricted_user_without_persona_hides_cap(
+    clerk_env, monkeypatch: pytest.MonkeyPatch
+):
+    from services import budget
+
+    assert budget.get_budget_cap_cents() == 2000.0
+    monkeypatch.setenv("ADMIN_CLERK_USER_IDS", "user_admin")
+    db = _DashboardFakeDB(personas=[], spent_cents=1250.0)
+    app = _make_app(db, _RecordingBrain())
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get(
+            "/api/metrics/budget",
+            headers={"Authorization": f"Bearer {_sign_jwt('user_stranger')}"},
+        )
+    assert res.status_code == 200
+    assert res.json() == {
+        "provider": "modal",
+        "scope": "none",
+        "spent_cents": None,
+        "cap_cents": None,
+        "pct": None,
+        "persona_handle": None,
+        "counts": {"conversations": 0, "songs": 0, "memories": 0},
+    }
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_rejects_draft_overrides_with_400(clerk_env):
+    persona = {
+        "id": uuid.uuid4(),
+        "clerk_user_id": "user_owner",
+        "handle": "ada",
+        "display_name": "Ada",
+        "bio": "",
+        "system_prompt": "Saved prompt",
+        "traits": {},
+        "is_public": True,
+        "active_voice_version": 0,
+    }
+    db = _DashboardFakeDB(personas=[persona])
+    app = _make_app(db, _RecordingBrain())
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for extra in (
+            {"draft_personality": {"humor": 0.9}},
+            {"draft_system_prompt": "Temporary override"},
+        ):
+            res = await client.post(
+                "/api/twin/chat/stream",
+                json={"persona_handle": "ada", "message": "Hi", **extra},
+            )
+            assert res.status_code == 400
+            assert res.json()["detail"] == "Draft overrides are only supported on POST /api/twin/chat."

@@ -955,11 +955,28 @@ async def test_duration_clamped_and_sing_payload_contract(monkeypatch: pytest.Mo
     assert low_call["payload"]["rvc_key"] == "voice/harshal/v2/model.pth"
     assert low_call["payload"]["seed_vc_ref_key"] == "voice/harshal/refs/sing_ref.wav"
     assert low_call["payload"]["target_median_f0_hz"] == 132.5
+    assert "webhook_base_url" in low_call["payload"]
+    assert low_call["payload"]["webhook_base_url"] is None
     assert "song_id" in low_call["payload"]
     assert "lyrics" in low_call["payload"]
     assert "style_tags" in low_call["payload"]
 
     assert manager.calls[1]["payload"]["duration_s"] == 90
+
+    monkeypatch.setenv("BACKEND_PUBLIC_URL", "https://api.parame.test")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        wh_resp = await client.post(
+            "/api/songs",
+            json={
+                "persona_handle": "harshal",
+                "mood": "warm",
+                "genre": "acoustic",
+                "topic": "webhook callback verification song",
+                "duration_s": 30,
+            },
+        )
+    assert wh_resp.status_code == 200
+    assert manager.calls[2]["payload"]["webhook_base_url"] == "https://api.parame.test"
 
 
 @pytest.mark.asyncio

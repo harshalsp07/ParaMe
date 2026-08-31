@@ -732,7 +732,15 @@ async def test_chat_stream_speak_true_resolves_tier_once_and_avoids_closed_db():
     async def _override_db():
         yield db
 
+    class _SessionCM:
+        async def __aenter__(self):
+            return db
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
     app.dependency_overrides[chat.get_db] = _override_db
+    app.dependency_overrides[chat.get_session_factory] = lambda: _SessionCM
     app.dependency_overrides[chat.get_brain] = lambda: TwinBrain(
         search_fn=_no_mem,
         gemini_stream_fn=_gemini,
@@ -901,7 +909,15 @@ async def test_chat_stream_speak_true_degrades_gracefully_on_tts_error():
     async def _override_db():
         yield db
 
+    class _SessionCM:
+        async def __aenter__(self):
+            return db
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
     app.dependency_overrides[chat.get_db] = _override_db
+    app.dependency_overrides[chat.get_session_factory] = lambda: _SessionCM
     app.dependency_overrides[chat.get_brain] = lambda: TwinBrain(
         search_fn=_no_mem,
         gemini_stream_fn=_gemini,

@@ -38,16 +38,54 @@ class _FakeDB:
         self,
         personas: list[dict[str, Any]] | None = None,
         latency_samples: list[float] | None = None,
+        *,
+        conversation_logs: list[dict[str, Any]] | None = None,
+        recorded_latency: list[dict[str, Any]] | None = None,
+        opened_sessions: list["_FakeDB"] | None = None,
     ):
         self.personas = list(personas or [])
         self.latency_samples = list(latency_samples or [])
-        self.conversation_logs: list[dict[str, Any]] = []
-        self.recorded_latency: list[dict[str, Any]] = []
+        self.conversation_logs: list[dict[str, Any]] = (
+            conversation_logs if conversation_logs is not None else []
+        )
+        self.recorded_latency: list[dict[str, Any]] = (
+            recorded_latency if recorded_latency is not None else []
+        )
+        self.opened_sessions: list[_FakeDB] = (
+            opened_sessions if opened_sessions is not None else []
+        )
         self.executed: list[tuple[str, dict[str, Any]]] = []
         self.commits = 0
         self.rollbacks = 0
+        self.closed = False
+
+    def spawn_session(self) -> "_FakeDB":
+        session = type(self)(
+            personas=self.personas,
+            latency_samples=self.latency_samples,
+            conversation_logs=self.conversation_logs,
+            recorded_latency=self.recorded_latency,
+            opened_sessions=self.opened_sessions,
+        )
+        self.opened_sessions.append(session)
+        return session
+
+    async def __aenter__(self) -> "_FakeDB":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        await self.close()
+        return False
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def _ensure_open(self) -> None:
+        if self.closed:
+            raise RuntimeError("Attempted to use closed DB session")
 
     async def execute(self, statement: Any, params: dict[str, Any] | None = None) -> _FakeResult:
+        self._ensure_open()
         sql = str(statement)
         bound = dict(params or {})
         self.executed.append((sql, bound))
@@ -96,9 +134,11 @@ class _FakeDB:
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     async def commit(self) -> None:
+        self._ensure_open()
         self.commits += 1
 
     async def rollback(self) -> None:
+        self._ensure_open()
         self.rollbacks += 1
 
 
@@ -380,6 +420,7 @@ async def test_chat_stream_sse_event_order_and_disconnect_cancels():
         return {"audio_b64": f"b64:{len(sentence_text)}", "phonemes": [{"p": "AA", "t": 0.0}]}
 
     app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[chat.get_session_factory] = lambda: db.spawn_session
     app.dependency_overrides[chat.get_brain] = lambda: TwinBrain(search_fn=_search, gemini_stream_fn=_gemini)
     app.dependency_overrides[chat.get_tts_fn] = lambda: _tts
 
@@ -455,6 +496,7 @@ async def test_chat_stream_sse_event_order_and_disconnect_cancels():
         db=db,
         brain=brain,
         tts_fn=None,
+        session_factory=db.spawn_session,
     )
     collected: list[str] = []
     async for chunk in streaming_resp.body_iterator:
@@ -492,6 +534,7 @@ async def test_internal_logs_rejects_bad_secret_and_runs_no_llm(monkeypatch):
         return []
 
     app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[internal.get_session_factory] = lambda: db.spawn_session
     app.dependency_overrides[internal.get_brain] = lambda: TwinBrain(
         search_fn=_no_mem,
         gemini_stream_fn=_boom_gemini,
@@ -612,6 +655,7 @@ async def test_chat_logs_user_and_persona_separately():
         yield "Hey! Great to hear from you."
 
     app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[chat.get_session_factory] = lambda: db.spawn_session
     app.dependency_overrides[chat.get_brain] = lambda: TwinBrain(search_fn=_no_mem, gemini_stream_fn=_gemini)
 
     async with httpx.AsyncClient(
@@ -830,6 +874,7 @@ async def test_error_redaction_rollback_and_completed_ordering(monkeypatch):
         yield db_log_fail
 
     app.dependency_overrides[get_db] = _override_log_fail
+    app.dependency_overrides[chat.get_session_factory] = lambda: db_log_fail.spawn_session
     app.dependency_overrides[chat.get_brain] = lambda: TwinBrain(
         search_fn=_no_mem,
         gemini_stream_fn=_ok_gemini,
@@ -850,7 +895,9 @@ async def test_error_redaction_rollback_and_completed_ordering(monkeypatch):
         assert len(error_events) == 1
         assert error_events[0] == {"detail": "Unable to generate a response right now."}
         assert "SECRET_DB_PASSWORD" not in r_sse_fail.text
-        assert db_log_fail.rollbacks == 1
+        assert db_log_fail.rollbacks == 0
+        assert sum(s.rollbacks for s in db_log_fail.opened_sessions) == 1
+        assert all(s.closed for s in db_log_fail.opened_sessions)
 
         # 2. Non-streaming /api/twin/chat redacts TwinBrainError detail on 503
         db_ok = _FakeDB(personas=[_sample_persona()])
@@ -872,13 +919,15 @@ async def test_error_redaction_rollback_and_completed_ordering(monkeypatch):
         assert r_503.json()["detail"] == "Unable to generate a response right now."
         assert "GROQ_INTERNAL_SECRET_DETAIL" not in r_503.text
 
-        # 3. /internal/brain/stream rolls back and emits generic NDJSON error line on exception
+        # 3. /internal/brain/stream emits generic NDJSON error line on LLM exception
+        #    without touching or rolling back any DB session during LLM streaming
         db_ndjson = _FakeDB(personas=[_sample_persona()])
 
         async def _override_ndjson():
             yield db_ndjson
 
         app.dependency_overrides[get_db] = _override_ndjson
+        app.dependency_overrides[internal.get_session_factory] = lambda: db_ndjson.spawn_session
         app.dependency_overrides[internal.get_brain] = lambda: TwinBrain(
             search_fn=_no_mem,
             gemini_stream_fn=_boom_gemini,
@@ -892,7 +941,8 @@ async def test_error_redaction_rollback_and_completed_ordering(monkeypatch):
         lines = [json.loads(line) for line in r_ndjson.text.splitlines() if line.strip()]
         assert lines == [{"type": "error", "detail": "Brain stream failed."}]
         assert "sk-123" not in r_ndjson.text
-        assert db_ndjson.rollbacks == 1
+        assert db_ndjson.rollbacks == 0
+        assert all(s.closed for s in db_ndjson.opened_sessions)
 
 
 async def test_chat_stream_disconnect_during_tts_skips_sentence():
@@ -933,6 +983,7 @@ async def test_chat_stream_disconnect_during_tts_skips_sentence():
         db=db,
         brain=brain,
         tts_fn=_slow_tts,
+        session_factory=db.spawn_session,
     )
     raw = "".join(
         [
@@ -976,3 +1027,98 @@ async def test_groq_fallback_first_token_timeout():
         async for _ in brain.respond(_FakeDB(), _sample_persona(), [], "hi", "web", "s-to"):
             pass
     assert groq_closed is True
+
+
+async def test_streaming_generators_never_reuse_closed_request_db():
+    from routers import chat, internal
+    from services.brain import TwinBrain
+
+    class _OpenRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    # 1. /api/twin/chat/stream: close request DB right after StreamingResponse is returned
+    chat_request_db = _FakeDB(personas=[_sample_persona()])
+    chat_rag_closed_before_llm: list[bool] = []
+
+    async def _chat_search(search_db, _pid, _q, limit=4):
+        assert search_db is not chat_request_db
+        assert search_db.closed is False
+        return [_make_memory()]
+
+    async def _chat_gemini(_sys, _hist, _user):
+        # rag_db must already be closed before LLM streaming begins
+        chat_rag_closed_before_llm.append(all(s.closed for s in chat_request_db.opened_sessions))
+        yield '<mood name="happy" intensity="0.7" /> '
+        yield "Streamed safely without holding request DB."
+
+    chat_resp = await chat.chat_stream(
+        chat.ChatRequest(
+            persona_handle="harshal",
+            message="Hello after close",
+            channel="web",
+            session_id="closed-sse",
+        ),
+        request=_OpenRequest(),  # type: ignore[arg-type]
+        db=chat_request_db,
+        brain=TwinBrain(search_fn=_chat_search, gemini_stream_fn=_chat_gemini),
+        tts_fn=None,
+        session_factory=chat_request_db.spawn_session,
+    )
+    # Simulate FastAPI closing Depends(get_db) before iterating StreamingResponse
+    await chat_request_db.close()
+
+    sse_raw = "".join(
+        [
+            chunk.decode() if isinstance(chunk, bytes) else chunk
+            async for chunk in chat_resp.body_iterator
+        ]
+    )
+    sse_events = _parse_sse(sse_raw)
+    assert sse_events[-1][0] == "done"
+    assert chat_rag_closed_before_llm == [True]
+    assert len(chat_request_db.opened_sessions) == 2
+    assert all(s.closed for s in chat_request_db.opened_sessions)
+    assert [row["sender_type"] for row in chat_request_db.conversation_logs] == ["user", "persona"]
+
+    # 2. /internal/brain/stream: close request DB right after StreamingResponse is returned
+    internal_request_db = _FakeDB(personas=[_sample_persona()])
+    internal_rag_closed_before_llm: list[bool] = []
+
+    async def _internal_search(search_db, _pid, _q, limit=4):
+        assert search_db is not internal_request_db
+        assert search_db.closed is False
+        return []
+
+    async def _internal_gemini(_sys, _hist, _user):
+        internal_rag_closed_before_llm.append(
+            all(s.closed for s in internal_request_db.opened_sessions)
+        )
+        yield '<mood name="warm" intensity="0.6" /> '
+        yield "Internal NDJSON safe."
+
+    ndjson_resp = await internal.internal_brain_stream(
+        internal.InternalBrainRequest(
+            persona_handle="harshal",
+            message="Voice after close",
+            channel="voice",
+            session_id="closed-ndjson",
+        ),
+        request=_OpenRequest(),  # type: ignore[arg-type]
+        db=internal_request_db,
+        brain=TwinBrain(search_fn=_internal_search, gemini_stream_fn=_internal_gemini),
+        session_factory=internal_request_db.spawn_session,
+    )
+    await internal_request_db.close()
+
+    ndjson_raw = "".join(
+        [
+            chunk.decode() if isinstance(chunk, bytes) else chunk
+            async for chunk in ndjson_resp.body_iterator
+        ]
+    )
+    ndjson_lines = [json.loads(line) for line in ndjson_raw.splitlines() if line.strip()]
+    assert ndjson_lines[-1]["type"] == "done"
+    assert internal_rag_closed_before_llm == [True]
+    assert len(internal_request_db.opened_sessions) == 1
+    assert internal_request_db.opened_sessions[0].closed is True
