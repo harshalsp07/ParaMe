@@ -852,7 +852,9 @@ def test_s1mini_waveform_normalizes_int16_and_2d_shapes():
 
     fake_np = _make_fake_numpy()
 
-    # 1. int16 must be scaled by 32768.0 rather than hard-clipped to [-1, 1] -> +/-32767
+    ceiling_i16 = int(round((10.0 ** (-1.0 / 20.0)) * 32767.0))
+
+    # 1. int16 is scaled by 32768.0 and softly limited to -1 dBTP, never hard-clipped
     pcm_i16, count_i16 = normalize_waveform_to_pcm_int16(
         fake_np.array([0, 16384, -32768, 32767], dtype="int16"),
         np_mod=fake_np,
@@ -861,15 +863,19 @@ def test_s1mini_waveform_normalizes_int16_and_2d_shapes():
     samples_i16 = list(struct.unpack("<4h", pcm_i16))
     assert samples_i16[0] == 0
     assert 16380 <= samples_i16[1] <= 16385
-    assert samples_i16[2] == -32767
-    assert 32764 <= samples_i16[3] <= 32767
+    assert -ceiling_i16 <= samples_i16[2] <= -28000
+    assert 28000 <= samples_i16[3] <= ceiling_i16
 
     # 2. 2D (1, N) must return N samples (not len == 1!)
     row_2d = fake_np.array([[0.0, 0.5, -0.5, 1.0, -1.0]], dtype="float32")
     pcm_2d, count_2d = normalize_waveform_to_pcm_int16(row_2d, np_mod=fake_np)
     assert count_2d == 5
     samples_2d = list(struct.unpack("<5h", pcm_2d))
-    assert samples_2d == [0, 16383, -16383, 32767, -32767]
+    assert samples_2d[0] == 0
+    assert samples_2d[1] == 16383 and samples_2d[2] == -16383
+    assert 28000 <= samples_2d[3] <= ceiling_i16
+    assert -ceiling_i16 <= samples_2d[4] <= -28000
+    assert samples_2d[3] == -samples_2d[4]
 
     # 3. 2D (2, 3) channel-first stereo and (3, 2) channel-last stereo average to mono safely
     stereo_2d = fake_np.array([[0, 16384, 32767], [16384, 0, 32767]], dtype="int16")
@@ -877,7 +883,7 @@ def test_s1mini_waveform_normalizes_int16_and_2d_shapes():
     assert count_stereo == 3
     samples_stereo = list(struct.unpack("<3h", pcm_stereo))
     assert all(8188 <= s <= 8195 for s in samples_stereo[:2])
-    assert 32763 <= samples_stereo[2] <= 32767
+    assert 28000 <= samples_stereo[2] <= ceiling_i16
 
     stereo_last = fake_np.array([[0, 16384], [16384, 0], [32767, 32767]], dtype="int16")
     pcm_last, count_last = normalize_waveform_to_pcm_int16(stereo_last, np_mod=fake_np)
@@ -891,7 +897,8 @@ def test_s1mini_waveform_normalizes_int16_and_2d_shapes():
     )
     assert count_i32 == 3
     s_i32 = list(struct.unpack("<3h", pcm_i32))
-    assert s_i32[0] == 0 and 16380 <= s_i32[1] <= 16385 and s_i32[2] == -32767
+    assert s_i32[0] == 0 and 16380 <= s_i32[1] <= 16385
+    assert -ceiling_i16 <= s_i32[2] <= -28000
 
     pcm_u8, count_u8 = normalize_waveform_to_pcm_int16(
         fake_np.array([0, 128, 255], dtype="uint8"),
@@ -899,7 +906,8 @@ def test_s1mini_waveform_normalizes_int16_and_2d_shapes():
     )
     assert count_u8 == 3
     s_u8 = list(struct.unpack("<3h", pcm_u8))
-    assert s_u8[0] == -32767 and s_u8[1] == 0 and 32500 <= s_u8[2] <= 32767
+    assert s_u8[0] <= -28000 and s_u8[1] == 0
+    assert 28000 <= s_u8[2] <= ceiling_i16
 
     # 5. Reject >2D shape and empty arrays
     with pytest.raises(ValueError, match="shape"):
@@ -907,3 +915,75 @@ def test_s1mini_waveform_normalizes_int16_and_2d_shapes():
     with pytest.raises(ValueError, match="non-empty"):
         normalize_waveform_to_pcm_int16(fake_np.array([], dtype="float32"), np_mod=fake_np)
 
+
+
+def test_soft_limit_pcm_float_ceils_peaks_without_hard_clipping():
+    from gpu.common import SOFT_LIMIT_CEILING, SOFT_LIMIT_KNEE, soft_limit_pcm_float
+
+    assert 0.1 < SOFT_LIMIT_KNEE < SOFT_LIMIT_CEILING <= 1.0
+    assert abs(SOFT_LIMIT_CEILING - 10 ** (-1.0 / 20.0)) < 1e-9
+    # Quiet material passes through untouched.
+    assert soft_limit_pcm_float([0.0, 0.25, -0.5], knee=SOFT_LIMIT_KNEE, ceiling=SOFT_LIMIT_CEILING) == [0.0, 0.25, -0.5]
+    # Peaks are monotonically compressed toward the ceiling and signed symmetrically.
+    vals = soft_limit_pcm_float([0.95, 1.0, 1.5, 4.0, -4.0], knee=SOFT_LIMIT_KNEE, ceiling=SOFT_LIMIT_CEILING)
+    assert all(abs(v) <= SOFT_LIMIT_CEILING + 1e-6 for v in vals)
+    assert vals[0] < vals[1] < vals[2] < SOFT_LIMIT_CEILING
+    assert vals[3] <= SOFT_LIMIT_CEILING and vals[3] > vals[2]
+    assert vals[4] == -vals[3]
+
+
+def test_encode_pcm_to_ogg_opus_uses_48khz_64k_audio_flags(monkeypatch):
+    from gpu import common
+
+    seen: dict[str, Any] = {}
+
+    def _fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0, stdout=b"OggS-ok", stderr=b"")
+
+    monkeypatch.setattr(common.subprocess, "run", _fake_run)
+    out = common.encode_pcm_to_ogg_opus(b"\x00\x00" * 480, 24000)
+    assert out == b"OggS-ok"
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("-b:a") + 1] == "64k"
+    assert cmd[cmd.index("-application") + 1] == "audio"
+    assert cmd[-3:] == ["-f", "ogg", "pipe:1"]
+    ar_values = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "-ar"]
+    assert "24000" in ar_values and ar_values[-1] == "48000"
+
+
+def test_soft_limit_pcm_float_has_headroom_and_preserves_quiet_audio():
+    from gpu.common import SOFT_LIMIT_CEILING, SOFT_LIMIT_KNEE, soft_limit_pcm_float
+
+    assert 0.88 <= SOFT_LIMIT_CEILING <= 0.90  # -1 dBTP headroom
+    assert SOFT_LIMIT_KNEE == 0.85
+
+    assert soft_limit_pcm_float([0.0, 0.25, -0.5, 0.85]) == [0.0, 0.25, -0.5, 0.85]
+
+    limited = soft_limit_pcm_float([1.0, -1.0, 2.5, -4.0])
+    assert all(abs(v) <= SOFT_LIMIT_CEILING + 1e-6 for v in limited)
+    assert limited[0] > 0.85 and limited[1] < -0.85
+    assert limited[2] > limited[0] and limited[3] < limited[1]
+    assert soft_limit_pcm_float(1.5) <= SOFT_LIMIT_CEILING + 1e-6
+    assert soft_limit_pcm_float(float("nan")) == 0.0
+    assert soft_limit_pcm_float(float("inf")) == 0.0
+
+
+def test_encode_pcm_to_ogg_opus_uses_high_quality_48khz_opus(monkeypatch):
+    from gpu import common
+
+    seen: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        seen.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=b"OggS-opus")
+
+    monkeypatch.setattr(common.subprocess, "run", _fake_run)
+    encoded = common.encode_pcm_to_ogg_opus(b"\x00\x00" * 480, 24000)
+    assert encoded == b"OggS-opus"
+    cmd = seen[0]
+    assert cmd[cmd.index("-b:a") + 1] == "64k"
+    assert cmd[cmd.index("-application") + 1] == "audio"
+    ar_values = [cmd[i + 1] for i, token in enumerate(cmd) if token == "-ar"]
+    assert "24000" in ar_values and ar_values[-1] == "48000"

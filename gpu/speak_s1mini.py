@@ -21,6 +21,7 @@ from gpu.common import (
     WEIGHTS_MOUNT_PATH,
     R2Client,
     encode_pcm_to_ogg_opus,
+    soft_limit_pcm_float,
     make_internal_secret_dependency,
     s1mini_ref_keys,
     validate_handle,
@@ -221,9 +222,11 @@ def normalize_waveform_to_pcm_int16(
     else:
         mono = floats
 
-    clipped = np.clip(mono, -1.0, 1.0)
-    pcm_int16 = (clipped * 32767.0).astype(np.int16).tobytes()
-    return pcm_int16, int(clipped.shape[0])
+    limited = soft_limit_pcm_float(mono)
+    if not hasattr(limited, "astype"):
+        limited = np.asarray(limited)
+    pcm_int16 = (limited * 32767.0).astype(np.int16).tobytes()
+    return pcm_int16, int(limited.shape[0])
 
 
 def _run_fish_speech_backend(

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import subprocess
@@ -310,12 +311,70 @@ class R2Client:
         return clean_key
 
 
+SOFT_LIMIT_KNEE = 0.85
+SOFT_LIMIT_CEILING_DBTP = -1.0
+SOFT_LIMIT_CEILING = 10.0 ** (SOFT_LIMIT_CEILING_DBTP / 20.0)
+
+
+def soft_limit_pcm_float(
+    samples: Any,
+    *,
+    knee: float = SOFT_LIMIT_KNEE,
+    ceiling: float = SOFT_LIMIT_CEILING,
+) -> Any:
+    """Apply a gentle tanh soft-knee limiter with -1 dBTP headroom.
+
+    Values below ``knee`` pass through untouched; hotter peaks are smoothly
+    compressed toward ``ceiling`` so decoded speech never hard-clips.
+    """
+    ceiling = min(1.0, max(0.1, float(ceiling)))
+    knee = min(max(0.0, float(knee)), ceiling)
+    span = max(1e-9, ceiling - knee)
+
+    def _limit(value: float) -> float:
+        val = float(value)
+        if not math.isfinite(val):
+            return 0.0
+        mag = abs(val)
+        if mag <= knee:
+            return val
+        limited = knee + span * math.tanh((mag - knee) / span)
+        return math.copysign(min(ceiling, limited), val)
+
+    # Pure-Python/fake-array fallback for lightweight contract tests.
+    if hasattr(samples, "_map"):
+        limited_values = samples._map(_limit)
+        try:
+            return type(samples)(limited_values, getattr(samples, "dtype", "float32"))
+        except TypeError:
+            return limited_values
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        if isinstance(samples, np.ndarray):
+            arr = samples.astype(np.float32, copy=False)
+            mag = np.abs(arr)
+            over = mag > knee
+            if not bool(np.any(over)):
+                return arr
+            limited = np.copysign(
+                np.minimum(ceiling, knee + span * np.tanh((mag - knee) / span)),
+                arr,
+            )
+            return np.where(over, limited, arr).astype(np.float32)
+    except ImportError:
+        pass
+    if isinstance(samples, (int, float)):
+        return _limit(float(samples))
+    return [_limit(x) for x in samples]
+
+
 def encode_pcm_to_ogg_opus(
     pcm_int16: bytes,
     sample_rate: int,
     channels: int = 1,
     *,
-    bitrate: str = "32k",
+    bitrate: str = "64k",
     ffmpeg_bin: str = "ffmpeg",
     timeout_s: float = 15.0,
 ) -> bytes:
@@ -344,7 +403,9 @@ def encode_pcm_to_ogg_opus(
         "-b:a",
         bitrate,
         "-application",
-        "voip",
+        "audio",
+        "-ar",
+        "48000",
         "-vbr",
         "on",
         "-f",
