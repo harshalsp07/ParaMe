@@ -999,3 +999,85 @@ async def test_voice_upload_validates_mime_and_magic_bytes(monkeypatch):
             uploaded_key = res.json()["key"]
             assert uploaded_key.endswith(expected_ext)
             assert fake_storage.put_bytes.call_args.kwargs["content_type"] == expected_ct
+
+
+@pytest.mark.asyncio
+async def test_better_auth_jwks_url_derives_issuer_for_rs256(monkeypatch):
+    from services import auth
+
+    auth.clear_jwks_cache()
+    better_auth_jwks_url = "https://parame.example.test/api/auth/jwks"
+    better_auth_issuer = "https://parame.example.test"
+
+    assert auth._derive_issuer(better_auth_jwks_url) == better_auth_issuer
+
+    async def fake_get(self, url, *args, **kwargs):
+        assert url == better_auth_jwks_url
+        return httpx.Response(200, json={"keys": [PUBLIC_JWK]}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    monkeypatch.delenv("CLERK_JWKS_URL", raising=False)
+    monkeypatch.delenv("CLERK_ISSUER", raising=False)
+    monkeypatch.delenv("AUTH_ISSUER", raising=False)
+    monkeypatch.setenv("AUTH_JWKS_URL", better_auth_jwks_url)
+
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "sub": "ba_user_123",
+            "email": "user@parame.example.test",
+            "iss": better_auth_issuer,
+            "iat": now,
+            "exp": now + 300,
+        },
+        PRIVATE_KEY,
+        algorithm="RS256",
+        headers={"kid": "clerk-kid-1"},
+    )
+
+    user = await auth.require_user(authorization=f"Bearer {token}")
+    assert user.sub == "ba_user_123"
+    assert user.email == "user@parame.example.test"
+
+
+@pytest.mark.asyncio
+async def test_better_auth_supports_eddsa_okp_tokens(monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from services import auth
+
+    auth.clear_jwks_cache()
+    ed_private = Ed25519PrivateKey.generate()
+    ed_jwk = json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(ed_private.public_key()))
+    ed_jwk["kid"] = "ed-kid-1"
+    ed_jwk["alg"] = "EdDSA"
+    ed_jwk["use"] = "sig"
+
+    better_auth_jwks_url = "https://parame.example.test/api/auth/jwks"
+    better_auth_issuer = "https://parame.example.test"
+
+    async def fake_get(self, url, *args, **kwargs):
+        return httpx.Response(200, json={"keys": [ed_jwk]}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    monkeypatch.delenv("CLERK_JWKS_URL", raising=False)
+    monkeypatch.delenv("CLERK_ISSUER", raising=False)
+    monkeypatch.delenv("AUTH_ISSUER", raising=False)
+    monkeypatch.setenv("AUTH_JWKS_URL", better_auth_jwks_url)
+
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "sub": "ed_user_456",
+            "email": "ed@parame.example.test",
+            "iss": better_auth_issuer,
+            "iat": now,
+            "exp": now + 300,
+        },
+        ed_private,
+        algorithm="EdDSA",
+        headers={"kid": "ed-kid-1"},
+    )
+
+    user = await auth.require_user(authorization=f"Bearer {token}")
+    assert user.sub == "ed_user_456"
+    assert user.email == "ed@parame.example.test"

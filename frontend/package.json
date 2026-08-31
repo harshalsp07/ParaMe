@@ -15,10 +15,10 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "@clerk/nextjs": "^6.12.0",
-    "@clerk/themes": "^2.2.19",
     "@mediapipe/tasks-vision": "1.5.0",
     "@met4citizen/headaudio": "1.1.0",
+    "@neondatabase/serverless": "^1.2.2",
+    "better-auth": "^1.7.31",
     "class-variance-authority": "^0.7.0",
     "clsx": "^2.1.1",
     "framer-motion": "^13.1.0",

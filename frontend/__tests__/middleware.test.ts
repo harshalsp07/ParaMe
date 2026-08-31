@@ -2,6 +2,14 @@
 import { execFileSync } from 'child_process';
 import path from 'path';
 import { pathToFileURL } from 'url';
+jest.mock('better-auth/cookies', () => ({
+  getSessionCookie: (req: { headers: { get(name: string): string | null } }) => {
+    const cookie = req.headers.get('cookie') || '';
+    const match = cookie.match(/(?:^|;\s*)(?:__Secure-)?better-auth\.session_token=([^;]+)/);
+    return match ? decodeURIComponent(match[1]) : null;
+  },
+}));
+
 import { NextRequest } from 'next/server';
 import middleware from '@/middleware';
 
@@ -28,7 +36,7 @@ describe('middleware API proxy', () => {
     process.env.API_BASE_URL = 'https://api.example.com';
     const req = new NextRequest('https://app.example.com/api/personas/harshal?include=bio');
 
-    const res = unwrapRes(await middleware(req, {} as never));
+    const res = unwrapRes(await middleware(req));
     expect(res.headers.get('x-middleware-rewrite')).toBe(
       'https://api.example.com/api/personas/harshal?include=bio'
     );
@@ -38,7 +46,7 @@ describe('middleware API proxy', () => {
     delete process.env.API_BASE_URL;
     const req = new NextRequest('https://app.example.com/api/personas/harshal');
 
-    const res = unwrapRes(await middleware(req, {} as never));
+    const res = unwrapRes(await middleware(req));
     expect(res.status).toBe(503);
     expect(res.headers.get('x-middleware-rewrite')).toBeNull();
     const body = await res.json();
@@ -49,7 +57,7 @@ describe('middleware API proxy', () => {
     process.env.API_BASE_URL = '   ';
     const req = new NextRequest('https://app.example.com/api/personas/harshal');
 
-    const res = unwrapRes(await middleware(req, {} as never));
+    const res = unwrapRes(await middleware(req));
     expect(res.status).toBe(503);
     expect(res.headers.get('x-middleware-rewrite')).toBeNull();
     const body = await res.json();
@@ -60,7 +68,7 @@ describe('middleware API proxy', () => {
     process.env.API_BASE_URL = 'not-a-url';
     const req = new NextRequest('https://app.example.com/api/personas/harshal');
 
-    const res = unwrapRes(await middleware(req, {} as never));
+    const res = unwrapRes(await middleware(req));
     expect(res.status).toBe(503);
     expect(res.headers.get('x-middleware-rewrite')).toBeNull();
     const body = await res.json();
@@ -71,82 +79,57 @@ describe('middleware API proxy', () => {
     process.env.API_BASE_URL = 'https://api.example.com';
     const req = new NextRequest('https://app.example.com/api/configure');
 
-    const res = unwrapRes(await middleware(req, {} as never));
+    const res = unwrapRes(await middleware(req));
     expect(res.headers.get('x-middleware-rewrite')).toBe('https://api.example.com/api/configure');
   });
 
   it('does not proxy /api/config even when API_BASE_URL is unset', async () => {
     delete process.env.API_BASE_URL;
-    const originalPub = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-    const originalSec = process.env.CLERK_SECRET_KEY;
-    delete process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-    delete process.env.CLERK_SECRET_KEY;
-    try {
-      const req = new NextRequest('https://app.example.com/api/config');
-      const res = unwrapRes(await middleware(req, {} as never));
-      expect(res.headers.get('x-middleware-rewrite')).toBeNull();
-      expect(res.headers.get('x-middleware-next')).toBe('1');
-    } finally {
-      if (originalPub === undefined) delete process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-      else process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = originalPub;
-      if (originalSec === undefined) delete process.env.CLERK_SECRET_KEY;
-      else process.env.CLERK_SECRET_KEY = originalSec;
-    }
-  });
-});
-
-describe('middleware Clerk fail-closed guard', () => {
-  const env = process.env as Record<string, string | undefined>;
-  const originalNodeEnv = env.NODE_ENV;
-  const originalPub = env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-  const originalSec = env.CLERK_SECRET_KEY;
-
-  afterEach(() => {
-    if (originalNodeEnv === undefined) delete env.NODE_ENV;
-    else env.NODE_ENV = originalNodeEnv;
-    if (originalPub === undefined) delete env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-    else env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = originalPub;
-    if (originalSec === undefined) delete env.CLERK_SECRET_KEY;
-    else env.CLERK_SECRET_KEY = originalSec;
-  });
-
-  it('returns 503 on non-public /dashboard in production when CLERK_SECRET_KEY is missing', async () => {
-    env.NODE_ENV = 'production';
-    env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = 'pk_test_configured';
-    delete env.CLERK_SECRET_KEY;
-    const req = new NextRequest('https://app.example.com/dashboard');
-
-    const res = unwrapRes(await middleware(req, {} as never));
-    expect(res.status).toBe(503);
-    expect(res.headers.get('x-middleware-next')).toBeNull();
-    const body = await res.json();
-    expect(body).toEqual({ error: 'AUTH_NOT_CONFIGURED' });
-  });
-
-  it('passes through public / in production when CLERK_SECRET_KEY is missing', async () => {
-    env.NODE_ENV = 'production';
-    env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = 'pk_test_configured';
-    delete env.CLERK_SECRET_KEY;
-    const req = new NextRequest('https://app.example.com/');
-
-    const res = unwrapRes(await middleware(req, {} as never));
+    const req = new NextRequest('https://app.example.com/api/config');
+    const res = unwrapRes(await middleware(req));
+    expect(res.headers.get('x-middleware-rewrite')).toBeNull();
     expect(res.headers.get('x-middleware-next')).toBe('1');
   });
 
-  it('passes through public /lab/bench and query params in production when CLERK_SECRET_KEY is missing', async () => {
-    env.NODE_ENV = 'production';
-    env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = 'pk_test_configured';
-    delete env.CLERK_SECRET_KEY;
+  it('does not proxy Better Auth routes under /api/auth even when API_BASE_URL is unset', async () => {
+    delete process.env.API_BASE_URL;
+    const req = new NextRequest('https://app.example.com/api/auth/jwks');
+    const res = unwrapRes(await middleware(req));
+    expect(res.headers.get('x-middleware-rewrite')).toBeNull();
+    expect(res.headers.get('x-middleware-next')).toBe('1');
+  });
+});
 
-    const bare = unwrapRes(await middleware(new NextRequest('https://app.example.com/lab/bench'), {} as never));
-    expect(bare.status).toBe(200);
-    expect(bare.headers.get('x-middleware-next')).toBe('1');
+describe('middleware Better Auth session guard', () => {
+  it('redirects unauthenticated /dashboard requests to /sign-in with next param', async () => {
+    const req = new NextRequest('https://app.example.com/dashboard?tab=personality');
 
-    const withQuery = unwrapRes(
-      await middleware(new NextRequest('https://app.example.com/lab/bench?renderer=mesh'), {} as never)
+    const res = unwrapRes(await middleware(req));
+    expect(res.status).toBe(307);
+    const location = res.headers.get('location') || '';
+    expect(location).toBe(
+      'https://app.example.com/sign-in?next=%2Fdashboard%3Ftab%3Dpersonality'
     );
-    expect(withQuery.status).toBe(200);
-    expect(withQuery.headers.get('x-middleware-next')).toBe('1');
+  });
+
+  it('allows /dashboard when a Better Auth session cookie is present', async () => {
+    const req = new NextRequest('https://app.example.com/dashboard', {
+      headers: {
+        cookie: 'better-auth.session_token=test-session-token',
+      },
+    });
+
+    const res = unwrapRes(await middleware(req));
+    expect(res.headers.get('x-middleware-next')).toBe('1');
+  });
+
+  it('passes through public /, /about, /docs, /sign-in, /sign-up, and /lab/bench', async () => {
+    for (const p of ['/', '/about', '/docs', '/sign-in', '/sign-up', '/lab/bench?renderer=mesh']) {
+      const req = new NextRequest(`https://app.example.com${p}`);
+      const res = unwrapRes(await middleware(req));
+      expect(res.status).toBe(200);
+      expect(res.headers.get('x-middleware-next')).toBe('1');
+    }
   });
 });
 

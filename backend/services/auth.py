@@ -18,12 +18,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 JWKS_CACHE_TTL_SECONDS = 3600
 JWKS_SUFFIX = "/.well-known/jwks.json"
+BETTER_AUTH_JWKS_SUFFIX = "/api/auth/jwks"
+SUPPORTED_JWT_ALGS = frozenset({"RS256", "EdDSA"})
 
 
 @dataclass(frozen=True)
 class ClerkUser:
     sub: str
     email: str | None = None
+
+
+AuthUser = ClerkUser
 
 
 _jwks_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -48,6 +53,8 @@ def _derive_issuer(jwks_url: str) -> str | None:
     stripped = jwks_url.rstrip("/")
     if stripped.endswith(JWKS_SUFFIX):
         return stripped[: -len(JWKS_SUFFIX)]
+    if stripped.endswith(BETTER_AUTH_JWKS_SUFFIX):
+        return stripped[: -len(BETTER_AUTH_JWKS_SUFFIX)]
     return None
 
 
@@ -94,38 +101,46 @@ async def _get_jwks(jwks_url: str) -> dict[str, Any]:
         return payload
 
 
-def _select_jwk(jwks: dict[str, Any], kid: str | None) -> dict[str, Any]:
-    rsa_keys = [
-        key for key in jwks.get("keys", []) if isinstance(key, dict) and key.get("kty") == "RSA"
+def _select_jwk(jwks: dict[str, Any], kid: str | None, alg: str = "RS256") -> dict[str, Any]:
+    expected_kty = "OKP" if alg == "EdDSA" else "RSA"
+    matching_keys = [
+        key for key in jwks.get("keys", []) if isinstance(key, dict) and key.get("kty") == expected_kty
     ]
     if kid is not None:
-        for key in rsa_keys:
+        for key in matching_keys:
             if key.get("kid") == kid:
                 return key
         raise HTTPException(status_code=401, detail="Token signing key not found")
-    if len(rsa_keys) == 1:
-        return rsa_keys[0]
+    if len(matching_keys) == 1:
+        return matching_keys[0]
     raise HTTPException(status_code=401, detail="Token missing key identifier")
 
 
 async def require_clerk_user(
     authorization: str | None = Header(default=None),
 ) -> ClerkUser:
-    """FastAPI dependency that verifies a Clerk RS256 Bearer JWT."""
+    """FastAPI dependency that verifies a Bearer JWT (Better Auth or Clerk) via JWKS."""
     token = _extract_bearer_token(authorization)
 
-    jwks_url = os.environ.get("CLERK_JWKS_URL", "").strip()
+    jwks_url = (
+        os.environ.get("AUTH_JWKS_URL", "").strip()
+        or os.environ.get("CLERK_JWKS_URL", "").strip()
+    )
     if not jwks_url:
         raise HTTPException(
             status_code=503,
-            detail="CLERK_JWKS_URL is not configured",
+            detail="AUTH_JWKS_URL is not configured",
         )
 
-    expected_issuer = os.environ.get("CLERK_ISSUER", "").strip() or _derive_issuer(jwks_url)
+    expected_issuer = (
+        os.environ.get("AUTH_ISSUER", "").strip()
+        or os.environ.get("CLERK_ISSUER", "").strip()
+        or _derive_issuer(jwks_url)
+    )
     if not expected_issuer:
         raise HTTPException(
             status_code=503,
-            detail="CLERK_ISSUER must be configured for non-standard CLERK_JWKS_URL",
+            detail="AUTH_ISSUER must be configured for non-standard JWKS URL",
         )
 
     try:
@@ -133,19 +148,23 @@ async def require_clerk_user(
     except jwt.PyJWTError as exc:
         raise HTTPException(status_code=401, detail="Invalid JWT header") from exc
 
-    if header.get("alg") != "RS256":
+    alg = header.get("alg")
+    if alg not in SUPPORTED_JWT_ALGS:
         raise HTTPException(status_code=401, detail="Unsupported JWT algorithm")
 
     jwks = await _get_jwks(jwks_url)
-    jwk_dict = _select_jwk(jwks, header.get("kid"))
+    jwk_dict = _select_jwk(jwks, header.get("kid"), alg=alg)
 
     try:
-        public_key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk_dict))
-    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+        if alg == "EdDSA":
+            public_key = jwt.algorithms.OKPAlgorithm.from_jwk(json.dumps(jwk_dict))
+        else:
+            public_key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk_dict))
+    except (jwt.PyJWTError, ValueError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=401, detail="Invalid signing key") from exc
 
     decode_kwargs: dict[str, Any] = {
-        "algorithms": ["RS256"],
+        "algorithms": [alg],
         "issuer": expected_issuer,
         "options": {"require": ["exp", "sub", "iss"], "verify_aud": False},
     }
@@ -164,6 +183,9 @@ async def require_clerk_user(
         sub=sub.strip(),
         email=email if isinstance(email, str) else None,
     )
+
+
+require_user = require_clerk_user
 
 
 async def require_persona_owner(

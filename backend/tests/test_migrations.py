@@ -82,6 +82,7 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         "0001_init.sql",
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
+        "0004_better_auth.sql",
     ]
 
     assert (
@@ -120,8 +121,8 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
     pool = reloaded.engine.pool
     assert pool.size() == 5
     assert pool._max_overflow == 3
-    assert pool._pre_ping is True
-    assert pool._recycle == 300
+    assert pool._pre_ping is False
+    assert pool._recycle == 180
 
     captured = {}
 
@@ -135,8 +136,8 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
     assert captured["url"] == "postgresql+asyncpg://user:pass@ep-pooler.neon.tech/neondb?ssl=require"
     assert captured["kwargs"]["pool_size"] == 5
     assert captured["kwargs"]["max_overflow"] == 3
-    assert captured["kwargs"]["pool_pre_ping"] is True
-    assert captured["kwargs"]["pool_recycle"] == 300
+    assert captured["kwargs"]["pool_pre_ping"] is False
+    assert captured["kwargs"]["pool_recycle"] == 180
     assert captured["kwargs"]["connect_args"] == {
         "statement_cache_size": 0,
         "prepared_statement_cache_size": 0,
@@ -200,33 +201,36 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0001_init.sql",
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
+        "0004_better_auth.sql",
     ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 3
-    assert conn.commits == 3
+    assert conn.tx_count == 4
+    assert conn.commits == 4
     assert conn.rollbacks == 0
     assert conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
+        "0004_better_auth.sql",
     }
-    assert len(conn.applied_sql) == 3
+    assert len(conn.applied_sql) == 4
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 3
-    assert conn.commits == 3
-    assert len(conn.applied_sql) == 3
+    assert conn.tx_count == 4
+    assert conn.commits == 4
+    assert len(conn.applied_sql) == 4
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
-    assert partial == ["0002_digital_self.sql", "0003_usage_ledger_unique.sql"]
-    assert partial_conn.tx_count == 2
-    assert partial_conn.commits == 2
+    assert partial == ["0002_digital_self.sql", "0003_usage_ledger_unique.sql", "0004_better_auth.sql"]
+    assert partial_conn.tx_count == 3
+    assert partial_conn.commits == 3
     assert partial_conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
+        "0004_better_auth.sql",
     }
 
 

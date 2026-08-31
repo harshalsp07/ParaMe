@@ -1,26 +1,45 @@
 import { NextResponse } from 'next/server';
-import { clerkMiddleware, createRouteMatcher } from '@clerk/nextjs/server';
+import { getSessionCookie } from 'better-auth/cookies';
 
-// Define public routes that do not require authentication
-const isPublicRoute = createRouteMatcher([
-  '/',
-  '/u/(.*)',
-  '/lab/bench(.*)',
-  '/sign-in(.*)',
-  '/sign-up(.*)',
-  '/api/livekit(.*)',
-  '/webhooks(.*)',
-  '/widget.js',
-  '/favicon.svg',
-  '/icon.svg'
-]);
+// Public routes accessible without a Better Auth session cookie.
+const PUBLIC_PREFIXES = [
+  '/about',
+  '/docs',
+  '/u/',
+  '/lab/bench',
+  '/sign-in',
+  '/sign-up',
+  '/api/config',
+  '/api/auth',
+  '/api/livekit',
+  '/webhooks',
+  '/wasm/',
+  '/headaudio/',
+  '/images/',
+];
 
-export default async function middleware(req, evt) {
+const PUBLIC_EXACT = new Set(['/', '/widget.js', '/favicon.svg', '/icon.svg']);
+
+function isPublicPath(pathname) {
+  if (PUBLIC_EXACT.has(pathname)) {
+    return true;
+  }
+  return PUBLIC_PREFIXES.some(
+    (prefix) =>
+      pathname === prefix ||
+      pathname.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`)
+  );
+}
+
+export default async function middleware(req) {
   const url = req.nextUrl;
+  const { pathname } = url;
 
-  // Proxy /api/* (forwarding Authorization headers) to the backend, where FastAPI verifies Clerk JWTs on mutating endpoints.
-  const isConfigRoute = url.pathname === '/api/config' || url.pathname.startsWith('/api/config/');
-  if (url.pathname.startsWith('/api/') && !isConfigRoute) {
+  // Let Next.js handle /api/config and Better Auth (/api/auth/*) directly.
+  const isConfigRoute = pathname === '/api/config' || pathname.startsWith('/api/config/');
+  const isAuthRoute = pathname === '/api/auth' || pathname.startsWith('/api/auth/');
+
+  if (pathname.startsWith('/api/') && !isConfigRoute && !isAuthRoute) {
     const backendBase = process.env.API_BASE_URL?.trim();
     if (!backendBase) {
       return NextResponse.json(
@@ -30,7 +49,7 @@ export default async function middleware(req, evt) {
     }
     let targetUrl;
     try {
-      targetUrl = new URL(url.pathname + url.search, backendBase);
+      targetUrl = new URL(pathname + url.search, backendBase);
     } catch {
       return NextResponse.json(
         { error: 'API_BASE_URL_INVALID' },
@@ -40,30 +59,26 @@ export default async function middleware(req, evt) {
     return NextResponse.rewrite(targetUrl);
   }
 
-  const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-  const secretKey = process.env.CLERK_SECRET_KEY;
-  if (!publishableKey || publishableKey.includes('placeholder') || !secretKey || secretKey.includes('placeholder')) {
-    if (process.env.NODE_ENV === 'production' && !isPublicRoute(req)) {
-      return NextResponse.json(
-        { error: 'AUTH_NOT_CONFIGURED' },
-        { status: 503 }
-      );
-    }
+  if (isPublicPath(pathname)) {
     return NextResponse.next();
   }
 
-  return clerkMiddleware(async (auth, request) => {
-    if (!isPublicRoute(request)) {
-      await auth.protect();
-    }
-  })(req, evt);
+  // Protected routes (/dashboard/*): redirect cleanly to /sign-in when no session cookie exists.
+  const sessionCookie = getSessionCookie(req);
+  if (!sessionCookie) {
+    const signInUrl = new URL('/sign-in', req.url);
+    signInUrl.searchParams.set('next', pathname + url.search);
+    return NextResponse.redirect(signInUrl);
+  }
+
+  return NextResponse.next();
 }
 
 export const config = {
   matcher: [
-    // Skip Next.js internals and all static files, unless found in search params
+    // Skip Next.js internals and static assets unless matched in search params.
     '/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)',
-    // Always run for API routes
+    // Always run for API routes.
     '/(api|trpc)(.*)',
   ],
 };

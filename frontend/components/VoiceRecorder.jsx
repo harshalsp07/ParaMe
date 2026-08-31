@@ -1,7 +1,7 @@
 'use client';
 import React, { useState, useRef, useEffect } from 'react';
 import Link from 'next/link';
-import { useAuth } from '@clerk/nextjs';
+import { useAuth } from '@/lib/auth-client';
 import { Mic, Square, Upload, CheckCircle, AlertCircle, ArrowUpRight } from 'lucide-react';
 import { encodeMonoWav16, downsampleMono, analyzeTake } from '@/lib/twin/wav-encoder';
 
