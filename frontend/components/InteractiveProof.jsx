@@ -68,9 +68,9 @@ export default function InteractiveProof() {
             {activeTab === 'voice' && (
               <div className="space-y-4 max-w-md">
                 <div className="p-5 rounded-2xl bg-black/40 border border-white/5 space-y-3">
-                  <div className="text-xs font-mono text-stone-400">Visitor: "Tell me about your real-time audio pipeline."</div>
+                  <div className="text-xs font-mono text-stone-400">Visitor: &ldquo;Tell me about your real-time audio pipeline.&rdquo;</div>
                   <div className="p-3.5 rounded-xl bg-stone-900/80 border border-white/5 text-xs text-stone-300 italic leading-relaxed">
-                    "I... am... a... language... model... created... to... assist... you... with... information..."
+                    &ldquo;I... am... a... language... model... created... to... assist... you... with... information...&rdquo;
                   </div>
                   <div className="flex items-center justify-between text-[11px] font-mono text-stone-500">
                     <span>Latency: 2.84s (High Jitter)</span>
@@ -88,9 +88,9 @@ export default function InteractiveProof() {
             {activeTab === 'memory' && (
               <div className="space-y-4 max-w-md">
                 <div className="p-5 rounded-2xl bg-black/40 border border-white/5 space-y-3">
-                  <div className="text-xs font-mono text-stone-400">Visitor: "Where did you travel last October?"</div>
+                  <div className="text-xs font-mono text-stone-400">Visitor: &ldquo;Where did you travel last October?&rdquo;</div>
                   <div className="p-3.5 rounded-xl bg-stone-900/80 border border-white/5 text-xs text-stone-400 italic">
-                    "As an AI, I do not have personal memories, physical presence, or real travel experiences in October."
+                    &ldquo;As an AI, I do not have personal memories, physical presence, or real travel experiences in October.&rdquo;
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -180,7 +180,7 @@ export default function InteractiveProof() {
                     ))}
                   </div>
                   <p className="text-xs text-amber-100/90 leading-relaxed font-sans">
-                    "I architected our LiveKit SFU engine with Silero VAD barge-in, allowing seamless conversational interruptions without audio stutter."
+                    &ldquo;I architected our LiveKit SFU engine with Silero VAD barge-in, allowing seamless conversational interruptions without audio stutter.&rdquo;
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -194,9 +194,9 @@ export default function InteractiveProof() {
             {activeTab === 'memory' && (
               <div className="space-y-4 max-w-md">
                 <div className="p-5 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-3 backdrop-blur-xl">
-                  <div className="text-xs font-mono text-amber-200/80">Visitor: "Where did you travel last October?"</div>
+                  <div className="text-xs font-mono text-amber-200/80">Visitor: &ldquo;Where did you travel last October?&rdquo;</div>
                   <p className="text-xs text-amber-100 font-medium leading-relaxed">
-                    "I was in Kyoto exploring Fushimi Inari shrines and testing edge WebRTC nodes in Tokyo!"
+                    &ldquo;I was in Kyoto exploring Fushimi Inari shrines and testing edge WebRTC nodes in Tokyo!&rdquo;
                   </p>
                   {/* Photo Lightbox Preview */}
                   <div className="p-2.5 rounded-xl bg-black/50 border border-amber-500/30 flex items-center justify-between text-xs text-amber-200">

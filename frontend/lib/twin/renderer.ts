@@ -35,6 +35,8 @@ export interface FaceRenderer {
   render(): void;
   stats(): FaceRendererStats;
   dispose(): void;
+  /** Optional readiness signal for renderers that finish uploading scenes asynchronously after load(). */
+  isReady?(): boolean;
 }
 
 export function createAbortError(message = 'The operation was aborted.'): Error {

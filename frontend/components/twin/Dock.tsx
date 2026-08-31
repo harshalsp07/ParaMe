@@ -63,7 +63,7 @@ export function Dock({
     <nav
       aria-label="Twin controls"
       className={cn(
-        'flex flex-wrap items-center justify-center gap-2 rounded-[var(--radius-card)] border border-hairline bg-chassis p-2',
+        'flex max-w-full flex-nowrap items-center justify-center gap-1.5 overflow-x-auto rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_92%,transparent)] p-1.5 backdrop-blur-md shadow-[0_14px_38px_rgba(0,0,0,0.62)] sm:gap-2 sm:p-2',
         className
       )}
     >
@@ -77,21 +77,21 @@ export function Dock({
         aria-pressed={isLive}
         aria-label={isLive ? 'End call' : isConnecting ? 'Connecting call' : 'Talk'}
         className={cn(
-          'inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] px-4 text-[13px] font-semibold transition-colors duration-150 ease-detent',
+          'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-colors duration-150 ease-detent sm:px-5',
           isLive
-            ? 'border border-[color-mix(in_srgb,var(--state-error)_50%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_15%,transparent)] text-state-error hover:bg-[color-mix(in_srgb,var(--state-error)_25%,transparent)]'
+            ? 'border border-[color-mix(in_srgb,var(--state-error)_55%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_18%,transparent)] text-state-error hover:bg-[color-mix(in_srgb,var(--state-error)_28%,transparent)]'
             : 'bg-signal text-signal-ink hover:bg-signal-hover',
           isConnecting && 'opacity-70 cursor-wait'
         )}
       >
         {isLive ? (
           <>
-            <PhoneOff className="h-4 w-4" aria-hidden="true" />
+            <PhoneOff className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>End</span>
           </>
         ) : (
           <>
-            <Phone className="h-4 w-4" aria-hidden="true" />
+            <Phone className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{isConnecting ? 'Connecting' : 'Talk'}</span>
           </>
         )}
@@ -105,16 +105,16 @@ export function Dock({
           aria-pressed={muted}
           aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
           className={cn(
-            'inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
+            'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
             muted
-              ? 'border-[color-mix(in_srgb,var(--state-warn)_50%,transparent)] bg-[color-mix(in_srgb,var(--state-warn)_10%,transparent)] text-state-warn'
+              ? 'border-[color-mix(in_srgb,var(--state-warn)_50%,transparent)] bg-[color-mix(in_srgb,var(--state-warn)_12%,transparent)] text-state-warn'
               : 'border-strong bg-well text-ink-primary hover:bg-raised'
           )}
         >
           {muted ? (
-            <MicOff className="h-4 w-4" aria-hidden="true" />
+            <MicOff className="h-4 w-4 shrink-0" aria-hidden="true" />
           ) : (
-            <Mic className="h-4 w-4" aria-hidden="true" />
+            <Mic className="h-4 w-4 shrink-0" aria-hidden="true" />
           )}
           <span className="hidden sm:inline">{muted ? 'Muted' : 'Mute'}</span>
           <KeyCap label="M" />
@@ -126,15 +126,14 @@ export function Dock({
           type="button"
           onClick={onStop}
           aria-label="Stop"
-          className="inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--accent-signal)_50%,transparent)] bg-signal-wash px-3 text-[13px] font-medium text-signal transition-colors duration-150 ease-detent hover:bg-[color-mix(in_srgb,var(--accent-signal)_20%,transparent)]"
+          className="inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border border-[color-mix(in_srgb,var(--accent-signal)_50%,transparent)] bg-signal-wash px-3 text-[13px] font-medium text-signal transition-colors duration-150 ease-detent hover:bg-[color-mix(in_srgb,var(--accent-signal)_20%,transparent)]"
         >
-          <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+          <Square className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden="true" />
           <span>Stop</span>
-          <KeyCap label="Space" />
         </button>
       )}
 
-      <span aria-hidden="true" className="mx-0.5 hidden h-5 w-px bg-border-hairline sm:inline-block" />
+      <span aria-hidden="true" className="mx-0.5 hidden h-5 w-px shrink-0 bg-border-hairline sm:inline-block" />
 
       <button
         type="button"
@@ -142,14 +141,14 @@ export function Dock({
         aria-pressed={activePanel === 'chat'}
         aria-label="Type"
         className={cn(
-          'inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
+          'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
           activePanel === 'chat'
             ? 'border-signal bg-signal-wash text-ink-primary'
             : 'border-hairline bg-well text-ink-secondary hover:border-strong hover:text-ink-primary'
         )}
       >
-        <MessageSquare className="h-4 w-4" aria-hidden="true" />
-        <span>Type</span>
+        <MessageSquare className="h-4 w-4 shrink-0" aria-hidden="true" />
+        <span className="hidden sm:inline">Type</span>
       </button>
 
       <button
@@ -158,14 +157,14 @@ export function Dock({
         aria-pressed={activePanel === 'sing'}
         aria-label="Sing"
         className={cn(
-          'inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
+          'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
           activePanel === 'sing'
             ? 'border-signal bg-signal-wash text-ink-primary'
             : 'border-hairline bg-well text-ink-secondary hover:border-strong hover:text-ink-primary'
         )}
       >
-        <Music2 className="h-4 w-4" aria-hidden="true" />
-        <span>Sing</span>
+        <Music2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+        <span className="hidden sm:inline">Sing</span>
       </button>
 
       <button
@@ -174,16 +173,16 @@ export function Dock({
         aria-pressed={activePanel === 'memories'}
         aria-label="Memories"
         className={cn(
-          'inline-flex h-10 items-center gap-2 rounded-[var(--radius-control)] border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
+          'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors duration-150 ease-detent',
           activePanel === 'memories'
             ? 'border-signal bg-signal-wash text-ink-primary'
             : 'border-hairline bg-well text-ink-secondary hover:border-strong hover:text-ink-primary'
         )}
       >
-        <ImageIcon className="h-4 w-4" aria-hidden="true" />
-        <span>Memories</span>
+        <ImageIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+        <span className="hidden sm:inline">Memories</span>
         {memoryCount > 0 && (
-          <span className="rounded-[var(--radius-badge)] bg-raised px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-oxide">
+          <span className="rounded-full bg-raised px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-oxide">
             {memoryCount}
           </span>
         )}

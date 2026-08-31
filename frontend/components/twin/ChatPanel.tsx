@@ -78,7 +78,7 @@ export function ChatPanel({
     <section
       aria-label="Chat with twin"
       className={cn(
-        'flex h-full min-h-[420px] max-h-[600px] flex-col overflow-hidden rounded-[var(--radius-card)] border border-hairline bg-chassis',
+        'flex h-full min-h-[280px] flex-col overflow-hidden bg-chassis',
         className
       )}
     >

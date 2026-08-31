@@ -25,7 +25,7 @@ export function MemoryDrawer({
     <section
       aria-label="Public memories"
       className={cn(
-        'flex h-full min-h-[420px] flex-col rounded-[var(--radius-card)] border border-hairline bg-chassis overflow-hidden',
+        'flex h-full min-h-[280px] flex-col overflow-hidden bg-chassis',
         className
       )}
     >

@@ -24,6 +24,12 @@ import {
 
 /** Obsidian Matte void background matching `--bg-void: #0B0B0A` (LAM requires `0x` prefix for parseInt). */
 const LAM_BACKGROUND_HEX = '0x0b0b0a';
+/** Portrait video-call camera framing with comfortable headroom and aspect-aware mobile pull-back. */
+const PORTRAIT_CAM_Y = 1.72;
+const PORTRAIT_BASE_Z = 0.72;
+const PORTRAIT_MAX_Z = 1.42;
+const PORTRAIT_TARGET_Y = 1.66;
+const PORTRAIT_CAM_FOV = 38;
 
 export type LamChatState = 'Idle' | 'Listening' | 'Responding' | 'Thinking';
 
@@ -39,7 +45,15 @@ export interface SplatViewerLike {
   };
   camera?: {
     aspect?: number;
+    fov?: number;
+    position?: { set?: (x: number, y: number, z: number) => void };
+    rotation?: { set?: (x: number, y: number, z: number) => void };
+    lookAt?: (x: number, y: number, z: number) => void;
     updateProjectionMatrix?: () => void;
+  };
+  controls?: {
+    target?: { set?: (x: number, y: number, z: number) => void };
+    update?: () => void;
   };
   render?: () => void;
   dispose?: () => Promise<void> | void;
@@ -163,6 +177,7 @@ export class SplatFaceRenderer implements FaceRenderer {
   private instance: SplatRendererInstance | null = null;
   private irisOcclusion: unknown = null;
   private activeLoadController: AbortController | null = null;
+  private sceneReady = false;
   private disposed = false;
 
   constructor(container: HTMLElement, options: SplatFaceRendererOptions = {}) {
@@ -203,6 +218,7 @@ export class SplatFaceRenderer implements FaceRenderer {
     signal.addEventListener('abort', forwardAbort, { once: true });
 
     const combinedSignal = internalAbort.signal;
+    this.sceneReady = false;
 
     try {
       // Optional iris_occlusion.json fetch (Task 13 ruling).
@@ -236,7 +252,12 @@ export class SplatFaceRenderer implements FaceRenderer {
         const nextInstance = await mod.GaussianSplatRenderer.getInstance(this.container, asset.url, {
           backgroundColor: this.backgroundColor,
           alpha: this.alpha,
-          loadProgress: this.onProgress,
+          loadProgress: (percent: number) => {
+            if (percent >= 1 && !combinedSignal.aborted && !this.disposed) {
+              this.sceneReady = true;
+            }
+            this.onProgress?.(percent);
+          },
           getChatState: () => this.chatState,
           getExpressionData: () => this.expressionMap,
         });
@@ -252,6 +273,11 @@ export class SplatFaceRenderer implements FaceRenderer {
         }
 
         this.instance = nextInstance;
+        const initAspect =
+          this.container.clientWidth > 0 && this.container.clientHeight > 0
+            ? this.container.clientWidth / this.container.clientHeight
+            : 1;
+        this.applyPortraitFraming(nextInstance.viewer, initAspect);
         return nextInstance;
       });
       serializedLoad.catch(() => undefined);
@@ -321,6 +347,28 @@ export class SplatFaceRenderer implements FaceRenderer {
     }
   }
 
+  private applyPortraitFraming(viewer: SplatViewerLike | undefined, aspect = 1): void {
+    const cam = viewer?.camera;
+    if (!cam) {
+      return;
+    }
+    const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+    const z =
+      safeAspect < 0.9
+        ? Math.min(PORTRAIT_MAX_Z, (PORTRAIT_BASE_Z * 0.9) / Math.max(safeAspect, 0.45))
+        : PORTRAIT_BASE_Z;
+    if (typeof cam.fov === 'number') {
+      cam.fov = PORTRAIT_CAM_FOV;
+    }
+    cam.position?.set?.(0, PORTRAIT_CAM_Y, z);
+    cam.lookAt?.(0, PORTRAIT_TARGET_Y, 0);
+    cam.updateProjectionMatrix?.();
+    if (viewer?.controls?.target?.set) {
+      viewer.controls.target.set(0, PORTRAIT_TARGET_Y, 0);
+      viewer.controls.update?.();
+    }
+  }
+
   resize(w: number, h: number, dpr: number): void {
     if (this.disposed || w <= 0 || h <= 0) {
       return;
@@ -330,12 +378,13 @@ export class SplatFaceRenderer implements FaceRenderer {
       return;
     }
     const clampedDpr = Math.max(0.5, Math.min(dpr, 2));
+    const aspect = w / h;
     viewer.renderer?.setPixelRatio?.(clampedDpr);
     viewer.renderer?.setSize?.(w, h, false);
     if (viewer.camera) {
-      viewer.camera.aspect = w / h;
-      viewer.camera.updateProjectionMatrix?.();
+      viewer.camera.aspect = aspect;
     }
+    this.applyPortraitFraming(viewer, aspect);
   }
 
   render(): void {
@@ -363,11 +412,16 @@ export class SplatFaceRenderer implements FaceRenderer {
     return splats !== undefined ? { ...base, splats } : base;
   }
 
+  isReady(): boolean {
+    return !this.disposed && this.instance !== null && this.sceneReady;
+  }
+
   dispose(): void {
     if (this.disposed) {
       return;
     }
     this.disposed = true;
+    this.sceneReady = false;
     this.activeLoadController?.abort();
     this.activeLoadController = null;
     if (this.instance) {

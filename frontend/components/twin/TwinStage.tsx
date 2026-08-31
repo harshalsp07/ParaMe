@@ -67,6 +67,8 @@ export interface TwinStageProps {
   onRendererFallback?: (event: RendererFallbackEvent) => void;
   rendererOverride?: RendererKind;
   alt?: string;
+  /** `'framed'` keeps the 4:5 portrait frame with VU bar; `'call'` fills the full call viewport. */
+  variant?: 'framed' | 'call';
   className?: string;
 }
 
@@ -84,6 +86,13 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
 }
 
+function isDeadFallbackUrl(url: string | null | undefined): boolean {
+  if (!url) {
+    return true;
+  }
+  return url.includes('models.readyplayer.me');
+}
+
 export function TwinStage({
   asset,
   fallbackGlbUrl,
@@ -97,6 +106,7 @@ export function TwinStage({
   onRendererFallback,
   rendererOverride,
   alt,
+  variant = 'framed',
   className,
 }: TwinStageProps) {
   const stageRef = React.useRef<HTMLDivElement | null>(null);
@@ -219,6 +229,9 @@ export function TwinStage({
       if (disposed || activeKind !== 'splat') {
         return;
       }
+      if (reason === 'low-fps-3s' && isDeadFallbackUrl(fallbackGlbUrl)) {
+        return;
+      }
       disposed = true;
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
@@ -244,38 +257,41 @@ export function TwinStage({
       renderer.apply(faceFrame);
       renderer.render();
 
-      if (!reportedFirstFrame) {
+      const sceneReady = typeof renderer.isReady === 'function' ? renderer.isReady() : true;
+      if (sceneReady && !reportedFirstFrame) {
         reportedFirstFrame = true;
         setFirstFrameReady(true);
       }
 
-      const quality = qualityMonitor.sample(dtMs);
-      if (quality.shouldDropDpr) {
-        const { width, height } = getHostSize();
-        renderer.resize(width, height, quality.dpr);
-      }
+      if (sceneReady) {
+        const quality = qualityMonitor.sample(dtMs);
+        if (quality.shouldDropDpr) {
+          const { width, height } = getHostSize();
+          renderer.resize(width, height, quality.dpr);
+        }
 
-      if (activeKind === 'splat' && quality.shouldFallback) {
-        triggerFallbackToMesh('low-fps-3s');
-        return;
-      }
+        if (activeKind === 'splat' && quality.shouldFallback) {
+          triggerFallbackToMesh('low-fps-3s');
+          return;
+        }
 
-      if (now - lastStatsMs >= STATS_REPORT_INTERVAL_MS) {
-        lastStatsMs = now;
-        const base = renderer.stats();
-        const effectiveFps = base.fps > 0 ? base.fps : quality.rollingFps;
-        const snapshot: RendererStats = {
-          kind: activeKind,
-          fps: effectiveFps,
-          drawMs: base.drawMs,
-          ...(base.splats !== undefined ? { splats: base.splats } : {}),
-          dpr: quality.dpr,
-          avgFrameMs: quality.avgFrameMs,
-          fallbackTriggered: fallbackTriggeredRef.current,
-        };
-        onStatsRef.current?.(snapshot);
-        if (showTelemetryRef.current) {
-          setTelemetry(snapshot);
+        if (now - lastStatsMs >= STATS_REPORT_INTERVAL_MS) {
+          lastStatsMs = now;
+          const base = renderer.stats();
+          const effectiveFps = base.fps > 0 ? base.fps : quality.rollingFps;
+          const snapshot: RendererStats = {
+            kind: activeKind,
+            fps: effectiveFps,
+            drawMs: base.drawMs,
+            ...(base.splats !== undefined ? { splats: base.splats } : {}),
+            dpr: quality.dpr,
+            avgFrameMs: quality.avgFrameMs,
+            fallbackTriggered: fallbackTriggeredRef.current,
+          };
+          onStatsRef.current?.(snapshot);
+          if (showTelemetryRef.current) {
+            setTelemetry(snapshot);
+          }
         }
       }
 
@@ -400,6 +416,99 @@ export function TwinStage({
   }, []);
 
   const isActive = mode === 'speaking' || mode === 'singing' || mode === 'listening';
+
+  if (variant === 'call') {
+    return (
+      <div className={cn('relative h-full w-full overflow-hidden bg-void', className)}>
+        <div
+          ref={stageRef}
+          onPointerMove={handlePointerMove}
+          onPointerLeave={handlePointerLeave}
+          className="relative h-full w-full overflow-hidden"
+          style={{
+            background:
+              'radial-gradient(ellipse 68% 72% at 50% 42%, #23211d 0%, #121210 52%, #0b0b0a 100%)',
+          }}
+        >
+          {/* Subtle cinema portrait reticle corners inset from viewport edges */}
+          <span
+            aria-hidden="true"
+            className={cn(
+              'pointer-events-none absolute left-4 top-16 z-10 h-4 w-4 border-l border-t transition-colors duration-200 ease-detent sm:left-6',
+              isActive ? 'border-signal' : 'border-strong'
+            )}
+          />
+          <span
+            aria-hidden="true"
+            className={cn(
+              'pointer-events-none absolute right-4 top-16 z-10 h-4 w-4 border-r border-t transition-colors duration-200 ease-detent sm:right-6',
+              isActive ? 'border-signal' : 'border-strong'
+            )}
+          />
+          <span
+            aria-hidden="true"
+            className={cn(
+              'pointer-events-none absolute bottom-24 left-4 z-10 h-4 w-4 border-b border-l transition-colors duration-200 ease-detent sm:left-6',
+              isActive ? 'border-signal' : 'border-strong'
+            )}
+          />
+          <span
+            aria-hidden="true"
+            className={cn(
+              'pointer-events-none absolute bottom-24 right-4 z-10 h-4 w-4 border-b border-r transition-colors duration-200 ease-detent sm:right-6',
+              isActive ? 'border-signal' : 'border-strong'
+            )}
+          />
+
+          {/* Persistent full-bleed WebGL mounting node */}
+          <div
+            ref={canvasHostRef}
+            className="absolute inset-0 h-full w-full transition-opacity duration-[220ms] ease-detent"
+            style={{ opacity: firstFrameReady ? 1 : 0 }}
+          />
+
+          {/* Seamless studio poster WebP matching the live camera crop */}
+          {asset.previewUrl ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={asset.previewUrl}
+              alt={alt ?? ''}
+              fetchPriority="high"
+              loading="eager"
+              decoding="sync"
+              className="pointer-events-none absolute inset-0 h-full w-full object-contain object-center transition-opacity duration-[220ms] ease-detent"
+              style={{ opacity: firstFrameReady ? 0 : 1 }}
+            />
+          ) : (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center caliper-dot-grid transition-opacity duration-[220ms] ease-detent"
+              style={{ opacity: firstFrameReady ? 0 : 1 }}
+            >
+              <span className="caliper-label">STAGE READY</span>
+            </div>
+          )}
+
+          {/* Soft bottom legibility scrim so live captions and call dock sit effortlessly */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-48 bg-gradient-to-t from-void via-[color-mix(in_srgb,var(--bg-void)_72%,transparent)] to-transparent"
+          />
+          {/* Subtle top legibility scrim */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-24 bg-gradient-to-b from-[color-mix(in_srgb,var(--bg-void)_80%,transparent)] to-transparent"
+          />
+
+          {showTelemetry && (
+            <div className="pointer-events-none absolute right-5 top-20 z-20">
+              <TelemetryStrip stats={telemetry} />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={cn('w-full', className)}>

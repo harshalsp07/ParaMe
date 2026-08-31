@@ -404,6 +404,67 @@ describe('TwinStage, VuRibbon, and TelemetryStrip', () => {
     expect(container.querySelector('canvas[data-renderer-kind="mesh"]')).toBeInTheDocument();
   });
 
+  it('waits for renderer.isReady() before arming low-fps fallback and ignores dead RPM fallback on low-fps', async () => {
+    mockMatchMedia(false);
+    const raf = installManualRaf();
+    cleanups.push(() => raf.restore());
+
+    const animator = makeAnimator();
+    const onFallback = jest.fn();
+    let readyFlag = false;
+    const origMock = jest.requireMock('@/lib/twin/splat-renderer') as {
+      SplatFaceRenderer: jest.Mock;
+    };
+    const prevImpl = origMock.SplatFaceRenderer.getMockImplementation();
+    origMock.SplatFaceRenderer.mockImplementation((container: HTMLElement) => {
+      const r = createMockRenderer('splat', container);
+      r.isReady = () => readyFlag;
+      return r;
+    });
+
+    try {
+      render(
+        React.createElement(TwinStage, {
+          asset: {
+            kind: 'splat',
+            url: 'https://cdn.example/head.zip',
+          },
+          fallbackGlbUrl: 'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb',
+          animator,
+          energy: 0,
+          mode: 'idle',
+          onRendererFallback: onFallback,
+        })
+      );
+
+      await waitFor(() => {
+        expect(mockRendererInstances).toHaveLength(1);
+      });
+
+      // Slow frames while isReady() === false must not trigger fallback.
+      await act(async () => {
+        for (let t = 100; t <= 8000; t += 50) {
+          raf.flushFrame(t);
+        }
+      });
+      expect(onFallback).not.toHaveBeenCalled();
+
+      // Even after readyFlag turns true, low-fps-3s must not kill splat for a dead RPM fallback.
+      readyFlag = true;
+      await act(async () => {
+        for (let t = 8050; t <= 16000; t += 50) {
+          raf.flushFrame(t);
+        }
+      });
+      expect(onFallback).not.toHaveBeenCalled();
+      expect(localStorage.getItem(RENDERER_STORAGE_KEY)).toBe('splat');
+    } finally {
+      if (prevImpl) {
+        origMock.SplatFaceRenderer.mockImplementation(prevImpl);
+      }
+    }
+  });
+
   it('test_mood_and_mode_changes_never_remount_canvas', async () => {
     mockMatchMedia(false);
     const raf = installManualRaf();

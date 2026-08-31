@@ -1,14 +1,22 @@
 'use client';
 
 import * as React from 'react';
+import Link from 'next/link';
+import { ArrowUpRight } from 'lucide-react';
 import type { AvatarMetadataResponse, Persona } from '@/lib/api';
 import type { AvatarAsset } from '@/lib/twin/renderer';
 import { loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-loader';
 import { ErrorBoundary } from '@/components/error-boundary';
+import { ReticleFrame } from '@/components/ui/reticle-frame';
 import { TwinStage, type AnimatorHandle } from '@/components/twin/TwinStage';
 
 const DEFAULT_FALLBACK_GLB_URL =
   'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
+
+function isDeadFallbackUrl(url: string | null | undefined): boolean {
+  if (!url) return true;
+  return url.includes('models.readyplayer.me');
+}
 
 export interface LandingStageClientProps {
   persona: Partial<Persona> | null;
@@ -76,7 +84,12 @@ export function LandingStageClient({
     };
   }
 
+  const hasLiveAsset = Boolean(
+    avatar?.active?.url || !isDeadFallbackUrl(persona?.avatar_glb_url || avatar?.fallback_glb_url)
+  );
+
   React.useEffect(() => {
+    if (!hasLiveAsset) return;
     let active = true;
     void loadTwinCore()
       .then((twinCore) => {
@@ -101,7 +114,7 @@ export function LandingStageClient({
         wasmAnimatorRef.current = null;
       }
     };
-  }, []);
+  }, [hasLiveAsset]);
 
   const fallbackGlbUrl =
     avatar?.fallback_glb_url || persona?.avatar_glb_url || DEFAULT_FALLBACK_GLB_URL;
@@ -113,29 +126,51 @@ export function LandingStageClient({
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
-        <span className="inline-flex items-center gap-2">
-          <span className="h-1.5 w-1.5 rounded-full bg-state-live" aria-hidden="true" />
-          <span>AI TWIN · /u/{handle}</span>
+      <div className="flex items-center justify-between text-xs text-ink-muted">
+        <span className="inline-flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.06em]">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${hasLiveAsset ? 'bg-state-live' : 'bg-ink-muted'}`}
+            aria-hidden="true"
+          />
+          <span>AI twin · /u/{handle}</span>
         </span>
-        <span>{asset.kind === 'splat' ? 'LAM SPLAT / IDLE' : 'GLB MESH / IDLE'}</span>
+        <span className="font-mono text-[11px] uppercase tracking-[0.06em]">
+          {hasLiveAsset ? (asset.kind === 'splat' ? 'Gaussian splat' : '3D mesh') : 'Awaiting portrait'}
+        </span>
       </div>
 
-      <ErrorBoundary>
-        <TwinStage
-          asset={asset}
-          fallbackGlbUrl={fallbackGlbUrl}
-          animator={animatorProxyRef.current}
-          energy={0}
-          mode="idle"
-          alt={`${displayName} digital twin preview`}
-        />
-      </ErrorBoundary>
-
-      <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
-        <span>POSTER LCP -&gt; LAZY {asset.kind === 'splat' ? 'SPLAT' : 'MESH'}</span>
-        <span>ARKIT-52 / WASM</span>
-      </div>
+      {hasLiveAsset ? (
+        <ErrorBoundary>
+          <TwinStage
+            asset={asset}
+            fallbackGlbUrl={fallbackGlbUrl}
+            animator={animatorProxyRef.current}
+            energy={0}
+            mode="idle"
+            alt={`${displayName} digital twin preview`}
+          />
+        </ErrorBoundary>
+      ) : (
+        <ReticleFrame className="aspect-[4/5] w-full max-w-[440px] mx-auto bg-chassis flex flex-col items-center justify-center p-8 text-center">
+          <div className="space-y-5 max-w-[260px]">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full border border-strong bg-well">
+              <span className="h-2.5 w-2.5 rounded-full bg-signal" aria-hidden="true" />
+            </div>
+            <div className="space-y-2">
+              <p className="text-sm font-semibold text-ink-primary">
+                No 3D portrait published yet
+              </p>
+              <p className="text-xs leading-relaxed text-ink-secondary">
+                Upload a front-facing portrait in Face Studio to generate {displayName}&apos;s live Gaussian splat head.
+              </p>
+            </div>
+            <Link href="/dashboard/face" className="caliper-btn-ghost">
+              <span>Open Face Studio</span>
+              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+        </ReticleFrame>
+      )}
     </div>
   );
 }

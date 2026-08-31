@@ -5,7 +5,7 @@
 
 export type RendererKind = 'splat' | 'mesh';
 
-export const RENDERER_STORAGE_KEY = 'parame:renderer';
+export const RENDERER_STORAGE_KEY = 'parame:renderer:v2';
 
 export const DPR_WINDOW_SIZE = 60;
 export const DPR_DROP_AVG_MS = 22;
@@ -78,7 +78,7 @@ export function detectWebGL2(): boolean {
  * Selects the optimal face renderer backend for the current device and asset.
  * Respects explicit `opts.force`, URL `?renderer=mesh|splat`, WebGL2 support,
  * `navigator.connection.saveData`, `navigator.deviceMemory < 3`, and cached
- * probe/fallback state in `localStorage("parame:renderer")`.
+ * probe/fallback state in `localStorage("parame:renderer:v2")`.
  */
 export function pickRendererKind(
   hasSplatAsset: boolean,

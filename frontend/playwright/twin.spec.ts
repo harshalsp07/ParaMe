@@ -129,19 +129,12 @@ async function mockHomepageApis(page: Page): Promise<void> {
     });
   });
 
-  // Fallback Clerk publishable key points at a placeholder domain in offline CI.
-  await page.route('https://*.clerk.*/**', async (route) => {
+  // Keep Better Auth session calls deterministic in offline Playwright tests.
+  await page.route('**/api/auth/get-session', async (route) => {
     await route.fulfill({
       status: 200,
-      contentType: 'application/javascript',
-      body: '',
-    });
-  });
-  await page.route('https://clerk.hero.dev/**', async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/javascript',
-      body: '',
+      contentType: 'application/json',
+      body: 'null',
     });
   });
 }

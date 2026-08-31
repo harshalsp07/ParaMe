@@ -159,8 +159,13 @@ export interface RawTwinCoreModule {
 export type TwinCoreModuleLoader = () => Promise<RawTwinCoreModule>;
 
 async function defaultModuleLoader(): Promise<RawTwinCoreModule> {
-  const url: string = TWIN_CORE_JS_URL;
-  return (await import(/* webpackIgnore: true */ url)) as RawTwinCoreModule;
+  if (typeof window === 'undefined') {
+    throw new Error('twin-core WASM can only be loaded in a browser environment.');
+  }
+  const dynamicImport = new Function('url', 'return import(url)') as (
+    url: string,
+  ) => Promise<RawTwinCoreModule>;
+  return dynamicImport(TWIN_CORE_JS_URL);
 }
 
 let cachedPromise: Promise<TwinCoreExports> | null = null;

@@ -53,16 +53,20 @@ export function LandingSongGallery({ songs, handle }: LandingSongGalleryProps) {
 
   if (songs.length === 0) {
     return (
-      <div className="rounded-[var(--radius-card)] border border-hairline bg-chassis p-6 text-center">
-        <div className="caliper-label mb-2">GALLERY QUEUE</div>
-        <p className="text-sm text-ink-secondary">
-          No published tracks for /u/{handle} yet.
-        </p>
+      <div className="flex flex-col items-start justify-between gap-4 border border-hairline rounded-[var(--radius-card)] bg-chassis px-6 py-7 sm:flex-row sm:items-center">
+        <div className="space-y-1">
+          <p className="text-sm font-medium text-ink-primary">
+            No published tracks yet for @{handle}
+          </p>
+          <p className="text-xs text-ink-secondary">
+            Open the studio to compose a short original track in this voice once training is live.
+          </p>
+        </div>
         <Link
           href={`/u/${encodeURIComponent(handle)}`}
-          className="caliper-btn-ghost mt-4"
+          className="caliper-btn-ghost shrink-0"
         >
-          <span>Open Twin Studio</span>
+          <span>Open twin studio</span>
           <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
         </Link>
       </div>
