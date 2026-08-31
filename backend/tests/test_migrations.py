@@ -83,6 +83,7 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
+        "0005_latency_breakdown.sql",
     ]
 
     assert (
@@ -202,35 +203,43 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
+        "0005_latency_breakdown.sql",
     ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 4
-    assert conn.commits == 4
+    assert conn.tx_count == 5
+    assert conn.commits == 5
     assert conn.rollbacks == 0
     assert conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
+        "0005_latency_breakdown.sql",
     }
-    assert len(conn.applied_sql) == 4
+    assert len(conn.applied_sql) == 5
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 4
-    assert conn.commits == 4
-    assert len(conn.applied_sql) == 4
+    assert conn.tx_count == 5
+    assert conn.commits == 5
+    assert len(conn.applied_sql) == 5
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
-    assert partial == ["0002_digital_self.sql", "0003_usage_ledger_unique.sql", "0004_better_auth.sql"]
-    assert partial_conn.tx_count == 3
-    assert partial_conn.commits == 3
+    assert partial == [
+        "0002_digital_self.sql",
+        "0003_usage_ledger_unique.sql",
+        "0004_better_auth.sql",
+        "0005_latency_breakdown.sql",
+    ]
+    assert partial_conn.tx_count == 4
+    assert partial_conn.commits == 4
     assert partial_conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
+        "0005_latency_breakdown.sql",
     }
 
 

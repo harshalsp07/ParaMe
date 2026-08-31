@@ -7,6 +7,7 @@ export interface CaptionsProps {
   text: string;
   speaker?: 'twin' | 'visitor' | null;
   streaming?: boolean;
+  interim?: boolean;
   className?: string;
 }
 
@@ -14,9 +15,19 @@ export function Captions({
   text,
   speaker = 'twin',
   streaming = false,
+  interim = false,
   className,
 }: CaptionsProps) {
   const trimmed = text.trim();
+  const bodyRef = React.useRef<HTMLParagraphElement | null>(null);
+
+  React.useEffect(() => {
+    const el = bodyRef.current;
+    if (el && typeof el.scrollHeight === 'number') {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [trimmed]);
+
   if (!trimmed) {
     return null;
   }
@@ -40,9 +51,15 @@ export function Captions({
         >
           {speaker === 'visitor' ? 'YOU' : 'TWIN'}
         </span>
-        <p className="line-clamp-3 text-[14px] leading-relaxed text-ink-primary">
+        <p
+          ref={bodyRef}
+          className={cn(
+            'max-h-[28vh] overflow-y-auto whitespace-pre-wrap break-words pr-1 text-[14px] leading-relaxed transition-colors duration-150',
+            interim ? 'text-ink-secondary' : 'text-ink-primary'
+          )}
+        >
           {trimmed}
-          {streaming && (
+          {(streaming || interim) && (
             <span
               aria-hidden="true"
               className="ml-1 inline-block h-3.5 w-[2px] align-middle bg-signal"

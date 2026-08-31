@@ -85,8 +85,10 @@ class InternalLatencyRequest(BaseModel):
     tier: str | None = None
     e2e_ms: float | None = None
     stt_ms: float | None = None
+    rag_ms: float | None = None
     llm_ttft_ms: float | None = None
     tts_ttfb_ms: float | None = None
+    stt_provider: str | None = None
 
 
 @router.post("/brain/stream", dependencies=[Depends(require_internal_secret)])
@@ -222,16 +224,20 @@ async def internal_record_latency(
                 tier,
                 e2e_ms,
                 stt_ms,
+                rag_ms,
                 llm_ttft_ms,
-                tts_ttfb_ms
+                tts_ttfb_ms,
+                stt_provider
             )
             VALUES (
                 :persona_id,
                 :tier,
                 :e2e_ms,
                 :stt_ms,
+                :rag_ms,
                 :llm_ttft_ms,
-                :tts_ttfb_ms
+                :tts_ttfb_ms,
+                :stt_provider
             )
             RETURNING id
             """
@@ -241,12 +247,25 @@ async def internal_record_latency(
             "tier": req.tier,
             "e2e_ms": req.e2e_ms,
             "stt_ms": req.stt_ms,
+            "rag_ms": req.rag_ms,
             "llm_ttft_ms": req.llm_ttft_ms,
             "tts_ttfb_ms": req.tts_ttfb_ms,
+            "stt_provider": req.stt_provider,
         },
     )
     row = result.fetchone()
     await db.commit()
+    logger.info(
+        "latency persona=%s tier=%s stt_provider=%s e2e_ms=%s stt_ms=%s rag_ms=%s llm_ttft_ms=%s tts_ttfb_ms=%s",
+        req.persona_id,
+        req.tier,
+        req.stt_provider,
+        req.e2e_ms,
+        req.stt_ms,
+        req.rag_ms,
+        req.llm_ttft_ms,
+        req.tts_ttfb_ms,
+    )
     public_cache.invalidate_where(
         lambda k: isinstance(k, tuple) and len(k) >= 1 and k[0] == "metrics_public"
     )

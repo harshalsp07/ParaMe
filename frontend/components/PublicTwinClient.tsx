@@ -173,6 +173,12 @@ export default function PublicTwinClient({
   // Captions
   const [captionText, setCaptionText] = React.useState('');
   const [captionSpeaker, setCaptionSpeaker] = React.useState<'twin' | 'visitor' | null>('twin');
+  const [captionInterim, setCaptionInterim] = React.useState(false);
+  const captionSegmentsRef = React.useRef<Map<string, { text: string; start: number; final: boolean }>>(
+    new Map()
+  );
+  const captionSpeakerRef = React.useRef<'twin' | 'visitor' | null>('twin');
+  const captionStreamSeqRef = React.useRef(0);
 
   // Song playback
   const [isSinging, setIsSinging] = React.useState(false);
@@ -435,6 +441,8 @@ export default function PublicTwinClient({
   const disconnectRoom = React.useCallback(async () => {
     callEpochRef.current += 1;
     activeRemoteTrackIdRef.current = null;
+    captionSegmentsRef.current.clear();
+    captionStreamSeqRef.current += 1;
     const existing = roomRef.current;
     roomRef.current = null;
     voiceBusRef.current?.detachRemoteTrack();
@@ -453,6 +461,7 @@ export default function PublicTwinClient({
     if (mountedRef.current) {
       setCallState('idle');
       setMuted(false);
+      setCaptionInterim(false);
     }
   }, []);
 
@@ -623,10 +632,35 @@ export default function PublicTwinClient({
           if (!mountedRef.current || epoch !== callEpochRef.current) {
             return;
           }
-          const latest = segments[segments.length - 1];
-          if (latest?.text) {
-            setCaptionSpeaker(participant?.isLocal ? 'visitor' : 'twin');
-            setCaptionText(latest.text);
+          if (!Array.isArray(segments) || segments.length === 0) {
+            return;
+          }
+          const speaker: 'twin' | 'visitor' = participant?.isLocal ? 'visitor' : 'twin';
+          const segMap = captionSegmentsRef.current;
+          if (captionSpeakerRef.current !== speaker) {
+            segMap.clear();
+            captionSpeakerRef.current = speaker;
+          }
+          segments.forEach((seg, idx) => {
+            if (!seg) {
+              return;
+            }
+            const key = seg.id || `${speaker}-${idx}-${seg.startTime ?? Date.now()}`;
+            segMap.set(key, {
+              text: seg.text ?? '',
+              start: typeof seg.startTime === 'number' ? seg.startTime : idx,
+              final: Boolean(seg.final),
+            });
+          });
+          const ordered = Array.from(segMap.values()).sort((a, b) => a.start - b.start);
+          const combined = ordered
+            .map((seg) => seg.text.trim())
+            .filter(Boolean)
+            .join(' ');
+          if (combined) {
+            setCaptionSpeaker(speaker);
+            setCaptionText(combined);
+            setCaptionInterim(ordered.some((seg) => !seg.final));
           }
         }
       );
@@ -645,12 +679,43 @@ export default function PublicTwinClient({
       if (typeof room.registerTextStreamHandler === 'function') {
         try {
           room.registerTextStreamHandler('lk.transcription', async (reader, participantInfo) => {
+            const isVisitor = participantInfo.identity.startsWith('visitor_');
+            const speaker: 'twin' | 'visitor' = isVisitor ? 'visitor' : 'twin';
+            const streamSeq = ++captionStreamSeqRef.current;
+            if (captionSpeakerRef.current !== speaker) {
+              captionSegmentsRef.current.clear();
+              captionSpeakerRef.current = speaker;
+            }
+            let acc = '';
             try {
-              const fullText = await reader.readAll();
-              if (mountedRef.current && epoch === callEpochRef.current && fullText.trim()) {
-                const isVisitor = participantInfo.identity.startsWith('visitor_');
-                setCaptionSpeaker(isVisitor ? 'visitor' : 'twin');
-                setCaptionText(fullText.trim());
+              for await (const chunk of reader) {
+                if (
+                  !mountedRef.current ||
+                  epoch !== callEpochRef.current ||
+                  streamSeq !== captionStreamSeqRef.current
+                ) {
+                  break;
+                }
+                const text = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+                if (!text) {
+                  continue;
+                }
+                acc += text;
+                const trimmed = acc.trim();
+                if (trimmed) {
+                  setCaptionSpeaker(speaker);
+                  setCaptionText(trimmed);
+                  setCaptionInterim(true);
+                }
+              }
+              if (
+                mountedRef.current &&
+                epoch === callEpochRef.current &&
+                streamSeq === captionStreamSeqRef.current &&
+                acc.trim()
+              ) {
+                setCaptionText(acc.trim());
+                setCaptionInterim(false);
               }
             } catch {
               // Ignore closed stream errors.
@@ -749,6 +814,10 @@ export default function PublicTwinClient({
       setChatInput('');
       setCaptionSpeaker('visitor');
       setCaptionText(clean);
+      setCaptionInterim(false);
+      captionSegmentsRef.current.clear();
+      captionSpeakerRef.current = 'visitor';
+      captionStreamSeqRef.current += 1;
       setMessages((prev) => [
         ...prev,
         { id: userMsgId, sender: 'user', text: clean },
@@ -796,6 +865,8 @@ export default function PublicTwinClient({
               streamedReply += ev.t;
               setCaptionSpeaker('twin');
               setCaptionText(streamedReply);
+              setCaptionInterim(false);
+              captionSpeakerRef.current = 'twin';
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === twinMsgId ? { ...m, text: streamedReply } : m
@@ -843,6 +914,7 @@ export default function PublicTwinClient({
           sseAbortRef.current = null;
         }
         setIsStreaming(false);
+        setCaptionInterim(false);
         setMessages((prev) =>
           prev.map((m) =>
             m.id === twinMsgId
@@ -1111,7 +1183,8 @@ export default function PublicTwinClient({
             <Captions
               text={captionText}
               speaker={captionSpeaker}
-              streaming={isStreaming}
+              streaming={isStreaming || captionInterim}
+              interim={captionInterim}
               className="pointer-events-auto max-w-2xl"
             />
           )}

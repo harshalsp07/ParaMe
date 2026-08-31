@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
+import re
 import uuid
 from typing import Any
 
@@ -27,7 +29,13 @@ from livekit.agents import (
     inference,
     llm,
 )
+from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import groq, silero
+
+try:  # Optional dependency: keep Groq fallback working when Deepgram isn't installed.
+    from livekit.plugins import deepgram
+except Exception:  # pragma: no cover - exercised when plugin is absent
+    deepgram = None
 
 from agent.twin_llm import TwinBrainLLM
 from agent.twin_tools import TwinToolContext, build_twin_tools
@@ -45,7 +53,22 @@ LIVEKIT_AGENT_NAME = os.environ.get("LIVEKIT_AGENT_NAME", "parame-twin").strip()
 
 DEFAULT_PERSONA_PROMPT = (
     "You are a conversational AI digital twin. "
-    "Speak in concise, natural sentences (1-2 sentences at a time) in first person."
+    "Speak naturally in first person with adaptive length: keep simple greetings and "
+    "small talk concise, and give fuller clear explanations when the user asks a "
+    "detailed question."
+)
+
+DEFAULT_STT_LANGUAGE = "en"
+_KEYTERM_RE = re.compile(r"\b[A-Z][A-Za-z0-9&.'-]{2,}\b")
+_STOPWORDS = frozenset(
+    {
+        "The", "This", "That", "These", "Those", "And", "But", "For", "With",
+        "You", "Your", "They", "Their", "His", "Her", "Its", "Our", "Are", "Was",
+        "Were", "Have", "Has", "Had", "Not", "From", "Into", "About", "When",
+        "Where", "What", "Which", "Who", "How", "Why", "Can", "Could", "Would",
+        "Should", "Will", "Just", "Also", "More", "Most", "Some", "Any", "All",
+        "One", "Two", "Three", "New", "Now", "Then", "Than", "Very", "Like",
+    }
 )
 
 
@@ -81,20 +104,23 @@ def parse_dispatch_metadata(
     return text.lower(), default_session_id
 
 
+def _has_livekit_cloud_creds() -> bool:
+    return bool(
+        (
+            os.environ.get("LIVEKIT_INFERENCE_API_KEY", "").strip()
+            or os.environ.get("LIVEKIT_API_KEY", "").strip()
+        )
+        and (
+            os.environ.get("LIVEKIT_INFERENCE_API_SECRET", "").strip()
+            or os.environ.get("LIVEKIT_API_SECRET", "").strip()
+        )
+    )
+
+
 def build_turn_handling(livekit_mode: str) -> dict[str, Any]:
     """Use cloud-only TurnDetector v1 in LiveKit Cloud; VAD endpointing otherwise."""
     if livekit_mode.strip().lower() == "cloud":
-        has_creds = bool(
-            (
-                os.environ.get("LIVEKIT_INFERENCE_API_KEY", "").strip()
-                or os.environ.get("LIVEKIT_API_KEY", "").strip()
-            )
-            and (
-                os.environ.get("LIVEKIT_INFERENCE_API_SECRET", "").strip()
-                or os.environ.get("LIVEKIT_API_SECRET", "").strip()
-            )
-        )
-        if has_creds:
+        if _has_livekit_cloud_creds():
             return {
                 "turn_detection": inference.TurnDetector(
                     version="v1",
@@ -106,6 +132,140 @@ def build_turn_handling(livekit_mode: str) -> dict[str, Any]:
             "falling back to VAD endpointing to avoid loading the ~450 MB local model."
         )
     return {"turn_detection": "vad", "min_endpointing_delay": 0.55}
+
+
+def extract_persona_keyterms(
+    persona: dict[str, Any] | None,
+    display_name: str,
+    *,
+    limit: int = 10,
+) -> list[str]:
+    """Extract a concise proper-noun vocabulary list (never prose) for STT bias."""
+    data = persona if isinstance(persona, dict) else {}
+    candidates: list[str] = []
+    raw_display = str(display_name or "").strip()
+    if raw_display:
+        candidates.append(raw_display)
+        for part in raw_display.split():
+            if len(part) >= 3:
+                candidates.append(part)
+    handle = str(data.get("handle") or data.get("persona_handle") or "").strip()
+    if handle:
+        candidates.append(handle.replace("-", " ").replace("_", " "))
+    bio = str(data.get("bio") or "")
+    for match in _KEYTERM_RE.findall(bio):
+        word = match.strip(".'-")
+        if len(word) >= 3 and word not in _STOPWORDS:
+            candidates.append(word)
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for term in candidates:
+        clean = " ".join(term.split())[:64].strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(clean)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _normalize_groq_language(language: str) -> tuple[str, bool]:
+    clean = (language or DEFAULT_STT_LANGUAGE).strip()
+    if clean.lower() == "multi":
+        return "en", True
+    # Groq Whisper expects ISO-639-1 codes such as "en" or "hi".
+    base = clean.split("-")[0].lower() or "en"
+    return base, False
+
+
+def resolve_stt_provider(persona: dict[str, Any] | None = None) -> str:
+    """Resolve the active STT provider: 'deepgram' or 'groq'."""
+    data = persona if isinstance(persona, dict) else {}
+    voice_cfg = data.get("voice_config") if isinstance(data.get("voice_config"), dict) else {}
+    requested = str(
+        voice_cfg.get("stt_provider") or os.environ.get("STT_PROVIDER", "auto")
+    ).strip().lower() or "auto"
+    has_key = bool(os.environ.get("DEEPGRAM_API_KEY", "").strip())
+
+    if requested in ("deepgram", "auto"):
+        if deepgram is not None and has_key:
+            return "deepgram"
+        if requested == "deepgram":
+            reason = "plugin not installed" if deepgram is None else "DEEPGRAM_API_KEY missing"
+            logger.warning("STT_PROVIDER=deepgram but %s; falling back to Groq Whisper.", reason)
+        return "groq"
+    return "groq"
+
+
+def _resolve_stt_language(persona: dict[str, Any] | None) -> str:
+    data = persona if isinstance(persona, dict) else {}
+    voice_cfg = data.get("voice_config") if isinstance(data.get("voice_config"), dict) else {}
+    return str(
+        voice_cfg.get("stt_language")
+        or os.environ.get("STT_LANGUAGE", DEFAULT_STT_LANGUAGE)
+        or DEFAULT_STT_LANGUAGE
+    ).strip()
+
+
+def build_stt(persona: dict[str, Any] | None, display_name: str) -> Any:
+    """Build streaming Deepgram Nova-3 STT when available, else hardened Groq Whisper."""
+    provider = resolve_stt_provider(persona)
+    language = _resolve_stt_language(persona)
+    keyterms = extract_persona_keyterms(persona, display_name)
+
+    if provider == "deepgram" and deepgram is not None:
+        dg_kwargs: dict[str, Any] = {
+            "model": "nova-3",
+            "language": language,
+            "interim_results": True,
+            "smart_format": True,
+            "punctuate": True,
+            "no_delay": True,
+            "endpointing_ms": 250,
+        }
+        try:
+            params = inspect.signature(deepgram.STT).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if keyterms:
+            if not params or has_var_kw or "keyterm" in params:
+                dg_kwargs["keyterm"] = keyterms
+            elif "keywords" in params:
+                dg_kwargs["keywords"] = [(term, 1.0) for term in keyterms]
+        # Older plugin releases may not accept every tuning kwarg; drop unsupported ones cleanly.
+        if params and not has_var_kw:
+            dg_kwargs = {k: v for k, v in dg_kwargs.items() if k in params}
+        try:
+            stt_obj = deepgram.STT(**dg_kwargs)
+            _set_provider_tag(stt_obj, "deepgram")
+            return stt_obj
+        except Exception as exc:
+            logger.warning("Deepgram STT init failed (%s); falling back to Groq Whisper.", type(exc).__name__)
+
+    groq_lang, detect_language = _normalize_groq_language(language)
+    vocab_prompt = f"Vocabulary: {', '.join(keyterms)}" if keyterms else ""
+    groq_kwargs: dict[str, Any] = {
+        "model": "whisper-large-v3-turbo",
+        "language": groq_lang,
+        "detect_language": detect_language,
+    }
+    groq_kwargs["prompt"] = vocab_prompt if vocab_prompt else NOT_GIVEN
+    stt_obj = groq.STT(**groq_kwargs)
+    _set_provider_tag(stt_obj, "groq")
+    return stt_obj
+
+
+def _set_provider_tag(stt_obj: Any, provider: str) -> None:
+    try:
+        stt_obj._parame_provider = provider
+    except (AttributeError, TypeError):
+        pass
 
 
 async def fetch_persona_from_backend(handle: str, *, client: httpx.AsyncClient | None = None) -> dict[str, Any]:
@@ -175,30 +335,36 @@ async def report_latency(
     tier: str | None,
     e2e_ms: float | None = None,
     stt_ms: float | None = None,
+    rag_ms: float | None = None,
     llm_ttft_ms: float | None = None,
     tts_ttfb_ms: float | None = None,
+    stt_provider: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> bool:
     """Post per-turn latency metrics to POST /internal/latency."""
     if not internal_secret.strip() or not _is_uuid(persona_id):
         return False
-    if all(v is None for v in (e2e_ms, stt_ms, llm_ttft_ms, tts_ttfb_ms)):
+    if all(v is None for v in (e2e_ms, stt_ms, rag_ms, llm_ttft_ms, tts_ttfb_ms)):
         return False
 
     owns = client is None
     http_client = client or httpx.AsyncClient(timeout=8.0)
+    payload: dict[str, Any] = {
+        "persona_id": str(persona_id),
+        "tier": tier,
+        "e2e_ms": e2e_ms,
+        "stt_ms": stt_ms,
+        "rag_ms": rag_ms,
+        "llm_ttft_ms": llm_ttft_ms,
+        "tts_ttfb_ms": tts_ttfb_ms,
+    }
+    if stt_provider:
+        payload["stt_provider"] = stt_provider
     try:
         resp = await http_client.post(
             f"{api_base_url.strip().rstrip('/')}/internal/latency",
             headers={"X-Internal-Secret": internal_secret.strip()},
-            json={
-                "persona_id": str(persona_id),
-                "tier": tier,
-                "e2e_ms": e2e_ms,
-                "stt_ms": stt_ms,
-                "llm_ttft_ms": llm_ttft_ms,
-                "tts_ttfb_ms": tts_ttfb_ms,
-            },
+            json=payload,
         )
         return resp.status_code == 200
     except Exception as exc:
@@ -238,15 +404,30 @@ def merge_turn_timings(
     return e2e_ms, stt_ms, llm_ttft_ms, tts_ttfb_ms
 
 
+def _should_use_cloud_turn_detector() -> bool:
+    raw = os.environ.get("USE_CLOUD_TURN_DETECTOR", "auto").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    # auto: only enable when LiveKit Cloud mode + inference credentials are present.
+    return LIVEKIT_MODE == "cloud" and _has_livekit_cloud_creds()
+
+
+def _vad_kwargs() -> dict[str, float]:
+    use_turn_detector = _should_use_cloud_turn_detector()
+    return {
+        "min_speech_duration": 0.06,
+        "min_silence_duration": 0.32 if use_turn_detector else 0.42,
+        "prefix_padding_duration": 0.35,
+        "activation_threshold": 0.52,
+        "deactivation_threshold": 0.35,
+    }
+
+
 def prewarm(proc: JobProcess) -> None:
     """Load Silero VAD once inside the single worker process with crisp turn-taking thresholds."""
-    proc.userdata["vad"] = silero.VAD.load(
-        min_speech_duration=0.08,
-        min_silence_duration=0.38,
-        prefix_padding_duration=0.35,
-        activation_threshold=0.58,
-        deactivation_threshold=0.38,
-    )
+    proc.userdata["vad"] = silero.VAD.load(**_vad_kwargs())
 
 
 async def entrypoint(ctx: JobContext) -> None:
@@ -258,173 +439,210 @@ async def entrypoint(ctx: JobContext) -> None:
         default_session_id=ctx.room.name,
     )
 
-    persona = await fetch_persona_from_backend(persona_handle)
-    persona_id = str(persona.get("id") or "")
-    display_name = str(persona.get("display_name") or persona_handle.capitalize())
-    instructions = str(persona.get("system_prompt") or DEFAULT_PERSONA_PROMPT)
-    voice_cfg = persona.get("voice_config") if isinstance(persona.get("voice_config"), dict) else {}
-    voice = str(voice_cfg.get("voice") or DEFAULT_EDGE_VOICE)
-
-    vad = ctx.proc.userdata.get("vad") or silero.VAD.load(
-        min_speech_duration=0.08,
-        min_silence_duration=0.38,
-        prefix_padding_duration=0.35,
-        activation_threshold=0.58,
-        deactivation_threshold=0.38,
+    http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=3.0, read=20.0, write=5.0, pool=3.0),
+        limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
     )
-    memory_cache: dict[str, dict[str, Any]] = {}
-    last_timings: dict[str, float | None] = {"llm_ttft_ms": None, "tts_ttfb_ms": None}
+    client_closed = False
 
-    def _on_brain_timings(timings: dict[str, float]) -> None:
-        ttft = extract_brain_ttft_ms(timings)
-        if ttft is not None:
-            last_timings["llm_ttft_ms"] = ttft
-
-    def _on_tts_ttfb(ttfb_ms: float) -> None:
-        last_timings["tts_ttfb_ms"] = round(ttfb_ms, 2)
-
-    brain_llm = TwinBrainLLM(
-        api_base_url=BACKEND_API_URL,
-        internal_secret=INTERNAL_API_SECRET,
-        persona_handle=persona_handle,
-        session_id=session_id,
-        room=ctx.room,
-        memory_cache=memory_cache,
-        on_timings=_on_brain_timings,
-    )
-    twin_tts = TwinTTS(
-        api_base_url=BACKEND_API_URL,
-        persona_handle=persona_handle,
-        voice=voice,
-        on_ttfb=_on_tts_ttfb,
-    )
-    # Fetch initial voice tier hint once; TwinTTS confirms and locks the real X-TTS-Tier on turn 1.
-    await twin_tts.resolve_tier()
-
-    # Use deterministic low-latency VAD endpointing so replies start briskly after speech ends.
-    use_cloud_turn_detector = os.environ.get("USE_CLOUD_TURN_DETECTOR", "0").strip() == "1"
-    turn_kwargs = build_turn_handling(LIVEKIT_MODE) if use_cloud_turn_detector else {"turn_detection": "vad"}
-    bio_hint = str(persona.get("bio") or "").strip()[:140]
-    stt_prompt = (
-        f"Natural spoken English conversation with {display_name}'s AI digital twin."
-        + (f" Context: {bio_hint}" if bio_hint else "")
-    )
-    session = AgentSession(
-        vad=vad,
-        stt=groq.STT(
-            model="whisper-large-v3-turbo",
-            language="en",
-            detect_language=False,
-            prompt=stt_prompt,
-        ),
-        llm=brain_llm,
-        tts=twin_tts,
-        preemptive_generation=True,
-        min_endpointing_delay=0.35,
-        max_endpointing_delay=1.1,
-        allow_interruptions=True,
-        min_interruption_duration=0.25,
-        min_interruption_words=1,
-        false_interruption_timeout=0.9,
-        resume_false_interruption=True,
-        aec_warmup_duration=0.4,
-        **turn_kwargs,
-    )
-
-    async def _play_filler(filler_name: str) -> None:
-        frames = twin_tts.load_filler(filler_name)
-        if not frames:
+    async def _close_http_client() -> None:
+        nonlocal client_closed
+        if client_closed:
             return
+        client_closed = True
+        try:
+            await http_client.aclose()
+        except Exception:
+            logger.debug("Failed to close shared agent HTTP client", exc_info=True)
 
-        async def _frame_iter():
-            for frame in frames:
-                yield frame
+    ctx.add_shutdown_callback(_close_http_client)
 
-        await session.say("", audio=_frame_iter(), allow_interruptions=True, add_to_chat_ctx=False)
+    try:
+        persona = await fetch_persona_from_backend(persona_handle, client=http_client)
+        persona_id = str(persona.get("id") or "")
+        display_name = str(persona.get("display_name") or persona_handle.capitalize())
+        instructions = str(persona.get("system_prompt") or DEFAULT_PERSONA_PROMPT)
+        voice_cfg = persona.get("voice_config") if isinstance(persona.get("voice_config"), dict) else {}
+        voice = str(voice_cfg.get("voice") or DEFAULT_EDGE_VOICE)
 
-    async def _announce(message: str) -> None:
-        await session.say(message, allow_interruptions=True, add_to_chat_ctx=True)
+        vad = ctx.proc.userdata.get("vad") or silero.VAD.load(**_vad_kwargs())
+        memory_cache: dict[str, dict[str, Any]] = {}
+        last_timings: dict[str, float | None] = {
+            "rag_ms": None,
+            "llm_ttft_ms": None,
+            "tts_ttfb_ms": None,
+        }
 
-    tool_ctx = TwinToolContext(
-        api_base_url=BACKEND_API_URL,
-        persona_handle=persona_handle,
-        persona_id=persona_id,
-        session_id=session_id,
-        internal_secret=INTERNAL_API_SECRET,
-        memory_cache=memory_cache,
-        room=ctx.room,
-        play_filler=_play_filler,
-        announce_fn=_announce,
-    )
-    tools = build_twin_tools(tool_ctx)
-    agent = Agent(instructions=instructions, tools=tools)
+        def _on_brain_timings(timings: dict[str, float]) -> None:
+            ttft = extract_brain_ttft_ms(timings)
+            if ttft is not None:
+                last_timings["llm_ttft_ms"] = ttft
+            rag_val = timings.get("rag_ms")
+            if isinstance(rag_val, (int, float)) and not isinstance(rag_val, bool):
+                last_timings["rag_ms"] = round(float(rag_val), 2)
 
-    pending_tasks: set[asyncio.Task[Any]] = set()
+        def _on_tts_ttfb(ttfb_ms: float) -> None:
+            last_timings["tts_ttfb_ms"] = round(ttfb_ms, 2)
 
-    def _spawn(coro: Any) -> None:
-        task = asyncio.create_task(coro)
-        pending_tasks.add(task)
-        task.add_done_callback(pending_tasks.discard)
+        brain_llm = TwinBrainLLM(
+            api_base_url=BACKEND_API_URL,
+            internal_secret=INTERNAL_API_SECRET,
+            persona_handle=persona_handle,
+            session_id=session_id,
+            room=ctx.room,
+            client=http_client,
+            memory_cache=memory_cache,
+            on_timings=_on_brain_timings,
+        )
+        twin_tts = TwinTTS(
+            api_base_url=BACKEND_API_URL,
+            persona_handle=persona_handle,
+            voice=voice,
+            client=http_client,
+            on_ttfb=_on_tts_ttfb,
+        )
+        # Fetch initial voice tier hint once; TwinTTS confirms and locks the real X-TTS-Tier on turn 1.
+        await twin_tts.resolve_tier()
 
-    @session.on("conversation_item_added")
-    def _on_conversation_item_added(event: Any) -> None:
-        item = getattr(event, "item", None)
-        if not isinstance(item, llm.ChatMessage):
-            return
-        text = (item.text_content or "").strip()
-        if not text:
-            return
-        if item.role == "user":
-            _spawn(
-                log_turn(
-                    BACKEND_API_URL,
-                    INTERNAL_API_SECRET,
-                    persona_id=persona_id,
-                    session_id=session_id,
-                    sender_type="user",
-                    message_text=text,
-                    channel="voice",
-                    is_audio=True,
+        stt = build_stt(persona, display_name)
+        stt_provider = str(getattr(stt, "_parame_provider", resolve_stt_provider(persona)))
+        is_streaming_stt = stt_provider == "deepgram"
+
+        cloud_turn_detector = _should_use_cloud_turn_detector()
+        turn_kwargs: dict[str, Any] = (
+            build_turn_handling(LIVEKIT_MODE) if cloud_turn_detector else {"turn_detection": "vad"}
+        )
+        min_endpointing = 0.25 if is_streaming_stt else 0.4
+        turn_kwargs["min_endpointing_delay"] = min_endpointing
+
+        session = AgentSession(
+            vad=vad,
+            stt=stt,
+            llm=brain_llm,
+            tts=twin_tts,
+            preemptive_generation=True,
+            max_endpointing_delay=1.2,
+            allow_interruptions=True,
+            min_interruption_words=2 if is_streaming_stt else 0,
+            min_interruption_duration=0.35 if is_streaming_stt else 0.45,
+            false_interruption_timeout=0.8,
+            resume_false_interruption=True,
+            aec_warmup_duration=0.4,
+            **turn_kwargs,
+        )
+        logger.info(
+            "Voice session started handle=%s stt_provider=%s streaming_stt=%s turn_detector=%s",
+            persona_handle,
+            stt_provider,
+            is_streaming_stt,
+            type(turn_kwargs.get("turn_detection")).__name__,
+        )
+
+        async def _play_filler(filler_name: str) -> None:
+            frames = twin_tts.load_filler(filler_name)
+            if not frames:
+                return
+
+            async def _frame_iter():
+                for frame in frames:
+                    yield frame
+
+            await session.say("", audio=_frame_iter(), allow_interruptions=True, add_to_chat_ctx=False)
+
+        async def _announce(message: str) -> None:
+            await session.say(message, allow_interruptions=True, add_to_chat_ctx=True)
+
+        tool_ctx = TwinToolContext(
+            api_base_url=BACKEND_API_URL,
+            persona_handle=persona_handle,
+            persona_id=persona_id,
+            session_id=session_id,
+            internal_secret=INTERNAL_API_SECRET,
+            memory_cache=memory_cache,
+            room=ctx.room,
+            http_client=http_client,
+            play_filler=_play_filler,
+            announce_fn=_announce,
+        )
+        tools = build_twin_tools(tool_ctx)
+        agent = Agent(instructions=instructions, tools=tools)
+
+        pending_tasks: set[asyncio.Task[Any]] = set()
+
+        def _spawn(coro: Any) -> None:
+            task = asyncio.create_task(coro)
+            pending_tasks.add(task)
+            task.add_done_callback(pending_tasks.discard)
+
+        @session.on("conversation_item_added")
+        def _on_conversation_item_added(event: Any) -> None:
+            item = getattr(event, "item", None)
+            if not isinstance(item, llm.ChatMessage):
+                return
+            text = (item.text_content or "").strip()
+            if not text:
+                return
+            if item.role == "user":
+                _spawn(
+                    log_turn(
+                        BACKEND_API_URL,
+                        INTERNAL_API_SECRET,
+                        persona_id=persona_id,
+                        session_id=session_id,
+                        sender_type="user",
+                        message_text=text,
+                        channel="voice",
+                        is_audio=True,
+                        client=http_client,
+                    )
                 )
-            )
-        elif item.role == "assistant":
-            _spawn(
-                log_turn(
-                    BACKEND_API_URL,
-                    INTERNAL_API_SECRET,
-                    persona_id=persona_id,
-                    session_id=session_id,
-                    sender_type="persona",
-                    message_text=text,
-                    channel="voice",
-                    is_audio=True,
+            elif item.role == "assistant":
+                _spawn(
+                    log_turn(
+                        BACKEND_API_URL,
+                        INTERNAL_API_SECRET,
+                        persona_id=persona_id,
+                        session_id=session_id,
+                        sender_type="persona",
+                        message_text=text,
+                        channel="voice",
+                        is_audio=True,
+                        client=http_client,
+                    )
                 )
-            )
-            e2e_ms, stt_ms, llm_ttft_ms, tts_ttfb_ms = merge_turn_timings(
-                item.metrics,
-                last_timings,
-            )
-            last_timings["llm_ttft_ms"] = None
-            last_timings["tts_ttfb_ms"] = None
-            _spawn(
-                report_latency(
-                    BACKEND_API_URL,
-                    INTERNAL_API_SECRET,
-                    persona_id=persona_id,
-                    tier=twin_tts.locked_tier,
-                    e2e_ms=e2e_ms,
-                    stt_ms=stt_ms,
-                    llm_ttft_ms=llm_ttft_ms,
-                    tts_ttfb_ms=tts_ttfb_ms,
+                e2e_ms, stt_ms, llm_ttft_ms, tts_ttfb_ms = merge_turn_timings(
+                    item.metrics,
+                    last_timings,
                 )
-            )
+                rag_ms = last_timings.get("rag_ms")
+                last_timings["rag_ms"] = None
+                last_timings["llm_ttft_ms"] = None
+                last_timings["tts_ttfb_ms"] = None
+                _spawn(
+                    report_latency(
+                        BACKEND_API_URL,
+                        INTERNAL_API_SECRET,
+                        persona_id=persona_id,
+                        tier=twin_tts.locked_tier,
+                        e2e_ms=e2e_ms,
+                        stt_ms=stt_ms,
+                        rag_ms=rag_ms,
+                        llm_ttft_ms=llm_ttft_ms,
+                        tts_ttfb_ms=tts_ttfb_ms,
+                        stt_provider=stt_provider,
+                        client=http_client,
+                    )
+                )
 
-    await session.start(agent=agent, room=ctx.room)
-    await session.say(
-        f"Hey there! I'm {display_name}'s digital twin. What would you like to talk about?",
-        allow_interruptions=True,
-        add_to_chat_ctx=True,
-    )
+        await session.start(agent=agent, room=ctx.room)
+        await session.say(
+            f"Hey there! I'm {display_name}'s digital twin. What would you like to talk about?",
+            allow_interruptions=True,
+            add_to_chat_ctx=True,
+        )
+    except BaseException:
+        await _close_http_client()
+        raise
 
 
 if __name__ == "__main__":

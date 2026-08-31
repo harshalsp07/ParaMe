@@ -762,3 +762,78 @@ async def test_twin_llm_warns_once_when_tools_passed(caplog):
 
     tool_warnings = [r for r in caplog.records if "does not yet forward tool calls" in r.message]
     assert len(tool_warnings) == 1
+
+
+
+
+@pytest.mark.asyncio
+async def test_build_stt_selects_deepgram_nova3_and_groq_fallback(monkeypatch):
+    import types
+
+    import agent.main as main_mod
+
+    captured: dict[str, Any] = {}
+
+    class _FakeDeepgram:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(main_mod, "deepgram", types.SimpleNamespace(STT=_FakeDeepgram))
+    monkeypatch.setenv("STT_PROVIDER", "auto")
+    monkeypatch.setenv("STT_LANGUAGE", "multi")
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test")
+    persona = {"handle": "harshal", "bio": "Harshal builds ParaMe in Mumbai."}
+    stt = main_mod.build_stt(persona, "Harshal")
+    assert getattr(stt, "_parame_provider") == "deepgram"
+    assert captured["model"] == "nova-3"
+    assert captured["language"] == "multi"
+    assert captured["interim_results"] is True
+    assert captured["smart_format"] is True
+    assert captured["no_delay"] is True
+    assert captured["endpointing_ms"] == 250
+    assert "Harshal" in captured["keyterm"]
+    assert any("ParaMe" == k for k in captured["keyterm"])
+
+    captured.clear()
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+
+    class _FakeGroq:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(main_mod, "groq", types.SimpleNamespace(STT=_FakeGroq))
+    groq_stt = main_mod.build_stt(persona, "Harshal")
+    assert getattr(groq_stt, "_parame_provider") == "groq"
+    assert captured["model"] == "whisper-large-v3-turbo"
+    assert captured["detect_language"] is True
+    assert captured["prompt"].startswith("Vocabulary:")
+    assert "Context:" not in captured["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_report_latency_includes_rag_and_stt_provider():
+    from agent.main import report_latency
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"status": "recorded", "id": 1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ok = await report_latency(
+            "http://backend:8000",
+            "secret",
+            persona_id=str(uuid.uuid4()),
+            tier="t3",
+            e2e_ms=900.0,
+            stt_ms=120.0,
+            rag_ms=42.0,
+            llm_ttft_ms=210.0,
+            tts_ttfb_ms=180.0,
+            stt_provider="deepgram",
+            client=client,
+        )
+    assert ok is True
+    assert captured[0]["rag_ms"] == 42.0
+    assert captured[0]["stt_provider"] == "deepgram"
