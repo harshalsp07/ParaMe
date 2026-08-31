@@ -950,4 +950,34 @@ describe('wasm-loader', () => {
     expect(HEADAUDIO_VISEME_TO_OCULUS_INDEX.viseme_U).toBe(VISEME_NAMES.indexOf('ou'));
     expect(HEADAUDIO_VISEME_TO_OCULUS_INDEX.viseme_aa).toBe(VISEME_NAMES.indexOf('aa'));
   });
+
+  it('skips HeadAudio worklet when enableWorkletLipSync is false', async () => {
+    const loadHeadAudio = jest.fn();
+    const fakeCtx = {
+      state: 'running',
+      currentTime: 0,
+      resume: jest.fn(async () => undefined),
+      createDelay: jest.fn(() => ({
+        delayTime: { value: 0 },
+        connect: jest.fn(),
+        disconnect: jest.fn(),
+      })),
+      createAnalyser: jest.fn(() => ({
+        fftSize: 256,
+        connect: jest.fn(),
+        disconnect: jest.fn(),
+        getFloatTimeDomainData: jest.fn(),
+      })),
+      audioWorklet: { addModule: jest.fn(async () => undefined) },
+      destination: {},
+    };
+    const bus = new VoiceBus({
+      createAudioContext: () => fakeCtx as unknown as AudioContext,
+      loadHeadAudio,
+      enableWorkletLipSync: false,
+    });
+    await bus.unlock();
+    expect(fakeCtx.audioWorklet.addModule).not.toHaveBeenCalled();
+    expect(loadHeadAudio).not.toHaveBeenCalled();
+  });
 });

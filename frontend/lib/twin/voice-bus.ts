@@ -69,6 +69,8 @@ export interface VoiceBusOptions {
   workletUrl?: string;
   modelUrl?: string;
   speakerDelaySeconds?: number;
+  enableWorkletLipSync?: boolean;
+  onRemoteAudioBlocked?: (err: unknown) => void;
 }
 
 interface QueuedSentence {
@@ -125,6 +127,8 @@ export class VoiceBus {
   private readonly workletUrl: string;
   private readonly modelUrl: string;
   private readonly speakerDelaySeconds: number;
+  private readonly enableWorkletLipSync: boolean;
+  private readonly onRemoteAudioBlocked?: (err: unknown) => void;
 
   private audioCtx: AudioContext | null = null;
   private delayNode: DelayNode | null = null;
@@ -136,6 +140,7 @@ export class VoiceBus {
   private readonly headAudioVisemes = new Float32Array(VISEME_COUNT);
   private readonly headAudioConsumers = new Set<'sentence' | 'remote' | 'song'>();
   private readonly visemeScratch = new Float32Array(VISEME_COUNT);
+  private readonly zeroVisemes = new Float32Array(VISEME_COUNT);
   private readonly arkitScratch = new Float32Array(ARKIT_COUNT);
 
   private readonly frameListeners = new Set<(frame: LipSyncFrame) => void>();
@@ -151,9 +156,11 @@ export class VoiceBus {
   private sentenceLoopRunning = false;
   private activeSentence: QueuedSentence | null = null;
   private activeSentenceSource: AudioBufferSourceNode | null = null;
+  private activeSentenceGain: GainNode | null = null;
   private activeSentenceTimeline: TwinExpressionTimeline | null = null;
   private activeSentenceStartMs = 0;
   private activeSentenceUsesHeadAudio = false;
+  private nextSentenceStartTime = 0;
   private interruptEpoch = 0;
 
   // Remote WebRTC track state
@@ -176,6 +183,8 @@ export class VoiceBus {
     this.workletUrl = options.workletUrl ?? HEADWORKLET_URL;
     this.modelUrl = options.modelUrl ?? HEADAUDIO_MODEL_URL;
     this.speakerDelaySeconds = options.speakerDelaySeconds ?? SPEAKER_DELAY_SECONDS;
+    this.enableWorkletLipSync = options.enableWorkletLipSync ?? true;
+    this.onRemoteAudioBlocked = options.onRemoteAudioBlocked;
   }
 
   /**
@@ -207,26 +216,30 @@ export class VoiceBus {
           delayNode.connect(analyser);
         }
 
-        try {
-          await ctx.audioWorklet.addModule(this.workletUrl);
-          const HeadAudioCtor = await this.loadHeadAudio();
-          const headAudio = new HeadAudioCtor(ctx);
-          headAudio.onvalue = (key: string, value: number) => {
-            if (this.headAudioConsumers.size === 0) {
-              return;
-            }
-            const idx = HEADAUDIO_VISEME_TO_OCULUS_INDEX[key];
-            if (idx !== undefined) {
-              this.headAudioVisemes[idx] = clampUnit(value);
-            }
-          };
-          await headAudio.loadModel(this.modelUrl);
-          this.headAudio = headAudio;
-        } catch (err) {
-          console.warn(
-            'VoiceBus: HeadAudio unavailable; continuing with Web Audio playback',
-            err
-          );
+        if (this.enableWorkletLipSync) {
+          try {
+            await ctx.audioWorklet.addModule(this.workletUrl);
+            const HeadAudioCtor = await this.loadHeadAudio();
+            const headAudio = new HeadAudioCtor(ctx);
+            headAudio.onvalue = (key: string, value: number) => {
+              if (this.headAudioConsumers.size === 0) {
+                return;
+              }
+              const idx = HEADAUDIO_VISEME_TO_OCULUS_INDEX[key];
+              if (idx !== undefined) {
+                this.headAudioVisemes[idx] = clampUnit(value);
+              }
+            };
+            await headAudio.loadModel(this.modelUrl);
+            this.headAudio = headAudio;
+          } catch (err) {
+            console.warn(
+              'VoiceBus: HeadAudio unavailable; continuing with Web Audio playback',
+              err
+            );
+            this.headAudio = null;
+          }
+        } else {
           this.headAudio = null;
         }
       })();
@@ -287,6 +300,17 @@ export class VoiceBus {
       this.activeSentenceSource.disconnect();
       this.activeSentenceSource = null;
     }
+
+    if (this.activeSentenceGain) {
+      try {
+        this.activeSentenceGain.disconnect();
+      } catch {
+        // GainNode may already be disconnected.
+      }
+      this.activeSentenceGain = null;
+    }
+
+    this.nextSentenceStartTime = 0;
 
     if (this.activeSentenceUsesHeadAudio) {
       this.releaseHeadAudio('sentence');
@@ -374,7 +398,9 @@ export class VoiceBus {
     if (audioEl && typeof audioEl.play === 'function') {
       const playRes = audioEl.play();
       if (playRes && typeof playRes.catch === 'function') {
-        playRes.catch(() => undefined);
+        playRes.catch((err) => {
+          this.onRemoteAudioBlocked?.(err);
+        });
       }
     }
 
@@ -723,6 +749,7 @@ export class VoiceBus {
       }
     } finally {
       this.sentenceLoopRunning = false;
+      this.nextSentenceStartTime = 0;
       this.refreshPlaybackState();
     }
   }
@@ -758,16 +785,19 @@ export class VoiceBus {
     await new Promise<void>((resolve) => {
       const source = ctx.createBufferSource();
       source.buffer = decoded;
+      const nowCtx = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+      const startAt = Math.max(nowCtx, this.nextSentenceStartTime);
+      const dur = Number.isFinite(decoded.duration) && decoded.duration > 0 ? decoded.duration : 0;
+      this.nextSentenceStartTime = dur > 0 ? startAt + dur : 0;
+
       let envGain: GainNode | null = null;
       if (typeof ctx.createGain === 'function') {
         envGain = ctx.createGain();
-        const t0 = ctx.currentTime;
-        const dur = Number.isFinite(decoded.duration) ? decoded.duration : 0;
-        envGain.gain.setValueAtTime(0.0001, t0);
-        envGain.gain.linearRampToValueAtTime(1.0, t0 + Math.min(0.008, dur * 0.25));
+        envGain.gain.setValueAtTime(0.0001, startAt);
+        envGain.gain.linearRampToValueAtTime(1.0, startAt + Math.min(0.006, dur * 0.25));
         if (dur > 0.04) {
-          envGain.gain.setValueAtTime(1.0, t0 + dur - 0.012);
-          envGain.gain.linearRampToValueAtTime(0.0001, t0 + dur);
+          envGain.gain.setValueAtTime(1.0, startAt + dur - 0.01);
+          envGain.gain.linearRampToValueAtTime(0.0001, startAt + dur);
         }
         source.connect(envGain);
         envGain.connect(delayNode);
@@ -784,6 +814,7 @@ export class VoiceBus {
       }
 
       this.activeSentenceSource = source;
+      this.activeSentenceGain = envGain;
       this.activeSentenceStartMs = this.nowMs();
       this.refreshPlaybackState();
 
@@ -792,6 +823,16 @@ export class VoiceBus {
           source.onended = null;
           source.disconnect();
           this.activeSentenceSource = null;
+        }
+        if (envGain) {
+          try {
+            envGain.disconnect();
+          } catch {
+            // GainNode may already be disconnected.
+          }
+          if (this.activeSentenceGain === envGain) {
+            this.activeSentenceGain = null;
+          }
         }
         if (this.activeSentenceUsesHeadAudio) {
           this.releaseHeadAudio('sentence');
@@ -812,7 +853,7 @@ export class VoiceBus {
       };
 
       source.onended = finish;
-      source.start(0);
+      source.start(startAt);
     });
   }
 
@@ -940,8 +981,8 @@ export class VoiceBus {
       const frame: LipSyncFrame = {
         tMs: songMs,
         source: 'arkit',
-        visemes: new Float32Array(VISEME_COUNT),
-        arkit: new Float32Array(this.arkitScratch),
+        visemes: this.zeroVisemes,
+        arkit: this.arkitScratch,
         energy,
       };
       this.broadcastFrame(frame);
@@ -954,7 +995,7 @@ export class VoiceBus {
       const frame: LipSyncFrame = {
         tMs: elapsedMs,
         source: 'phonemes',
-        visemes: new Float32Array(this.visemeScratch),
+        visemes: this.visemeScratch,
         arkit: null,
         energy,
       };
@@ -969,9 +1010,7 @@ export class VoiceBus {
       const frame: LipSyncFrame = {
         tMs: nowMs,
         source: 'headaudio',
-        visemes: this.headAudio
-          ? new Float32Array(this.headAudioVisemes)
-          : new Float32Array(VISEME_COUNT),
+        visemes: this.headAudio ? this.headAudioVisemes : this.zeroVisemes,
         arkit: null,
         energy,
       };
