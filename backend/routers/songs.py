@@ -776,6 +776,11 @@ async def create_song(
             new_signed_cookie,
         )
 
+    webhook_base_url = (
+        os.environ.get("BACKEND_PUBLIC_URL", "").strip()
+        or os.environ.get("API_BASE_URL", "").strip()
+        or None
+    )
     modal_fn_ref = os.environ.get("MODAL_SING_FN", "").strip() or DEFAULT_MODAL_SING_FN
     sing_payload = {
         "song_id": str(active_song_id),
@@ -786,6 +791,7 @@ async def create_song(
         "rvc_key": voice_keys["rvc_key"],
         "seed_vc_ref_key": voice_keys["seed_vc_ref_key"],
         "target_median_f0_hz": voice_keys["target_median_f0_hz"],
+        "webhook_base_url": webhook_base_url,
     }
 
     try:
