@@ -53,13 +53,30 @@ def _chunk_pcm_to_frames(
     usable_len = (len(pcm_bytes) // bytes_per_sample) * bytes_per_sample
     if usable_len <= 0:
         return []
-    pcm = pcm_bytes[:usable_len]
+    pcm = bytearray(pcm_bytes[:usable_len])
+
+    # Apply a subtle 5 ms linear fade-in/fade-out on utterance boundaries to prevent pops/clicks.
+    total_samples = usable_len // bytes_per_sample
+    fade_samples = min(max(1, int(sample_rate * 0.005)), total_samples // 4)
+    if fade_samples > 1 and total_samples >= 8:
+        import array
+
+        samples_arr = array.array("h")
+        samples_arr.frombytes(pcm)
+        for i in range(fade_samples):
+            gain = i / fade_samples
+            base_in = i * num_channels
+            base_out = (total_samples - 1 - i) * num_channels
+            for ch in range(num_channels):
+                samples_arr[base_in + ch] = int(samples_arr[base_in + ch] * gain)
+                samples_arr[base_out + ch] = int(samples_arr[base_out + ch] * gain)
+        pcm = bytearray(samples_arr.tobytes())
 
     frame_samples = max(1, int(sample_rate * frame_ms / 1000))
     frame_bytes = frame_samples * bytes_per_sample
     frames: list[rtc.AudioFrame] = []
     for offset in range(0, len(pcm), frame_bytes):
-        chunk = pcm[offset : offset + frame_bytes]
+        chunk = bytes(pcm[offset : offset + frame_bytes])
         samples = len(chunk) // bytes_per_sample
         if samples <= 0:
             continue
@@ -392,6 +409,8 @@ class TwinTTSChunkedStream(tts.ChunkedStream):
         if not frames:
             raise APIConnectionError("Decoded TTS audio produced zero frames")
 
-        for frame in frames:
+        for idx, frame in enumerate(frames):
             output_emitter.push_frame(frame)
+            if idx & 15 == 15:
+                await asyncio.sleep(0)
         output_emitter.flush()

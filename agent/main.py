@@ -143,7 +143,7 @@ async def log_turn(
         return False
 
     owns = client is None
-    http_client = client or httpx.AsyncClient(timeout=3.0)
+    http_client = client or httpx.AsyncClient(timeout=8.0)
     try:
         resp = await http_client.post(
             f"{api_base_url.strip().rstrip('/')}/internal/logs",
@@ -186,7 +186,7 @@ async def report_latency(
         return False
 
     owns = client is None
-    http_client = client or httpx.AsyncClient(timeout=3.0)
+    http_client = client or httpx.AsyncClient(timeout=8.0)
     try:
         resp = await http_client.post(
             f"{api_base_url.strip().rstrip('/')}/internal/latency",
@@ -239,8 +239,14 @@ def merge_turn_timings(
 
 
 def prewarm(proc: JobProcess) -> None:
-    """Load Silero VAD once inside the single worker process."""
-    proc.userdata["vad"] = silero.VAD.load()
+    """Load Silero VAD once inside the single worker process with crisp turn-taking thresholds."""
+    proc.userdata["vad"] = silero.VAD.load(
+        min_speech_duration=0.08,
+        min_silence_duration=0.38,
+        prefix_padding_duration=0.35,
+        activation_threshold=0.58,
+        deactivation_threshold=0.38,
+    )
 
 
 async def entrypoint(ctx: JobContext) -> None:
@@ -259,7 +265,13 @@ async def entrypoint(ctx: JobContext) -> None:
     voice_cfg = persona.get("voice_config") if isinstance(persona.get("voice_config"), dict) else {}
     voice = str(voice_cfg.get("voice") or DEFAULT_EDGE_VOICE)
 
-    vad = ctx.proc.userdata.get("vad") or silero.VAD.load()
+    vad = ctx.proc.userdata.get("vad") or silero.VAD.load(
+        min_speech_duration=0.08,
+        min_silence_duration=0.38,
+        prefix_padding_duration=0.35,
+        activation_threshold=0.58,
+        deactivation_threshold=0.38,
+    )
     memory_cache: dict[str, dict[str, Any]] = {}
     last_timings: dict[str, float | None] = {"llm_ttft_ms": None, "tts_ttfb_ms": None}
 
@@ -289,12 +301,33 @@ async def entrypoint(ctx: JobContext) -> None:
     # Fetch initial voice tier hint once; TwinTTS confirms and locks the real X-TTS-Tier on turn 1.
     await twin_tts.resolve_tier()
 
-    turn_kwargs = build_turn_handling(LIVEKIT_MODE)
+    # Use deterministic low-latency VAD endpointing so replies start briskly after speech ends.
+    use_cloud_turn_detector = os.environ.get("USE_CLOUD_TURN_DETECTOR", "0").strip() == "1"
+    turn_kwargs = build_turn_handling(LIVEKIT_MODE) if use_cloud_turn_detector else {"turn_detection": "vad"}
+    bio_hint = str(persona.get("bio") or "").strip()[:140]
+    stt_prompt = (
+        f"Natural spoken English conversation with {display_name}'s AI digital twin."
+        + (f" Context: {bio_hint}" if bio_hint else "")
+    )
     session = AgentSession(
         vad=vad,
-        stt=groq.STT(model="whisper-large-v3-turbo"),
+        stt=groq.STT(
+            model="whisper-large-v3-turbo",
+            language="en",
+            detect_language=False,
+            prompt=stt_prompt,
+        ),
         llm=brain_llm,
         tts=twin_tts,
+        preemptive_generation=True,
+        min_endpointing_delay=0.35,
+        max_endpointing_delay=1.1,
+        allow_interruptions=True,
+        min_interruption_duration=0.25,
+        min_interruption_words=1,
+        false_interruption_timeout=0.9,
+        resume_false_interruption=True,
+        aec_warmup_duration=0.4,
         **turn_kwargs,
     )
 

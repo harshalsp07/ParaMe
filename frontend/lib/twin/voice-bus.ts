@@ -99,10 +99,13 @@ function clampUnit(value: number): number {
 }
 
 async function defaultLoadHeadAudio(): Promise<HeadAudioConstructor> {
-  const url: string = HEADAUDIO_JS_URL;
-  const mod = (await import(/* webpackIgnore: true */ url)) as {
-    HeadAudio: HeadAudioConstructor;
-  };
+  if (typeof window === 'undefined') {
+    throw new Error('@met4citizen/headaudio can only be loaded in a browser environment.');
+  }
+  const dynamicImport = new Function('url', 'return import(url)') as (
+    url: string,
+  ) => Promise<{ HeadAudio: HeadAudioConstructor }>;
+  const mod = await dynamicImport(HEADAUDIO_JS_URL);
   return mod.HeadAudio;
 }
 
@@ -155,6 +158,9 @@ export class VoiceBus {
 
   // Remote WebRTC track state
   private remoteSource: MediaStreamAudioSourceNode | null = null;
+  private remoteAudioEl: HTMLAudioElement | null = null;
+  private remoteAudioStateHandler: (() => void) | null = null;
+  private remoteUsesHeadAudio = false;
 
   // Song playback state
   private activeSong: ActiveSongController | null = null;
@@ -188,31 +194,41 @@ export class VoiceBus {
 
     if (!this.initPromise) {
       const pending = (async () => {
-        const delayNode = ctx.createDelay(1.0);
-        delayNode.delayTime.value = this.speakerDelaySeconds;
-        delayNode.connect(ctx.destination);
-        this.delayNode = delayNode;
+        if (!this.delayNode) {
+          const delayNode = ctx.createDelay(1.0);
+          delayNode.delayTime.value = this.speakerDelaySeconds;
+          delayNode.connect(ctx.destination);
+          this.delayNode = delayNode;
 
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        this.analyser = analyser;
-        this.analyserBuf = new Float32Array(analyser.fftSize);
-        delayNode.connect(analyser);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          this.analyser = analyser;
+          this.analyserBuf = new Float32Array(analyser.fftSize);
+          delayNode.connect(analyser);
+        }
 
-        await ctx.audioWorklet.addModule(this.workletUrl);
-        const HeadAudioCtor = await this.loadHeadAudio();
-        const headAudio = new HeadAudioCtor(ctx);
-        headAudio.onvalue = (key: string, value: number) => {
-          if (this.headAudioConsumers.size === 0) {
-            return;
-          }
-          const idx = HEADAUDIO_VISEME_TO_OCULUS_INDEX[key];
-          if (idx !== undefined) {
-            this.headAudioVisemes[idx] = clampUnit(value);
-          }
-        };
-        await headAudio.loadModel(this.modelUrl);
-        this.headAudio = headAudio;
+        try {
+          await ctx.audioWorklet.addModule(this.workletUrl);
+          const HeadAudioCtor = await this.loadHeadAudio();
+          const headAudio = new HeadAudioCtor(ctx);
+          headAudio.onvalue = (key: string, value: number) => {
+            if (this.headAudioConsumers.size === 0) {
+              return;
+            }
+            const idx = HEADAUDIO_VISEME_TO_OCULUS_INDEX[key];
+            if (idx !== undefined) {
+              this.headAudioVisemes[idx] = clampUnit(value);
+            }
+          };
+          await headAudio.loadModel(this.modelUrl);
+          this.headAudio = headAudio;
+        } catch (err) {
+          console.warn(
+            'VoiceBus: HeadAudio unavailable; continuing with Web Audio playback',
+            err
+          );
+          this.headAudio = null;
+        }
       })();
 
       this.initPromise = pending;
@@ -302,38 +318,101 @@ export class VoiceBus {
   }
 
   /**
-   * Routes a LiveKit WebRTC remote audio track through `HeadAudio` and the
-   * 40 ms speaker DelayNode.
+   * Routes a LiveKit WebRTC remote audio track cleanly through a native `<audio>`
+   * element so Chromium uses hardware NetEQ jitter buffering and PLC (zero Web Audio
+   * `DelayNode` / `AudioWorklet` crackle, and fixes crbug.com/933677).
+   * A non-destination `MediaStreamAudioSourceNode` tap feeds `AnalyserNode` and
+   * `HeadAudio` in parallel for live VU energy and lip-sync visemes.
    */
   attachRemoteTrack(track: MediaStreamTrack): void {
-    if (!this.audioCtx || !this.delayNode || !this.headAudio) {
+    this.detachRemoteTrack();
+
+    const stream = new MediaStream([track]);
+    let audioEl: HTMLAudioElement | null = null;
+
+    if (typeof document !== 'undefined') {
+      audioEl = document.createElement('audio');
+      audioEl.autoplay = true;
+      audioEl.setAttribute('playsinline', '');
+      (audioEl as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+      audioEl.style.display = 'none';
+      audioEl.dataset.parameRemoteAudio = '1';
+      audioEl.srcObject = stream;
+      // Primary speaker path uses native WebRTC NetEQ playback for glitch-free audio.
+      audioEl.muted = false;
+      document.body.appendChild(audioEl);
+      this.remoteAudioEl = audioEl;
+    }
+
+    if (this.audioCtx) {
+      const ctx = this.audioCtx;
+      if (ctx.state !== 'running') {
+        void ctx.resume?.().catch(() => undefined);
+      }
+
+      const mediaSource = ctx.createMediaStreamSource(stream);
+      if (this.analyser) {
+        mediaSource.connect(this.analyser);
+      }
+      if (this.headAudio) {
+        mediaSource.connect(this.headAudio);
+        this.acquireHeadAudio('remote');
+        this.remoteUsesHeadAudio = true;
+      } else {
+        this.remoteUsesHeadAudio = false;
+      }
+      // If headless/non-DOM environment has no <audio> element, fall back to delayNode.
+      if (!audioEl && this.delayNode) {
+        mediaSource.connect(this.delayNode);
+      }
+      this.remoteSource = mediaSource;
+    } else if (!audioEl) {
       console.warn('VoiceBus.attachRemoteTrack called before unlock()');
       return;
     }
 
-    this.detachRemoteTrack();
+    if (audioEl && typeof audioEl.play === 'function') {
+      const playRes = audioEl.play();
+      if (playRes && typeof playRes.catch === 'function') {
+        playRes.catch(() => undefined);
+      }
+    }
 
-    const stream = new MediaStream([track]);
-    const mediaSource = this.audioCtx.createMediaStreamSource(stream);
-    mediaSource.connect(this.headAudio);
-    mediaSource.connect(this.delayNode);
-    this.remoteSource = mediaSource;
-
-    this.acquireHeadAudio('remote');
     this.refreshPlaybackState();
   }
 
   /**
-   * Disconnects the currently attached WebRTC remote audio track.
+   * Disconnects the currently attached WebRTC remote audio track and removes its sink element.
    */
   detachRemoteTrack(): void {
-    if (!this.remoteSource) {
-      return;
+    if (this.remoteAudioStateHandler && this.audioCtx) {
+      if (typeof this.audioCtx.removeEventListener === 'function') {
+        this.audioCtx.removeEventListener('statechange', this.remoteAudioStateHandler);
+      }
+      this.remoteAudioStateHandler = null;
     }
 
-    this.remoteSource.disconnect();
-    this.remoteSource = null;
-    this.releaseHeadAudio('remote');
+    if (this.remoteAudioEl) {
+      try {
+        if (typeof this.remoteAudioEl.pause === 'function') {
+          this.remoteAudioEl.pause();
+        }
+      } catch {
+        // Element may already be stopped.
+      }
+      this.remoteAudioEl.srcObject = null;
+      this.remoteAudioEl.remove?.();
+      this.remoteAudioEl = null;
+    }
+
+    if (this.remoteSource) {
+      this.remoteSource.disconnect();
+      this.remoteSource = null;
+      if (this.remoteUsesHeadAudio) {
+        this.releaseHeadAudio('remote');
+        this.remoteUsesHeadAudio = false;
+      }
+    }
 
     this.refreshPlaybackState();
   }
@@ -359,7 +438,7 @@ export class VoiceBus {
     }
     const ctx = this.audioCtx!;
     const delayNode = this.delayNode!;
-    const headAudio = this.headAudio!;
+    const headAudio = this.headAudio;
 
     const mixBuffer = await this.fetchAndDecodeAudio(ctx, mixUrl);
     if (epoch !== this.songEpoch) {
@@ -468,7 +547,7 @@ export class VoiceBus {
       nextMix.start(0, offsetSec);
       mixSource = nextMix;
 
-      if (!usesArkit && vocalsBuffer) {
+      if (!usesArkit && vocalsBuffer && headAudio) {
         const nextVocals = ctx.createBufferSource();
         nextVocals.buffer = vocalsBuffer;
         // Silent vocals ONLY feed HeadAudio — never delayNode or destination.
@@ -651,7 +730,11 @@ export class VoiceBus {
   private async playOneSentence(item: QueuedSentence, epoch: number): Promise<void> {
     const ctx = this.audioCtx!;
     const delayNode = this.delayNode!;
-    const headAudio = this.headAudio!;
+    const headAudio = this.headAudio;
+
+    if (ctx.state !== 'running') {
+      await ctx.resume().catch(() => undefined);
+    }
 
     const decoded = await ctx.decodeAudioData(item.audio.slice(0));
     if (epoch !== this.interruptEpoch) {
@@ -675,9 +758,24 @@ export class VoiceBus {
     await new Promise<void>((resolve) => {
       const source = ctx.createBufferSource();
       source.buffer = decoded;
-      source.connect(delayNode);
+      let envGain: GainNode | null = null;
+      if (typeof ctx.createGain === 'function') {
+        envGain = ctx.createGain();
+        const t0 = ctx.currentTime;
+        const dur = Number.isFinite(decoded.duration) ? decoded.duration : 0;
+        envGain.gain.setValueAtTime(0.0001, t0);
+        envGain.gain.linearRampToValueAtTime(1.0, t0 + Math.min(0.008, dur * 0.25));
+        if (dur > 0.04) {
+          envGain.gain.setValueAtTime(1.0, t0 + dur - 0.012);
+          envGain.gain.linearRampToValueAtTime(0.0001, t0 + dur);
+        }
+        source.connect(envGain);
+        envGain.connect(delayNode);
+      } else {
+        source.connect(delayNode);
+      }
 
-      if (hasPhonemes) {
+      if (hasPhonemes || !headAudio) {
         this.activeSentenceUsesHeadAudio = false;
       } else {
         source.connect(headAudio);
@@ -770,7 +868,7 @@ export class VoiceBus {
       this.startFrameLoop();
       return;
     }
-    if (this.remoteSource) {
+    if (this.remoteSource || this.remoteAudioEl) {
       this.activeSource = 'headaudio';
       this.setPlaybackState('speaking');
       this.startFrameLoop();
@@ -864,12 +962,16 @@ export class VoiceBus {
       return;
     }
 
-    if (source === 'headaudio' && this.headAudio) {
-      this.headAudio.update(dtMs);
+    if (source === 'headaudio') {
+      if (this.headAudio) {
+        this.headAudio.update(dtMs);
+      }
       const frame: LipSyncFrame = {
         tMs: nowMs,
         source: 'headaudio',
-        visemes: new Float32Array(this.headAudioVisemes),
+        visemes: this.headAudio
+          ? new Float32Array(this.headAudioVisemes)
+          : new Float32Array(VISEME_COUNT),
         arkit: null,
         energy,
       };

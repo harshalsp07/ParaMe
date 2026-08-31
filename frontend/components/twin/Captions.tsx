@@ -27,7 +27,7 @@ export function Captions({
       aria-live="polite"
       aria-atomic="false"
       className={cn(
-        'w-full border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_95%,transparent)] px-4 py-2.5 rounded-[var(--radius-control)]',
+        'w-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_84%,transparent)] px-4 py-2.5 backdrop-blur-md rounded-[var(--radius-control)] shadow-[0_8px_24px_rgba(0,0,0,0.45)]',
         className
       )}
     >
@@ -40,12 +40,12 @@ export function Captions({
         >
           {speaker === 'visitor' ? 'YOU' : 'TWIN'}
         </span>
-        <p className="text-[13px] leading-relaxed text-ink-primary">
+        <p className="line-clamp-3 text-[14px] leading-relaxed text-ink-primary">
           {trimmed}
           {streaming && (
             <span
               aria-hidden="true"
-              className="ml-1 inline-block h-3 w-[2px] align-middle bg-signal"
+              className="ml-1 inline-block h-3.5 w-[2px] align-middle bg-signal"
             />
           )}
         </p>

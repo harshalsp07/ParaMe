@@ -387,7 +387,7 @@ def build_s1mini_image(modal_mod: Any):
     """Build the Modal L4 container image cloning `fishaudio/fish-speech` at pinned SHA."""
     return (
         modal_mod.Image.debian_slim(python_version="3.11")
-        .apt_install("git", "ffmpeg", "libsndfile1")
+        .apt_install("git", "ffmpeg", "libsndfile1", "build-essential", "portaudio19-dev")
         .run_commands(
             f"git clone {FISH_SPEECH_REPO_URL} /opt/fish-speech",
             f"git -C /opt/fish-speech checkout {FISH_SPEECH_COMMIT_SHA}",

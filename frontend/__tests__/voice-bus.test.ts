@@ -563,7 +563,7 @@ describe('VoiceBus', () => {
     expect(song.getCurrentTimeMs()).toBe(0);
   });
 
-  it('attachRemoteTrack routes track to HeadAudio and 40ms DelayNode and detaches cleanly', async () => {
+  it('attachRemoteTrack routes audio cleanly via native <audio> sink while tapping HeadAudio and AnalyserNode', async () => {
     const states: PlaybackState[] = [];
     harness.bus.onPlaybackState((s) => states.push(s));
     await harness.bus.unlock();
@@ -574,14 +574,83 @@ describe('VoiceBus', () => {
     expect(harness.ctx.createdMediaSources).toHaveLength(1);
     const mediaSrc = harness.ctx.createdMediaSources[0];
     expect(mediaSrc.connections).toContain(harness.getHeadAudio());
-    expect(mediaSrc.connections).toContain(harness.ctx.createdDelays[0]);
+    expect(mediaSrc.connections).toContain(harness.ctx.createdAnalysers[0]);
+    expect(mediaSrc.connections).not.toContain(harness.ctx.createdDelays[0]);
+    const sinkEl = document.querySelector('audio[data-parame-remote-audio="1"]') as HTMLAudioElement | null;
+    expect(sinkEl).not.toBeNull();
+    expect(sinkEl?.muted).toBe(false);
     expect(harness.getHeadAudio()?.start).toHaveBeenCalled();
     expect(states).toEqual(['speaking']);
 
     harness.bus.detachRemoteTrack();
     expect(mediaSrc.disconnected).toBe(true);
     expect(harness.getHeadAudio()?.stop).toHaveBeenCalled();
+    expect(document.querySelector('audio[data-parame-remote-audio="1"]')).toBeNull();
     expect(states).toEqual(['speaking', 'idle']);
+  });
+
+  it('keeps native <audio> unmuted before and after unlock for glitch-free WebRTC NetEQ playback', async () => {
+    const playSpy = jest
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue(undefined);
+    const pauseSpy = jest
+      .spyOn(HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(() => undefined);
+
+    try {
+      const fakeTrack = { id: 'remote-fallback', kind: 'audio' } as MediaStreamTrack;
+      harness.bus.attachRemoteTrack(fakeTrack);
+      const fallbackEl = document.querySelector(
+        'audio[data-parame-remote-audio="1"]'
+      ) as HTMLAudioElement | null;
+      expect(fallbackEl).not.toBeNull();
+      expect(fallbackEl?.muted).toBe(false);
+      expect(fallbackEl?.autoplay).toBe(true);
+      expect(playSpy).toHaveBeenCalled();
+
+      harness.bus.detachRemoteTrack();
+      expect(pauseSpy).toHaveBeenCalled();
+      expect(document.querySelector('audio[data-parame-remote-audio="1"]')).toBeNull();
+
+      await harness.bus.unlock();
+      harness.bus.attachRemoteTrack(fakeTrack);
+      const sinkEl = document.querySelector(
+        'audio[data-parame-remote-audio="1"]'
+      ) as HTMLAudioElement | null;
+      expect(sinkEl).not.toBeNull();
+      expect(sinkEl?.muted).toBe(false);
+
+      harness.bus.detachRemoteTrack();
+      expect(document.querySelector('audio[data-parame-remote-audio="1"]')).toBeNull();
+    } finally {
+      playSpy.mockRestore();
+      pauseSpy.mockRestore();
+    }
+  });
+
+  it('still plays sentence audio through 40ms DelayNode when HeadAudio fails to initialize', async () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const frames: LipSyncFrame[] = [];
+    const degradedBus = new VoiceBus({
+      createAudioContext: () => harness.ctx as unknown as AudioContext,
+      loadHeadAudio: async () => {
+        throw new Error('worklet unavailable');
+      },
+      nowMs: () => 0,
+    });
+    degradedBus.onFrame((f) => frames.push(f));
+
+    await expect(degradedBus.unlock()).resolves.toBeUndefined();
+    const p = degradedBus.playSentence(makeAudioBufferWithDuration(0.4), 'audio/mpeg');
+    await flushMicrotasks(12);
+    expect(harness.ctx.createdSources).toHaveLength(1);
+    expect(harness.ctx.createdSources[0].connections).toContain(harness.ctx.createdDelays[0]);
+    harness.flushRaf(16);
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames[0].energy).toBeGreaterThan(0);
+    harness.ctx.createdSources[0].triggerEnded();
+    await p;
+    warnSpy.mockRestore();
   });
 
   it('transitions song to idle on natural completion and allows replay', async () => {

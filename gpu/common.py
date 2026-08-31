@@ -158,7 +158,7 @@ def post_webhook(
     *,
     secret: str | None = None,
     client: Any | None = None,
-    timeout_s: float = 10.0,
+    timeout_s: float = 30.0,
 ) -> Any:
     """POST a JSON webhook signed with ``X-ParaMe-Signature: sha256=<hex>``."""
     configured = (
