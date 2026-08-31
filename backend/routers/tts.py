@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from services import budget, fish_api
+from services.ttl_cache import bind_cache_key, public_cache
 from services.tts import (
     DEFAULT_EDGE_VOICE,
     T1_EST_COST_CENTS,
@@ -62,6 +63,14 @@ class VoiceWarmResponse(BaseModel):
 
 
 async def _fetch_public_persona(db: AsyncSession, handle: str) -> Any:
+    clean_handle = handle.lower().strip()
+    bind_id = bind_cache_key(db)
+    cache_key = ("tts_persona", bind_id, clean_handle) if bind_id is not None else None
+    if cache_key is not None:
+        hit, cached = public_cache.get(cache_key)
+        if hit:
+            return cached
+
     result = await db.execute(
         text(
             """
@@ -71,11 +80,13 @@ async def _fetch_public_persona(db: AsyncSession, handle: str) -> Any:
             LIMIT 1
             """
         ),
-        {"handle": handle.lower().strip()},
+        {"handle": clean_handle},
     )
     persona = result.fetchone()
     if not persona or not getattr(persona, "is_public", True):
         raise HTTPException(status_code=404, detail="Persona not found")
+    if cache_key is not None:
+        public_cache.set(cache_key, persona, ttl_s=30.0)
     return persona
 
 
@@ -94,12 +105,14 @@ async def synthesize_speech(
             persona = await _fetch_public_persona(db, req.persona_handle)
             hint = validate_tier(req.tier) if req.tier is not None else None
             resolved_tier = await tts_router.resolve_session_tier(db, persona, hint=hint)
+            # Edge-TTS (t3) synthesizes in ~0.8s directly from the VM, whereas cross-region
+            # R2 cache GET+PUT takes 2.5-4.2s; skip R2 caching for live t3 turns.
             result = await tts_router.synth(
                 db,
                 clean_text,
                 persona,
                 resolved_tier,
-                cache_ok=req.cache_ok,
+                cache_ok=(req.cache_ok and resolved_tier != "t3"),
                 voice=req.voice,
             )
         else:

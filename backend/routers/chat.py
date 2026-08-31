@@ -31,6 +31,7 @@ from services.brain import (
     TwinBrainError,
 )
 from services.tts import TTSRouter, Tier, VoiceModelSnapshot
+from services.ttl_cache import bind_cache_key, public_cache
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,14 @@ async def _maybe_aclose(stream: Any) -> None:
 
 
 async def _fetch_public_persona(db: AsyncSession, handle: str) -> Any:
+    clean_handle = handle.lower().strip()
+    bind_id = bind_cache_key(db)
+    cache_key = ("chat_persona", bind_id, clean_handle) if bind_id is not None else None
+    if cache_key is not None:
+        hit, cached = public_cache.get(cache_key)
+        if hit:
+            return cached
+
     result = await db.execute(
         text(
             """
@@ -136,11 +145,13 @@ async def _fetch_public_persona(db: AsyncSession, handle: str) -> Any:
             LIMIT 1
             """
         ),
-        {"handle": handle.lower().strip()},
+        {"handle": clean_handle},
     )
     persona = result.fetchone()
     if not persona or not getattr(persona, "is_public", True):
         raise HTTPException(status_code=404, detail="Persona not found")
+    if cache_key is not None:
+        public_cache.set(cache_key, persona, ttl_s=30.0)
     return persona
 
 
@@ -303,6 +314,7 @@ async def chat_stream(
                                 event.text,
                                 persona,
                                 locked_tier,
+                                cache_ok=(locked_tier != "t3"),
                                 voice_models=voice_snapshot,
                             )
                         except Exception as exc:
@@ -312,6 +324,7 @@ async def chat_stream(
                                 locked_tier,
                                 type(exc).__name__,
                             )
+                            payload["tts_error"] = "Voice synthesis temporarily unavailable."
                         else:
                             if await request.is_disconnected():
                                 break
@@ -326,6 +339,15 @@ async def chat_stream(
                             )
                     yield _format_sse("sentence", payload)
                 elif isinstance(event, DoneEvent):
+                    completed = True
+                    yield _format_sse(
+                        "done",
+                        {
+                            "session_id": event.session_id,
+                            "provider": event.provider,
+                            "timings_ms": event.timings_ms,
+                        },
+                    )
                     final_reply = "".join(reply_parts).strip()
                     if final_reply:
                         async with session_factory() as log_db:
@@ -340,16 +362,10 @@ async def chat_stream(
                                 )
                             except Exception:
                                 await log_db.rollback()
-                                raise
-                    completed = True
-                    yield _format_sse(
-                        "done",
-                        {
-                            "session_id": event.session_id,
-                            "provider": event.provider,
-                            "timings_ms": event.timings_ms,
-                        },
-                    )
+                                logger.warning(
+                                    "Non-fatal persona log persistence failed for session %s",
+                                    session_id,
+                                )
         except Exception:
             logger.exception("SSE chat stream error for session %s", session_id)
             if not completed:

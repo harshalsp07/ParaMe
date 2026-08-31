@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
+from services.ttl_cache import bind_cache_key, public_cache
 
 router = APIRouter(prefix="/api/personas", tags=["Personas"])
 
@@ -111,6 +112,15 @@ async def get_persona(
     response: Response,
     db: AsyncSession = Depends(get_db),
 ):
+    clean_handle = handle.lower().strip()
+    bind_id = bind_cache_key(db)
+    cache_key = ("persona_public", bind_id, clean_handle) if bind_id is not None else None
+    if cache_key is not None:
+        hit, cached = public_cache.get(cache_key)
+        if hit:
+            response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+            return cached
+
     query = text("""
         SELECT id, handle, display_name, bio, system_prompt, avatar_glb_url,
                avatar_provider, voice_provider, voice_config, traits, social_links, is_public
@@ -118,14 +128,17 @@ async def get_persona(
         WHERE handle = :handle AND is_public = true
         LIMIT 1
     """)
-    result = await db.execute(query, {"handle": handle.lower().strip()})
+    result = await db.execute(query, {"handle": clean_handle})
     persona = result.fetchone()
 
     if not persona or not persona.is_public:
         raise HTTPException(status_code=404, detail="Persona not found")
 
+    payload = _serialize_public_persona(persona)
+    if cache_key is not None:
+        public_cache.set(cache_key, payload, ttl_s=60.0)
     response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
-    return _serialize_public_persona(persona)
+    return payload
 
 
 @router.get("")
@@ -287,4 +300,7 @@ async def update_persona(
     result = await db.execute(text(sql), params)
     updated = result.fetchone()
     await db.commit()
+    public_cache.invalidate_where(
+        lambda k: isinstance(k, tuple) and len(k) >= 3 and k[0] in ("persona_public", "chat_persona", "avatar_public") and k[2] == clean_handle
+    )
     return {"status": "updated", "id": str(updated.id)}

@@ -1,13 +1,54 @@
 import os
-from fastapi import FastAPI
+import structlog
+from prometheus_client import Counter, Gauge, generate_latest, CONTENT_TYPE_LATEST
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
-from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, internal, jobs, voice_studio, songs, avatars, memories, takeover
+from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover
+
+structlog.configure(
+    processors=[
+        structlog.stdlib.filter_by_level,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.PositionalArgumentsFormatter(),
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+        structlog.processors.UnicodeDecoder(),
+        structlog.processors.JSONRenderer(),
+    ],
+    context_class=dict,
+    logger_factory=structlog.stdlib.LoggerFactory(),
+    wrapper_class=structlog.stdlib.BoundLogger,
+    cache_logger_on_first_use=True,
+)
+
+logger = structlog.get_logger()
 
 app = FastAPI(
     title="ParaMe - Omnichannel AI Digital Twin & Persona API",
     description="Backend API Gateway & Real-Time WebRTC Media Token Provisioner",
     version="1.0.0"
 )
+
+REQUEST_COUNT = Counter("http_requests_total", "Total HTTP requests", ["method", "endpoint", "status"])
+REQUEST_IN_PROGRESS = Gauge("http_requests_in_progress", "HTTP requests currently in progress", ["method", "endpoint"])
+
+@app.middleware("http")
+async def log_requests(request, call_next):
+    method = request.method
+    endpoint = request.url.path
+    REQUEST_IN_PROGRESS.labels(method, endpoint).inc()
+    try:
+        response = await call_next(request)
+        REQUEST_COUNT.labels(method, endpoint, str(response.status_code)).inc()
+        return response
+    finally:
+        REQUEST_IN_PROGRESS.labels(method, endpoint).dec()
+
+@app.get("/metrics")
+async def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 def parse_cors_origins() -> list[str]:
     """Parse allowed CORS origins from env; never allow '*' with credentials."""
@@ -59,9 +100,12 @@ app.include_router(avatars.router)
 app.include_router(memories.router)
 app.include_router(takeover.router)
 app.include_router(email.router)
+app.include_router(photos.router)
+app.include_router(notion.router)
 
 @app.get("/")
 async def root():
+    logger.info("health_check", service="parame")
     return {
         "status": "online",
         "service": "ParaMe Omnichannel Persona Engine",

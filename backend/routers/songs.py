@@ -38,6 +38,7 @@ from services.lyria_api import (
     is_lyria_enabled,
 )
 from services.storage import R2Storage, _validate_segment
+from services.ttl_cache import bind_cache_key, public_cache
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ DEFAULT_DURATION_S = 60
 VISITOR_COOKIE_NAME = "parame_vid"
 VISITOR_COOKIE_MAX_AGE_S = 60 * 60 * 24 * 365
 STUDIO_CLOSED_MESSAGE = "Monthly GPU studio budget reached — try listening to the gallery!"
-DEFAULT_LYRICS_MODEL = "gemini-2.5-flash"
+DEFAULT_LYRICS_MODEL = "gemini-3.5-flash-lite"
 REFUSAL_MESSAGE = "Artist imitation and copyrighted lyrics are not allowed."
 
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
@@ -304,6 +305,42 @@ async def _default_generate_lyrics(
     topic: str,
     duration_s: int,
 ) -> dict[str, Any]:
+    approx_words = max(40, min(180, int(duration_s * 2)))
+    prompt = (
+        f"Mood: {mood}\n"
+        f"Genre: {genre}\n"
+        f"Topic: {topic}\n"
+        f"Target duration: {duration_s} seconds (around {approx_words} words, max 90 seconds).\n"
+        "Include [Verse] and [Chorus] tags. Return strictly JSON."
+    )
+
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if groq_key:
+        import groq
+
+        groq_model = os.environ.get("GROQ_MODEL", "").strip() or "openai/gpt-oss-120b"
+        gclient = groq.AsyncGroq(api_key=groq_key)
+        try:
+            g_resp = await asyncio.wait_for(
+                gclient.chat.completions.create(
+                    model=groq_model,
+                    messages=[
+                        {"role": "system", "content": _LYRICS_SYSTEM_INSTRUCTION},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=0.8,
+                    response_format={"type": "json_object"},
+                ),
+                timeout=10.0,
+            )
+            raw_text = (g_resp.choices[0].message.content or "") if g_resp.choices else ""
+            if raw_text.strip():
+                return _parse_lyrics_json(raw_text)
+        except Exception as exc:
+            logger.warning("Groq lyrics generation failed (%s); falling back to Gemini", type(exc).__name__)
+        finally:
+            await _maybe_aclose(gclient)
+
     api_key = (
         os.environ.get("GEMINI_API_KEY", "").strip()
         or os.environ.get("GOOGLE_API_KEY", "").strip()
@@ -315,14 +352,6 @@ async def _default_generate_lyrics(
         )
 
     model_name = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_LYRICS_MODEL
-    approx_words = max(40, min(180, int(duration_s * 2)))
-    prompt = (
-        f"Mood: {mood}\n"
-        f"Genre: {genre}\n"
-        f"Topic: {topic}\n"
-        f"Target duration: {duration_s} seconds (around {approx_words} words, max 90 seconds).\n"
-        "Include [Verse] and [Chorus] tags. Return strictly JSON."
-    )
 
     client = genai.Client(api_key=api_key)
     try:
@@ -834,7 +863,21 @@ async def list_songs(
             clean_handle = _validate_handle(persona)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+    else:
+        clean_handle = None
 
+    bind_id = bind_cache_key(db)
+    cache_key = (
+        ("songs_public", bind_id, clean_handle or "*", limit, sort)
+        if bind_id is not None
+        else None
+    )
+    if cache_key is not None:
+        hit, cached = public_cache.get(cache_key)
+        if hit:
+            return cached
+
+    if clean_handle is not None:
         persona_res = await db.execute(
             text(
                 """
@@ -889,7 +932,10 @@ async def list_songs(
         )
 
     songs = [_serialize_song(row, storage) for row in result.fetchall()]
-    return {"songs": songs, "count": len(songs)}
+    payload = {"songs": songs, "count": len(songs)}
+    if cache_key is not None:
+        public_cache.set(cache_key, payload, ttl_s=30.0)
+    return payload
 
 
 @router.get("/{song_id}")

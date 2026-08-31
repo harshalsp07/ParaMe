@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import AsyncSessionLocal, get_db
 from services import budget
+from services.ttl_cache import bind_cache_key, public_cache
 from services.auth import ClerkUser, require_clerk_user
 from services.brain import TwinBrain
 
@@ -246,11 +247,21 @@ async def internal_record_latency(
     )
     row = result.fetchone()
     await db.commit()
+    public_cache.invalidate_where(
+        lambda k: isinstance(k, tuple) and len(k) >= 1 and k[0] == "metrics_public"
+    )
     return {"status": "recorded", "id": int(row.id) if row is not None else None}
 
 
 @public_metrics_router.get("/public")
 async def get_public_metrics(db: AsyncSession = Depends(get_db)):
+    bind_id = bind_cache_key(db)
+    cache_key = ("metrics_public", bind_id) if bind_id is not None else None
+    if cache_key is not None:
+        hit, cached = public_cache.get(cache_key)
+        if hit:
+            return cached
+
     result = await db.execute(
         text(
             """
@@ -267,12 +278,16 @@ async def get_public_metrics(db: AsyncSession = Depends(get_db)):
     row = result.fetchone()
     sample_count = int(row.sample_count or 0) if row is not None else 0
     if sample_count < MIN_PUBLIC_METRIC_SAMPLES:
-        return {"sample_count": sample_count, "p50_ms": None, "p95_ms": None}
-    return {
-        "sample_count": sample_count,
-        "p50_ms": round(float(row.p50_ms), 1),
-        "p95_ms": round(float(row.p95_ms), 1),
-    }
+        payload = {"sample_count": sample_count, "p50_ms": None, "p95_ms": None}
+    else:
+        payload = {
+            "sample_count": sample_count,
+            "p50_ms": round(float(row.p50_ms), 1),
+            "p95_ms": round(float(row.p95_ms), 1),
+        }
+    if cache_key is not None:
+        public_cache.set(cache_key, payload, ttl_s=60.0)
+    return payload
 
 
 def _can_view_deployment_spend(user_sub: str) -> bool:

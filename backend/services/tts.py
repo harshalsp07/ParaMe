@@ -19,6 +19,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from services import budget, fish_api
+from services.ttl_cache import bind_cache_key, public_cache
 from services.storage import (
     PUBLIC_IMMUTABLE_CACHE_CONTROL,
     R2Storage,
@@ -372,11 +373,24 @@ class TTSRouter:
         *,
         active_voice_version: int = 0,
     ) -> VoiceModelSnapshot:
-        return await _query_voice_models(
+        bind_id = bind_cache_key(db)
+        cache_key = (
+            ("voice_models", bind_id, str(persona_id), active_voice_version)
+            if bind_id is not None
+            else None
+        )
+        if cache_key is not None:
+            hit, cached = public_cache.get(cache_key)
+            if hit:
+                return cached
+        snapshot = await _query_voice_models(
             db,
             persona_id,
             active_voice_version=active_voice_version,
         )
+        if cache_key is not None:
+            public_cache.set(cache_key, snapshot, ttl_s=30.0)
+        return snapshot
 
     async def resolve_session_tier(
         self,

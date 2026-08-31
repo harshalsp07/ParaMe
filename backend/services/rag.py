@@ -70,6 +70,91 @@ _HYDRATE_MEMORIES_SQL = text("""
       AND id IN :ids
 """).bindparams(bindparam("ids", expanding=True))
 
+_HYBRID_RRF_CTE_SQL = {
+    "halfvec": text("""
+        WITH vec AS (
+            SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:vector AS halfvec)) AS r
+            FROM persona_memories
+            WHERE persona_id = :persona_id
+              AND embedding IS NOT NULL
+            ORDER BY embedding <=> CAST(:vector AS halfvec)
+            LIMIT :candidate_limit
+        ),
+        fts AS (
+            SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC) AS r
+            FROM persona_memories
+            WHERE persona_id = :persona_id
+              AND fts @@ websearch_to_tsquery('english', :query)
+            ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC
+            LIMIT :candidate_limit
+        ),
+        fused AS (
+            SELECT
+                COALESCE(vec.id, fts.id) AS id,
+                COALESCE(1.0 / (:rrf_k + vec.r), 0.0) + COALESCE(1.0 / (:rrf_k + fts.r), 0.0) AS score,
+                COALESCE(vec.r, 999999) AS first_rank
+            FROM vec
+            FULL OUTER JOIN fts ON vec.id = fts.id
+            ORDER BY score DESC, first_rank ASC, id ASC
+            LIMIT :limit
+        )
+        SELECT
+            m.id,
+            m.source_type,
+            m.media_url,
+            m.narrative_text,
+            m.metadata,
+            m.captured_at,
+            fused.score
+        FROM fused
+        JOIN persona_memories m
+          ON m.id = fused.id
+         AND m.persona_id = :persona_id
+        ORDER BY fused.score DESC, fused.first_rank ASC, m.id ASC
+    """),
+    "vector": text("""
+        WITH vec AS (
+            SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:vector AS vector)) AS r
+            FROM persona_memories
+            WHERE persona_id = :persona_id
+              AND embedding IS NOT NULL
+            ORDER BY embedding <=> CAST(:vector AS vector)
+            LIMIT :candidate_limit
+        ),
+        fts AS (
+            SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC) AS r
+            FROM persona_memories
+            WHERE persona_id = :persona_id
+              AND fts @@ websearch_to_tsquery('english', :query)
+            ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC
+            LIMIT :candidate_limit
+        ),
+        fused AS (
+            SELECT
+                COALESCE(vec.id, fts.id) AS id,
+                COALESCE(1.0 / (:rrf_k + vec.r), 0.0) + COALESCE(1.0 / (:rrf_k + fts.r), 0.0) AS score,
+                COALESCE(vec.r, 999999) AS first_rank
+            FROM vec
+            FULL OUTER JOIN fts ON vec.id = fts.id
+            ORDER BY score DESC, first_rank ASC, id ASC
+            LIMIT :limit
+        )
+        SELECT
+            m.id,
+            m.source_type,
+            m.media_url,
+            m.narrative_text,
+            m.metadata,
+            m.captured_at,
+            fused.score
+        FROM fused
+        JOIN persona_memories m
+          ON m.id = fused.id
+         AND m.persona_id = :persona_id
+        ORDER BY fused.score DESC, fused.first_rank ASC, m.id ASC
+    """),
+}
+
 _cast_cache: WeakKeyDictionary[Any, str] = WeakKeyDictionary()
 
 
@@ -274,6 +359,59 @@ async def search_memories(
     candidate_limit = max(CANDIDATE_LIMIT, limit)
     persona_id_param = _coerce_id_param(persona_id)
     query_vector = await embeddings.embed_text(cleaned_query, task_type="RETRIEVAL_QUERY")
+
+    # Single-RTT fast path on real SQLAlchemy engines (avoids ~8 extra cross-region RTTs).
+    has_real_bind = False
+    get_bind = getattr(db, "get_bind", None)
+    if callable(get_bind):
+        try:
+            has_real_bind = get_bind() is not None
+        except Exception:
+            has_real_bind = False
+
+    if has_real_bind and query_vector is not None:
+        cast_type = await _detect_embedding_cast(db)
+        cte_sql = _HYBRID_RRF_CTE_SQL[cast_type]
+        vector_literal = format_pgvector(query_vector)
+        try:
+            result = await db.execute(
+                cte_sql,
+                {
+                    "persona_id": persona_id_param,
+                    "vector": vector_literal,
+                    "query": cleaned_query,
+                    "candidate_limit": candidate_limit,
+                    "rrf_k": RRF_K,
+                    "limit": limit,
+                },
+            )
+            hits: list[MemoryHit] = []
+            for row in result.fetchall():
+                captured_at = None
+                if row.captured_at is not None:
+                    captured_at = (
+                        row.captured_at.isoformat()
+                        if hasattr(row.captured_at, "isoformat")
+                        else str(row.captured_at)
+                    )
+                metadata = dict(row.metadata) if isinstance(row.metadata, Mapping) else {}
+                hits.append(
+                    MemoryHit(
+                        id=str(row.id),
+                        source_type=row.source_type,
+                        media_url=row.media_url,
+                        narrative_text=row.narrative_text,
+                        metadata=metadata,
+                        captured_at=captured_at,
+                        score=float(row.score),
+                    )
+                )
+            return hits
+        except Exception:
+            logger.warning("Combined hybrid RRF CTE failed; falling back to split search", exc_info=True)
+            rollback = getattr(db, "rollback", None)
+            if callable(rollback):
+                await rollback()
 
     vector_ids: list[str] = []
     if query_vector is not None:

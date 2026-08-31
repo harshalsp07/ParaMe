@@ -17,7 +17,7 @@ PGBOUNCER_CONNECT_ARGS = {
 }
 POOL_SIZE = 5
 MAX_OVERFLOW = 3
-POOL_RECYCLE = 300
+POOL_RECYCLE = 180
 
 
 def normalize_database_url(url: str) -> str:
@@ -74,7 +74,9 @@ def build_engine(url: str | None = None) -> AsyncEngine:
         pool_size=POOL_SIZE,
         max_overflow=MAX_OVERFLOW,
         pool_recycle=POOL_RECYCLE,
-        pool_pre_ping=True,
+        # Avoid paying an extra cross-region SELECT 1 RTT (~300ms+) on every checkout;
+        # pool_recycle=180 retires idle connections before Neon's ~5m idle timeout.
+        pool_pre_ping=False,
         connect_args=connect_args,
         echo=False,
     )

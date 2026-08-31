@@ -24,11 +24,16 @@ from services.sentence_splitter import SentenceBuffer
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-DEFAULT_FIRST_TOKEN_TIMEOUT_S = 4.0
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_PRIMARY_PROVIDER = "groq"
+DEFAULT_FIRST_TOKEN_TIMEOUT_S = 3.0
 DEFAULT_GROQ_FIRST_TOKEN_TIMEOUT_S = 6.0
+DEFAULT_GEMINI_FALLBACK_TIMEOUT_S = 8.0
 MAX_MOOD_PREFIX_CHARS = 64
+
+_gemini_client_cache: dict[tuple[str, int, int], Any] = {}
+_groq_client_cache: dict[tuple[str, int, int], Any] = {}
 
 ALLOWED_MOODS = frozenset(
     {"happy", "thoughtful", "enthusiastic", "neutral", "sad", "surprised", "warm"}
@@ -65,7 +70,7 @@ class TwinBrainError(RuntimeError):
 
 
 class _MissingApiKeyError(RuntimeError):
-    """Internal sentinel for missing GEMINI_API_KEY so fallback triggers immediately."""
+    """Internal sentinel for missing API key so fallback triggers immediately."""
 
 
 @dataclass(slots=True)
@@ -377,7 +382,7 @@ def build_system_prompt(
     )
 
 
-def _is_gemini_fallback_error(exc: BaseException) -> bool:
+def _is_fallback_error(exc: BaseException) -> bool:
     if isinstance(exc, (_MissingApiKeyError, TimeoutError, asyncio.TimeoutError)):
         return True
     if isinstance(exc, genai_errors.ServerError):
@@ -386,9 +391,14 @@ def _is_gemini_fallback_error(exc: BaseException) -> bool:
         code = getattr(exc, "code", None)
         return code == 429 or (isinstance(code, int) and 500 <= code < 600)
     status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    if isinstance(status_code, int) and (status_code == 429 or 500 <= status_code < 600):
+    if isinstance(status_code, int) and (status_code in (404, 429) or 500 <= status_code < 600):
+        return True
+    if isinstance(exc, (groq.APIConnectionError, groq.RateLimitError, groq.InternalServerError)):
         return True
     return False
+
+
+_is_gemini_fallback_error = _is_fallback_error
 
 
 async def _maybe_aclose(obj: Any) -> None:
@@ -453,7 +463,13 @@ def _make_default_gemini_stream(model_name: str) -> ProviderStreamFn:
         if not api_key:
             raise _MissingApiKeyError("GEMINI_API_KEY not configured")
 
-        client = genai.Client(api_key=api_key)
+        loop = asyncio.get_running_loop()
+        factory = genai.Client
+        cache_key = (api_key, id(loop), id(factory))
+        client = _gemini_client_cache.get(cache_key)
+        if client is None:
+            client = factory(api_key=api_key)
+            _gemini_client_cache[cache_key] = client
         try:
             response_stream = await client.aio.models.generate_content_stream(
                 model=model_name,
@@ -467,8 +483,10 @@ def _make_default_gemini_stream(model_name: str) -> ProviderStreamFn:
                 chunk_text = getattr(chunk, "text", None)
                 if chunk_text:
                     yield chunk_text
-        finally:
+        except Exception:
+            _gemini_client_cache.pop(cache_key, None)
             await _maybe_aclose(getattr(client, "aio", None))
+            raise
 
     return _stream
 
@@ -481,9 +499,15 @@ def _make_default_groq_stream(model_name: str) -> ProviderStreamFn:
     ) -> AsyncIterator[str]:
         api_key = os.environ.get("GROQ_API_KEY", "").strip()
         if not api_key:
-            raise TwinBrainError("GROQ_API_KEY not configured for fallback")
+            raise _MissingApiKeyError("GROQ_API_KEY not configured")
 
-        client = groq.AsyncGroq(api_key=api_key)
+        loop = asyncio.get_running_loop()
+        factory = groq.AsyncGroq
+        cache_key = (api_key, id(loop), id(factory))
+        client = _groq_client_cache.get(cache_key)
+        if client is None:
+            client = factory(api_key=api_key)
+            _groq_client_cache[cache_key] = client
         try:
             response_stream = await client.chat.completions.create(
                 model=model_name,
@@ -499,14 +523,16 @@ def _make_default_groq_stream(model_name: str) -> ProviderStreamFn:
                 content = getattr(delta, "content", None) if delta is not None else None
                 if content:
                     yield content
-        finally:
+        except Exception:
+            _groq_client_cache.pop(cache_key, None)
             await _maybe_aclose(client)
+            raise
 
     return _stream
 
 
 class TwinBrain:
-    """Unified streaming RAG + LLM brain with mood stripping and Groq fallback."""
+    """Unified streaming RAG + LLM brain with mood stripping and Groq-first routing."""
 
     def __init__(
         self,
@@ -518,6 +544,7 @@ class TwinBrain:
         groq_first_token_timeout_s: float = DEFAULT_GROQ_FIRST_TOKEN_TIMEOUT_S,
         gemini_model: str | None = None,
         groq_model: str | None = None,
+        primary_provider: str | None = None,
     ) -> None:
         self._search_fn = search_fn or search_memories
         self._gemini_model = gemini_model or os.environ.get(
@@ -526,6 +553,12 @@ class TwinBrain:
         self._groq_model = groq_model or os.environ.get(
             "GROQ_MODEL", DEFAULT_GROQ_MODEL
         )
+        raw_primary = (
+            primary_provider
+            if primary_provider is not None
+            else os.environ.get("LLM_PRIMARY", DEFAULT_PRIMARY_PROVIDER)
+        )
+        self._primary_provider = "gemini" if raw_primary.strip().lower() == "gemini" else "groq"
         self._gemini_stream_fn = gemini_stream_fn or _make_default_gemini_stream(
             self._gemini_model
         )
@@ -607,46 +640,67 @@ class TwinBrain:
         system_prompt = build_system_prompt(persona, memories, channel)
 
         active_stream: AsyncIterator[str] | None = None
-        provider = "gemini"
+        if self._primary_provider == "gemini":
+            primary_name, primary_fn, primary_timeout = (
+                "gemini",
+                self._gemini_stream_fn,
+                self._first_token_timeout_s,
+            )
+            fallback_name, fallback_fn, fallback_timeout = (
+                "groq",
+                self._groq_stream_fn,
+                self._groq_first_token_timeout_s,
+            )
+        else:
+            primary_name, primary_fn, primary_timeout = (
+                "groq",
+                self._groq_stream_fn,
+                self._first_token_timeout_s,
+            )
+            fallback_name, fallback_fn, fallback_timeout = (
+                "gemini",
+                self._gemini_stream_fn,
+                DEFAULT_GEMINI_FALLBACK_TIMEOUT_S,
+            )
+
+        provider = primary_name
         llm_start = time.perf_counter()
         first_chunk: str | None = None
         llm_ttft_ms = 0.0
 
         try:
-            active_stream = self._gemini_stream_fn(
-                system_prompt, safe_history, user_text
-            )
+            active_stream = primary_fn(system_prompt, safe_history, user_text)
             try:
                 first_chunk = await self._pull_first_chunk(
                     active_stream,
-                    timeout_s=self._first_token_timeout_s,
+                    timeout_s=primary_timeout,
                 )
                 llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000.0, 1)
             except Exception as exc:
                 await _maybe_aclose(active_stream)
                 active_stream = None
-                if not _is_gemini_fallback_error(exc):
+                if not _is_fallback_error(exc):
                     raise
                 logger.warning(
-                    "Gemini failed before first token (%s); falling back to Groq",
+                    "%s failed before first token (%s); falling back to %s",
+                    primary_name.capitalize(),
                     type(exc).__name__,
+                    fallback_name.capitalize(),
                 )
-                provider = "groq"
+                provider = fallback_name
                 llm_start = time.perf_counter()
-                active_stream = self._groq_stream_fn(
-                    system_prompt, safe_history, user_text
-                )
+                active_stream = fallback_fn(system_prompt, safe_history, user_text)
                 try:
                     first_chunk = await self._pull_first_chunk(
                         active_stream,
-                        timeout_s=self._groq_first_token_timeout_s,
+                        timeout_s=fallback_timeout,
                     )
                 except TwinBrainError:
                     raise
-                except Exception as groq_exc:
+                except Exception as fallback_exc:
                     raise TwinBrainError(
-                        f"Both Gemini and Groq failed: {groq_exc}"
-                    ) from groq_exc
+                        f"Both {primary_name.capitalize()} and {fallback_name.capitalize()} failed: {fallback_exc}"
+                    ) from fallback_exc
                 llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000.0, 1)
 
             mood_parser = _LeadingMoodParser()

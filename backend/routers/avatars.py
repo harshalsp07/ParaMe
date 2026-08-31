@@ -23,6 +23,7 @@ from services import budget
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 from services.jobs import JobDispatchError, JobManager
 from services.storage import R2Storage, _validate_key, _validate_segment
+from services.ttl_cache import bind_cache_key, public_cache
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +356,10 @@ async def publish_avatar(
         {"avatar_id": row.id, "persona_id": row.persona_id},
     )
     await db.commit()
+    clean_published_handle = str(row.handle).lower().strip()
+    public_cache.invalidate_where(
+        lambda k: isinstance(k, tuple) and len(k) >= 3 and k[0] == "avatar_public" and k[2] == clean_published_handle
+    )
 
     return {
         "avatar_id": str(row.id),
@@ -437,6 +442,17 @@ async def get_public_avatar(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    bind_id = bind_cache_key(db)
+    cache_key = ("avatar_public", bind_id, clean_handle) if bind_id is not None else None
+    if cache_key is not None:
+        hit, cached = public_cache.get(cache_key)
+        if hit:
+            return JSONResponse(
+                status_code=200,
+                content=cached,
+                headers={"Cache-Control": PUBLIC_AVATAR_CACHE_CONTROL},
+            )
+
     persona_result = await db.execute(
         text(
             """
@@ -491,12 +507,16 @@ async def get_public_avatar(
                 "version": int(active_row.version),
             }
 
+    payload = {
+        "active": active_payload,
+        "fallback_glb_url": getattr(persona, "avatar_glb_url", None),
+        "versions_count": versions_count,
+    }
+    if cache_key is not None:
+        public_cache.set(cache_key, payload, ttl_s=60.0)
+
     return JSONResponse(
         status_code=200,
-        content={
-            "active": active_payload,
-            "fallback_glb_url": getattr(persona, "avatar_glb_url", None),
-            "versions_count": versions_count,
-        },
+        content=payload,
         headers={"Cache-Control": PUBLIC_AVATAR_CACHE_CONTROL},
     )

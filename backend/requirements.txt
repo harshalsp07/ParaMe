@@ -6,7 +6,7 @@ livekit==0.18.2
 livekit-api==0.8.0
 google-genai>=1.10.0
 groq==0.14.0
-edge-tts==7.0.0
+edge-tts==7.4.2
 boto3==1.35.86
 asyncpg==0.30.0
 sqlalchemy[asyncio]==2.0.36
@@ -16,4 +16,5 @@ spotipy==2.24.0
 structlog==24.1.0
 prometheus-client==0.20.0
 pyjwt[crypto]>=2.9.0
+modal>=1.0.0
 pytest-asyncio>=0.24.0

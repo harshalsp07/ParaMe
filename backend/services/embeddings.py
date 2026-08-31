@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import math
@@ -15,6 +16,9 @@ logger = logging.getLogger(__name__)
 
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIMENSIONS = 768
+
+_REAL_GENAI_CLIENT = genai.Client
+_client_cache: dict[tuple[str, int], Any] = {}
 
 
 def validate_embedding(values: Sequence[Any] | None) -> list[float] | None:
@@ -79,9 +83,19 @@ async def embed_text(
         logger.debug("GEMINI_API_KEY not set; skipping embedding generation")
         return None
 
+    factory = genai.Client
+    use_cache = factory is _REAL_GENAI_CLIENT
     client: Any = None
+    cache_key: tuple[str, int] | None = None
+    if use_cache:
+        loop = asyncio.get_running_loop()
+        cache_key = (api_key, id(loop))
+        client = _client_cache.get(cache_key)
+    if client is None:
+        client = factory(api_key=api_key)
+        if use_cache and cache_key is not None:
+            _client_cache[cache_key] = client
     try:
-        client = genai.Client(api_key=api_key)
         response = await client.aio.models.embed_content(
             model=EMBEDDING_MODEL,
             contents=cleaned,
@@ -92,9 +106,12 @@ async def embed_text(
         )
     except Exception:
         logger.warning("Gemini embed_content call failed", exc_info=True)
+        if use_cache and cache_key is not None:
+            _client_cache.pop(cache_key, None)
+        await _maybe_aclose(client)
         return None
     finally:
-        if client is not None:
+        if not use_cache and client is not None:
             await _maybe_aclose(client)
 
     embeddings = getattr(response, "embeddings", None)

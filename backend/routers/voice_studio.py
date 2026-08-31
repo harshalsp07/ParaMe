@@ -21,6 +21,7 @@ from services import budget
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 from services.jobs import JobDispatchError, JobManager
 from services.storage import R2Storage, _validate_segment
+from services.ttl_cache import public_cache
 
 logger = logging.getLogger(__name__)
 
@@ -873,6 +874,14 @@ async def activate_voice_model(
         {"version": version, "persona_id": row.persona_id},
     )
     await db.commit()
+    public_cache.invalidate_where(
+        lambda k: isinstance(k, tuple)
+        and len(k) >= 3
+        and (
+            (k[0] in ("chat_persona", "tts_persona") and k[2] == str(row.handle).lower().strip())
+            or (k[0] == "voice_models" and k[2] == str(row.persona_id))
+        )
+    )
 
     return {
         "status": "activated",
