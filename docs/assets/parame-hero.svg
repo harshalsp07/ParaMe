@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">ParaMe — Open-source 3D AI digital twin platform</title>
+  <desc id="desc">ParaMe hero banner: your face, voice, memory and presence, online forever.</desc>
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#F2EFE6" opacity="0.07"/>
+    </pattern>
+    <radialGradient id="glow" cx="78%" cy="42%" r="48%">
+      <stop offset="0%" stop-color="#FF4A1C" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#FF4A1C" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#0B0B0A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF4A1C"/>
+      <stop offset="100%" stop-color="#C8A27A"/>
+    </linearGradient>
+    <clipPath id="panel">
+      <rect x="846" y="58" width="374" height="304" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <rect width="1280" height="420" fill="#0B0B0A"/>
+  <rect width="1280" height="420" fill="url(#dots)"/>
+  <rect width="1280" height="420" fill="url(#glow)"/>
+
+  <!-- Reticle corner ticks -->
+  <g stroke="#FF4A1C" stroke-width="2" fill="none" opacity="0.9">
+    <path d="M32 60V32h28"/>
+    <path d="M1248 60V32h-28"/>
+    <path d="M32 360v28h28"/>
+    <path d="M1248 360v28h-28"/>
+  </g>
+
+  <!-- Monogram -->
+  <g transform="translate(64 66)">
+    <rect width="58" height="58" rx="12" fill="#131311" stroke="#F2EFE6" stroke-opacity="0.18"/>
+    <text x="29" y="40" text-anchor="middle" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="30" font-weight="600" fill="#FF4A1C">P</text>
+  </g>
+
+  <!-- Eyebrow -->
+  <text x="142" y="84" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" letter-spacing="3.2" fill="#A3A096">DIGITAL SELF // PLATFORM 2.0</text>
+  <line x1="142" y1="100" x2="354" y2="100" stroke="url(#line)" stroke-width="2"/>
+
+  <!-- Title + tagline -->
+  <text x="64" y="214" font-family="Archivo, Inter, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="94" font-weight="700" letter-spacing="-3" fill="#F2EFE6">ParaMe</text>
+  <text x="68" y="258" font-family="Archivo, Inter, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="23" font-weight="500" letter-spacing="0.2" fill="#F2EFE6">Your face. Your voice. Your memory. Online forever.</text>
+  <text x="68" y="292" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" letter-spacing="0.9" fill="#A3A096">Open-source 3D AI twin · real-time WebRTC voice · singing · memory RAG · omnichannel</text>
+
+  <!-- Feature chips -->
+  <g font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="1.4" fill="#F2EFE6">
+    <rect x="68" y="322" width="150" height="30" rx="8" fill="#131311" stroke="#F2EFE6" stroke-opacity="0.18"/>
+    <text x="143" y="341" text-anchor="middle">3D TWIN / LAM</text>
+    <rect x="230" y="322" width="156" height="30" rx="8" fill="#FF4A1C"/>
+    <text x="308" y="341" text-anchor="middle" fill="#0B0B0A" font-weight="600">LIVEKIT VOICE</text>
+    <rect x="398" y="322" width="130" height="30" rx="8" fill="#131311" stroke="#F2EFE6" stroke-opacity="0.18"/>
+    <text x="463" y="341" text-anchor="middle">SING / RVC</text>
+    <rect x="540" y="322" width="144" height="30" rx="8" fill="#131311" stroke="#F2EFE6" stroke-opacity="0.18"/>
+    <text x="612" y="341" text-anchor="middle">PGVECTOR RAG</text>
+  </g>
+
+  <!-- Right panel: geometric twin schematic -->
+  <rect x="846" y="58" width="374" height="304" rx="18" fill="#131311" stroke="#F2EFE6" stroke-opacity="0.12"/>
+  <g clip-path="url(#panel)">
+    <rect x="846" y="58" width="374" height="304" fill="url(#dots)" opacity="0.8"/>
+    <!-- crosshair -->
+    <line x1="846" y1="210" x2="1220" y2="210" stroke="#F2EFE6" stroke-opacity="0.08"/>
+    <line x1="1033" y1="58" x2="1033" y2="362" stroke="#F2EFE6" stroke-opacity="0.08"/>
+    <!-- concentric reticle rings -->
+    <circle cx="1033" cy="204" r="112" fill="none" stroke="#F2EFE6" stroke-opacity="0.14"/>
+    <circle cx="1033" cy="204" r="88" fill="none" stroke="#FF4A1C" stroke-opacity="0.75" stroke-width="1.5"/>
+    <circle cx="1033" cy="204" r="66" fill="none" stroke="#F2EFE6" stroke-opacity="0.16" stroke-dasharray="3 7"/>
+    <!-- reticle ticks -->
+    <g stroke="#FF4A1C" stroke-width="1.5" opacity="0.85">
+      <path d="M1033 82v12M1033 314v12M911 204h12M1143 204h12"/>
+    </g>
+    <!-- Abstract twin: faceted head silhouette -->
+    <g fill="none" stroke-linejoin="round">
+      <path d="M1001 178c0-27 14-43 32-43s32 16 32 43c0 24-8 40-17 49l-15 15-15-15c-9-9-17-25-17-49z" fill="#1B1B18" stroke="#F2EFE6" stroke-opacity="0.55" stroke-width="1.4"/>
+      <path d="M1033 135v107M1005 184h56M1012 218c8 7 34 7 42 0" stroke="#F2EFE6" stroke-opacity="0.28" stroke-width="1"/>
+      <circle cx="1019" cy="190" r="2.5" fill="#FF4A1C" stroke="none"/>
+      <circle cx="1047" cy="190" r="2.5" fill="#FF4A1C" stroke="none"/>
+      <path d="M1022 231c7 5 15 5 22 0" stroke="#FF4A1C" stroke-width="1.6" stroke-linecap="round"/>
+    </g>
+    <!-- waveform -->
+    <g fill="#FF4A1C" opacity="0.9">
+      <rect x="920" y="292" width="3" height="12" rx="1.5"/>
+      <rect x="930" y="284" width="3" height="28" rx="1.5"/>
+      <rect x="940" y="276" width="3" height="44" rx="1.5"/>
+      <rect x="950" y="288" width="3" height="20" rx="1.5"/>
+      <rect x="960" y="280" width="3" height="36" rx="1.5"/>
+      <rect x="970" y="272" width="3" height="52" rx="1.5"/>
+      <rect x="980" y="286" width="3" height="24" rx="1.5"/>
+      <rect x="990" y="278" width="3" height="40" rx="1.5"/>
+      <rect x="1000" y="290" width="3" height="16" rx="1.5"/>
+      <rect x="1010" y="274" width="3" height="48" rx="1.5"/>
+      <rect x="1020" y="284" width="3" height="28" rx="1.5"/>
+      <rect x="1030" y="268" width="3" height="60" rx="1.5"/>
+      <rect x="1040" y="282" width="3" height="32" rx="1.5"/>
+      <rect x="1050" y="276" width="3" height="44" rx="1.5"/>
+      <rect x="1060" y="288" width="3" height="20" rx="1.5"/>
+      <rect x="1070" y="280" width="3" height="36" rx="1.5"/>
+      <rect x="1080" y="272" width="3" height="52" rx="1.5"/>
+      <rect x="1090" y="286" width="3" height="24" rx="1.5"/>
+      <rect x="1100" y="278" width="3" height="40" rx="1.5"/>
+      <rect x="1110" y="290" width="3" height="16" rx="1.5"/>
+      <rect x="1120" y="282" width="3" height="32" rx="1.5"/>
+      <rect x="1130" y="288" width="3" height="20" rx="1.5"/>
+      <rect x="1140" y="294" width="3" height="8" rx="1.5"/>
+    </g>
+    <text x="874" y="88" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" letter-spacing="1.6" fill="#A3A096">TWIN / REALTIME</text>
+    <text x="874" y="340" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" letter-spacing="1.4" fill="#A3A096">ARKIT-52 · 60HZ · RTC</text>
+    <circle cx="1188" cy="84" r="4" fill="#78C864"/>
+    <text x="1178" y="88" text-anchor="end" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" letter-spacing="1.2" fill="#78C864">LIVE</text>
+  </g>
+  <rect x="846" y="58" width="374" height="304" rx="18" fill="none" stroke="#F2EFE6" stroke-opacity="0.12"/>
+</svg>
