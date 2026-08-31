@@ -24,10 +24,14 @@ services:
   agent:
     restart: always
     mem_limit: 280m
+    cpu_shares: 1536
     environment:
       - PERSONA_HANDLE=${PERSONA_HANDLE:-harshal}
       - API_BASE_URL=http://backend:8000
       - LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0
+      - STT_PROVIDER=${STT_PROVIDER:-auto}
+      - STT_LANGUAGE=${STT_LANGUAGE:-en}
+      - TTS_STREAM_ENABLED=${TTS_STREAM_ENABLED:-1}
       - OMP_NUM_THREADS=1
       - OPENBLAS_NUM_THREADS=1
       - MKL_NUM_THREADS=1

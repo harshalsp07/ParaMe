@@ -46,6 +46,7 @@ services:
     container_name: parame_voice_agent
     restart: unless-stopped
     mem_limit: 280m
+    cpu_shares: 1536
     env_file:
       - path: ../.env
         required: false
@@ -55,6 +56,9 @@ services:
       - LIVEKIT_MODE=${LIVEKIT_MODE:-cloud}
       - LIVEKIT_AGENT_NAME=${LIVEKIT_AGENT_NAME:-parame-twin}
       - LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0
+      - STT_PROVIDER=${STT_PROVIDER:-auto}
+      - STT_LANGUAGE=${STT_LANGUAGE:-en}
+      - TTS_STREAM_ENABLED=${TTS_STREAM_ENABLED:-1}
     depends_on:
       - backend
     networks:
