@@ -2,7 +2,8 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useAuth, useUser, UserButton } from '@clerk/nextjs';
+import { useAuth, useUser } from '@/lib/auth-client';
+import { AccountMenu } from '@/components/auth/AccountMenu';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -173,12 +174,26 @@ export default function VoiceStudioPage() {
   const mountedRef = useRef(true);
   const recordReqIdRef = useRef(0);
 
+  const userId = user?.id ?? null;
+
   useEffect(() => {
-    if (!isLoaded || !user) return;
-    const defaultHandle = (user.username || 'harshal').toLowerCase();
-    setHandle((prev) => prev || defaultHandle);
-    setHandleInput((prev) => prev || defaultHandle);
-  }, [isLoaded, user]);
+    if (!isLoaded || !userId) return;
+    let cancelled = false;
+    void (async () => {
+      const token = await getToken();
+      if (!token || cancelled) return;
+      const res = await api.getBudgetMetrics(token);
+      if (cancelled) return;
+      const resolvedHandle = res.data?.persona_handle?.trim().toLowerCase() || '';
+      if (resolvedHandle) {
+        setHandle((prev) => prev || resolvedHandle);
+        setHandleInput((prev) => prev || resolvedHandle);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoaded, userId, getToken]);
 
   useEffect(() => {
     if (!handle) return;
@@ -186,7 +201,7 @@ export default function VoiceStudioPage() {
   }, [handle]);
 
   const loadScriptAndModels = useCallback(async () => {
-    if (!user || !handle) return;
+    if (!userId || !handle) return;
     const token = await getToken();
     if (!token) return;
 
@@ -207,13 +222,13 @@ export default function VoiceStudioPage() {
       setActiveVoiceVersion(modelsRes.data.active_voice_version);
     }
     setModelsLoading(false);
-  }, [user, handle, getToken]);
+  }, [userId, handle, getToken]);
 
   useEffect(() => {
-    if (isLoaded && user && handle) {
+    if (isLoaded && userId && handle) {
       void loadScriptAndModels();
     }
-  }, [isLoaded, user, handle, loadScriptAndModels]);
+  }, [isLoaded, userId, handle, loadScriptAndModels]);
 
   const cleanupAudioGraph = useCallback(() => {
     if (rafRef.current !== null) {
@@ -752,7 +767,7 @@ export default function VoiceStudioPage() {
             >
               Face Studio
             </Link>
-            <UserButton />
+            <AccountMenu afterSignOutUrl="/" align="right" />
           </div>
         </div>
       </header>

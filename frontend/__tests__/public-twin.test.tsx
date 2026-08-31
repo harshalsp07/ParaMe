@@ -374,7 +374,11 @@ describe('PublicTwin experience (/u/[username])', () => {
       expect(mockConnect).toHaveBeenCalledWith('wss://test.livekit.cloud', 'lk-jwt-token');
     });
     expect(mockVoiceBus.unlock).toHaveBeenCalled();
-    expect(mockSetMicrophoneEnabled).toHaveBeenCalledWith(true);
+    expect(mockSetMicrophoneEnabled).toHaveBeenCalledWith(true, {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    });
 
     const fakeMediaTrack = { kind: 'audio', id: 'track-1' } as unknown as MediaStreamTrack;
     act(() => {

@@ -63,6 +63,16 @@ body {
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  caret-color: var(--accent-signal);
+}
+
+::selection {
+  background-color: var(--accent-signal);
+  color: var(--accent-signal-ink);
+}
+
+a {
+  text-underline-offset: 0.2em;
 }
 
 :focus-visible {
@@ -70,97 +80,98 @@ body {
   outline-offset: 2px;
 }
 
-/* CALIPER Surface Grammar */
-.caliper-panel {
-  background-color: var(--bg-chassis);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-card);
-  transition:
-    border-color 160ms cubic-bezier(0.2, 0, 0, 1),
-    background-color 160ms cubic-bezier(0.2, 0, 0, 1);
-}
+@layer components {
+  .caliper-panel {
+    background-color: var(--bg-chassis);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-card);
+    transition:
+      border-color 160ms cubic-bezier(0.2, 0, 0, 1),
+      background-color 160ms cubic-bezier(0.2, 0, 0, 1);
+  }
 
-.caliper-panel:hover {
-  border-color: var(--border-strong);
-}
+  .caliper-panel:hover {
+    border-color: var(--border-strong);
+  }
 
-.caliper-dot-grid {
-  background-image: radial-gradient(var(--border-hairline) 1px, transparent 1px);
-  background-size: 20px 20px;
-}
+  .caliper-dot-grid {
+    background-image: radial-gradient(var(--border-hairline) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
 
-.caliper-btn-signal {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  background-color: var(--accent-signal);
-  color: var(--accent-signal-ink);
-  font-family: var(--font-sans), "Archivo", system-ui, sans-serif;
-  font-weight: 600;
-  font-size: 0.8125rem;
-  line-height: 1;
-  padding: 0.6875rem 1.125rem;
-  border-radius: var(--radius-control);
-  border: 1px solid transparent;
-  cursor: pointer;
-  transition:
-    background-color 140ms cubic-bezier(0.2, 0, 0, 1),
-    transform 140ms cubic-bezier(0.2, 0, 0, 1);
-}
+  .caliper-btn-signal {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    background-color: var(--accent-signal);
+    color: var(--accent-signal-ink);
+    font-family: var(--font-sans), "Archivo", system-ui, sans-serif;
+    font-weight: 600;
+    font-size: 0.8125rem;
+    line-height: 1;
+    padding: 0.6875rem 1.125rem;
+    border-radius: var(--radius-control);
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition:
+      background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      transform 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
 
-.caliper-btn-signal:hover {
-  background-color: var(--accent-signal-hover);
-}
+  .caliper-btn-signal:hover {
+    background-color: var(--accent-signal-hover);
+  }
 
-.caliper-btn-signal:active {
-  transform: translateY(1px);
-}
+  .caliper-btn-signal:active {
+    transform: translateY(1px);
+  }
 
-.caliper-btn-signal:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
+  .caliper-btn-signal:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
 
-.caliper-btn-ghost {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  background-color: transparent;
-  color: var(--ink-primary);
-  font-family: var(--font-sans), "Archivo", system-ui, sans-serif;
-  font-weight: 500;
-  font-size: 0.8125rem;
-  line-height: 1;
-  padding: 0.6875rem 1.125rem;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border-strong);
-  cursor: pointer;
-  transition:
-    background-color 140ms cubic-bezier(0.2, 0, 0, 1),
-    border-color 140ms cubic-bezier(0.2, 0, 0, 1),
-    color 140ms cubic-bezier(0.2, 0, 0, 1);
-}
+  .caliper-btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    background-color: transparent;
+    color: var(--ink-primary);
+    font-family: var(--font-sans), "Archivo", system-ui, sans-serif;
+    font-weight: 500;
+    font-size: 0.8125rem;
+    line-height: 1;
+    padding: 0.6875rem 1.125rem;
+    border-radius: var(--radius-control);
+    border: 1px solid var(--border-strong);
+    cursor: pointer;
+    transition:
+      background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      color 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
 
-.caliper-btn-ghost:hover {
-  background-color: var(--bg-raised);
-  border-color: var(--ink-muted);
-}
+  .caliper-btn-ghost:hover {
+    background-color: var(--bg-raised);
+    border-color: var(--ink-muted);
+  }
 
-.caliper-btn-ghost:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
+  .caliper-btn-ghost:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
 
-.caliper-label {
-  font-family: var(--font-mono), "IBM Plex Mono", ui-monospace, monospace;
-  font-size: 11px;
-  line-height: 1.2;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-muted);
+  .caliper-label {
+    font-family: var(--font-mono), "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11px;
+    line-height: 1.2;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-muted);
+  }
 }
 
 @keyframes marquee {

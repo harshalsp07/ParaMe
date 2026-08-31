@@ -5,29 +5,41 @@ import { BudgetMeter } from '@/components/dashboard/BudgetMeter';
 import OnboardingPage from '@/app/dashboard/onboarding/page';
 import DashboardPage from '@/app/dashboard/page';
 
-const mockGetToken = jest.fn(async () => 'clerk-test-jwt-123');
+const mockGetToken = jest.fn(async () => 'auth-test-jwt-123');
 const mockReplace = jest.fn();
 const mockSearchParams = new URLSearchParams();
 
 jest.mock('next/navigation', () => ({
-  useRouter: () => ({ replace: mockReplace }),
+  useRouter: () => ({ replace: mockReplace, push: jest.fn(), refresh: jest.fn() }),
   useSearchParams: () => mockSearchParams,
 }));
 
-jest.mock('@clerk/nextjs', () => ({
+jest.mock('@/lib/auth-client', () => ({
   useUser: () => ({
     isLoaded: true,
+    isSignedIn: true,
     user: {
-      username: 'ada',
+      id: 'user-ada',
+      email: 'ada@example.com',
+      name: 'Ada Lovelace',
       firstName: 'Ada',
+      fullName: 'Ada Lovelace',
+      username: 'ada',
+      imageUrl: null,
       primaryEmailAddress: { emailAddress: 'ada@example.com' },
     },
   }),
   useAuth: () => ({
     isLoaded: true,
+    isSignedIn: true,
+    userId: 'user-ada',
     getToken: mockGetToken,
+    signOut: jest.fn(async () => {}),
   }),
-  UserButton: () => <div data-testid="clerk-user-button" />,
+}));
+
+jest.mock('@/components/auth/AccountMenu', () => ({
+  AccountMenu: () => <div data-testid="account-menu" />,
 }));
 
 jest.mock('next/link', () => {
@@ -214,7 +226,7 @@ describe('OnboardingPage', () => {
     const [url, options] = (global.fetch as jest.Mock).mock.calls[0];
     expect(String(url)).toMatch(/\/api\/personas$/);
     expect(options.method).toBe('POST');
-    expect(options.headers.Authorization).toBe('Bearer clerk-test-jwt-123');
+    expect(options.headers.Authorization).toBe('Bearer auth-test-jwt-123');
 
     const body = JSON.parse(options.body);
     expect(body).toMatchObject({

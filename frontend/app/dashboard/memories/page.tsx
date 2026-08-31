@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { useAuth, useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@/lib/auth-client';
 import {
   Database,
   Loader2,
@@ -52,11 +52,13 @@ export default function MemoriesDashboardPage() {
     setMemories(data?.memories ?? []);
   }, []);
 
+  const userId = user?.id ?? null;
+
   useEffect(() => {
     let cancelled = false;
     async function init() {
       if (!isLoaded) return;
-      if (!user) {
+      if (!userId) {
         setLoading(false);
         return;
       }
@@ -89,7 +91,7 @@ export default function MemoriesDashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, isLoaded, getToken, loadMemories]);
+  }, [userId, isLoaded, getToken, loadMemories]);
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();

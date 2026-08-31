@@ -3,7 +3,7 @@
 import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useAuth, useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@/lib/auth-client';
 import {
   Activity,
   ArrowRight,
@@ -92,6 +92,8 @@ function DashboardInner() {
 
   // Channels state
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const loadedUserIdRef = React.useRef<string | null>(null);
+  const userId = user?.id ?? null;
 
   useEffect(() => {
     setTab(normalizeTab(searchParams.get('tab')));
@@ -111,8 +113,12 @@ function DashboardInner() {
 
     async function load() {
       if (!isLoaded) return;
-      if (!user) {
+      if (!userId) {
+        loadedUserIdRef.current = null;
         setLoading(false);
+        return;
+      }
+      if (loadedUserIdRef.current === userId) {
         return;
       }
 
@@ -156,17 +162,26 @@ function DashboardInner() {
         setHandle('');
         setPersona(null);
         setMissingPersona(true);
+        loadedUserIdRef.current = userId;
         setLoading(false);
         return;
       }
 
       setHandle(resolvedHandle);
-      const personaRes = await api.getPersona(resolvedHandle);
+      const [personaRes, avRes, voRes] = await Promise.all([
+        api.getPersona(resolvedHandle),
+        api.avatars.versions(resolvedHandle, token),
+        api.voice.listModels(resolvedHandle, token),
+      ]);
       if (cancelled) return;
+
+      if (avRes.data) setAvatarInfo(avRes.data);
+      if (voRes.data) setVoiceInfo(voRes.data);
 
       if (!personaRes.data) {
         setPersona(null);
         setMissingPersona(false);
+        loadedUserIdRef.current = userId;
         setLoading(false);
         return;
       }
@@ -186,17 +201,7 @@ function DashboardInner() {
         Math.round((typeof traits.verbosity === 'number' ? traits.verbosity : 0.5) * 100),
       ]);
 
-      if (token) {
-        const [avRes, voRes] = await Promise.all([
-          api.avatars.versions(resolvedHandle, token),
-          api.voice.listModels(resolvedHandle, token),
-        ]);
-        if (!cancelled) {
-          if (avRes.data) setAvatarInfo(avRes.data);
-          if (voRes.data) setVoiceInfo(voRes.data);
-        }
-      }
-
+      loadedUserIdRef.current = userId;
       setLoading(false);
     }
 
@@ -204,7 +209,7 @@ function DashboardInner() {
     return () => {
       cancelled = true;
     };
-  }, [user, isLoaded, getToken]);
+  }, [userId, isLoaded, getToken]);
 
   const handleSavePersonality = async () => {
     if (!persona) return;
@@ -335,6 +340,19 @@ function DashboardInner() {
   const activeVoiceVer = voiceInfo?.active_voice_version ?? 0;
   const activeVoiceModels = (voiceInfo?.models ?? []).filter((m) => m.active);
   const email = user.primaryEmailAddress?.emailAddress || null;
+  const savedTraits = (persona?.traits || {}) as Record<string, number>;
+  const savedHumor = Math.round((typeof savedTraits.humor === 'number' ? savedTraits.humor : 0.7) * 100);
+  const savedFormality = Math.round((typeof savedTraits.formality === 'number' ? savedTraits.formality : 0.35) * 100);
+  const savedVerbosity = Math.round((typeof savedTraits.verbosity === 'number' ? savedTraits.verbosity : 0.5) * 100);
+  const isPersonalityDirty = Boolean(
+    persona &&
+      (displayName.trim() !== (persona.display_name || '').trim() ||
+        bio !== (persona.bio || '') ||
+        systemPrompt !== (persona.system_prompt || '') ||
+        humor[0] !== savedHumor ||
+        formality[0] !== savedFormality ||
+        verbosity[0] !== savedVerbosity)
+  );
 
   return (
     <div className="flex min-h-screen flex-col bg-void text-ink-primary lg:flex-row">
@@ -396,100 +414,85 @@ function DashboardInner() {
 
           {tab === 'overview' && (
             <div className="space-y-6">
-              {/* Top KPI row */}
-              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                <Card>
-                  <CardHeader className="pb-2">
-                    <div className="flex items-center justify-between">
+              {/* Calm hairline-divided KPI strip */}
+              <div className="overflow-hidden rounded-card border border-hairline bg-chassis">
+                <div className="grid divide-y divide-hairline sm:grid-cols-2 sm:divide-y-0 sm:divide-x xl:grid-cols-4">
+                  <div className="px-5 py-5 space-y-2">
+                    <div className="flex items-center justify-between text-ink-muted">
                       <span className="caliper-label">Conversations</span>
-                      <MessageSquare className="h-3.5 w-3.5 text-ink-muted" />
+                      <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
                     </div>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
+                    <div className="font-mono text-3xl font-medium tabular-nums text-ink-primary">
                       {budgetData ? budgetData.counts.conversations : '—'}
                     </div>
-                    <p className="mt-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
-                      Unique sessions
-                    </p>
-                  </CardContent>
-                </Card>
+                    <p className="text-xs text-ink-muted">Unique visitor sessions</p>
+                  </div>
 
-                <Card>
-                  <CardHeader className="pb-2">
-                    <div className="flex items-center justify-between">
+                  <div className="px-5 py-5 space-y-2">
+                    <div className="flex items-center justify-between text-ink-muted">
                       <span className="caliper-label">Songs</span>
-                      <Music2 className="h-3.5 w-3.5 text-ink-muted" />
+                      <Music2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </div>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
+                    <div className="font-mono text-3xl font-medium tabular-nums text-ink-primary">
                       {budgetData ? budgetData.counts.songs : '—'}
                     </div>
                     <Link
                       href="/dashboard/songs"
-                      className="mt-1 inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.06em] text-signal hover:underline"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-signal hover:underline"
                     >
-                      Open vault <ArrowRight className="h-3 w-3" />
+                      Open tracks <ArrowRight className="h-3 w-3" aria-hidden="true" />
                     </Link>
-                  </CardContent>
-                </Card>
+                  </div>
 
-                <Card>
-                  <CardHeader className="pb-2">
-                    <div className="flex items-center justify-between">
+                  <div className="px-5 py-5 space-y-2">
+                    <div className="flex items-center justify-between text-ink-muted">
                       <span className="caliper-label">Memories</span>
-                      <Database className="h-3.5 w-3.5 text-ink-muted" />
+                      <Database className="h-3.5 w-3.5" aria-hidden="true" />
                     </div>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
+                    <div className="font-mono text-3xl font-medium tabular-nums text-ink-primary">
                       {budgetData ? budgetData.counts.memories : '—'}
                     </div>
                     <Link
                       href="/dashboard/memories"
-                      className="mt-1 inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.06em] text-signal hover:underline"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-signal hover:underline"
                     >
-                      Manage RAG <ArrowRight className="h-3 w-3" />
+                      Manage vault <ArrowRight className="h-3 w-3" aria-hidden="true" />
                     </Link>
-                  </CardContent>
-                </Card>
+                  </div>
 
-                <Card>
-                  <CardHeader className="pb-2">
-                    <div className="flex items-center justify-between">
+                  <div className="px-5 py-5 space-y-2">
+                    <div className="flex items-center justify-between text-ink-muted">
                       <span className="caliper-label">Measured Latency</span>
-                      <Activity className="h-3.5 w-3.5 text-state-live" />
+                      <Activity className="h-3.5 w-3.5 text-state-live" aria-hidden="true" />
                     </div>
-                  </CardHeader>
-                  <CardContent>
                     {latency && latency.p50_ms !== null ? (
                       <>
-                        <div className="font-mono text-2xl font-medium tabular-nums text-ink-primary">
-                          {Math.round(latency.p50_ms)} ms
+                        <div className="font-mono text-3xl font-medium tabular-nums text-ink-primary">
+                          {Math.round(latency.p50_ms)}
+                          <span className="ml-1 text-xs font-normal text-ink-secondary">ms</span>
                         </div>
-                        <p className="mt-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted tabular-nums">
-                          P95 {latency.p95_ms !== null ? `${Math.round(latency.p95_ms)} ms` : '—'} · N={latency.sample_count}
+                        <p className="font-mono text-[11px] text-ink-muted tabular-nums">
+                          p95 {latency.p95_ms !== null ? `${Math.round(latency.p95_ms)} ms` : '—'} · N={latency.sample_count}
                         </p>
                       </>
                     ) : (
                       <>
-                        <div className="font-mono text-lg font-medium text-ink-secondary">
+                        <div className="font-mono text-2xl font-medium text-ink-secondary">
                           Collecting
                         </div>
-                        <p className="mt-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted tabular-nums">
+                        <p className="font-mono text-[11px] text-ink-muted tabular-nums">
                           {latency?.sample_count ?? 0}/10 samples (30d)
                         </p>
                       </>
                     )}
-                  </CardContent>
-                </Card>
+                  </div>
+                </div>
               </div>
 
-              {/* Budget + Active Models */}
-              <div className="grid gap-4 lg:grid-cols-3">
+              {/* Budget + Readiness & Active Builds */}
+              <div className="grid gap-5 lg:grid-cols-12">
                 <BudgetMeter
-                  className="lg:col-span-2"
+                  className="lg:col-span-7"
                   provider={budgetData?.provider || 'modal'}
                   spentCents={budgetData ? budgetData.spent_cents : null}
                   capCents={budgetData ? budgetData.cap_cents : null}
@@ -497,40 +500,73 @@ function DashboardInner() {
                   error={budgetError}
                 />
 
-                <Card>
-                  <CardHeader>
+                <Card className="lg:col-span-5">
+                  <CardHeader className="pb-3">
                     <CardTitle>Active Studio Builds</CardTitle>
-                    <CardDescription>Live face &amp; voice versions</CardDescription>
+                    <CardDescription>Live face, voice, and persona configuration</CardDescription>
                   </CardHeader>
-                  <CardContent className="space-y-4">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="caliper-label">Face Version</div>
-                        <div className="mt-0.5 font-mono text-xs text-ink-primary">
+                  <CardContent className="divide-y divide-hairline pt-0">
+                    <div className="flex items-center justify-between gap-3 py-3.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-xs font-medium text-ink-primary">
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${activeAvatar ? 'bg-state-live' : 'bg-ink-muted'}`}
+                            aria-hidden="true"
+                          />
+                          <span>Face</span>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-ink-secondary">
                           {activeAvatar
                             ? `v${activeAvatar.version} · ${activeAvatar.kind.toUpperCase()}`
-                            : 'Default GLB'}
+                            : 'Default GLB mesh'}
                         </div>
                       </div>
-                      <Link href="/dashboard/face" className="caliper-btn-ghost px-3 py-1.5 text-[11px]">
-                        <Camera className="h-3.5 w-3.5" />
-                        <span>Studio</span>
+                      <Link href="/dashboard/face" className="caliper-btn-ghost shrink-0 px-3 py-1.5 text-xs">
+                        <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Open</span>
                       </Link>
                     </div>
-                    <Separator />
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="caliper-label">Voice Version</div>
-                        <div className="mt-0.5 font-mono text-xs text-ink-primary">
+                    <div className="flex items-center justify-between gap-3 py-3.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-xs font-medium text-ink-primary">
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${activeVoiceVer > 0 ? 'bg-state-live' : 'bg-ink-muted'}`}
+                            aria-hidden="true"
+                          />
+                          <span>Voice</span>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-ink-secondary">
                           {activeVoiceVer > 0
                             ? `v${activeVoiceVer} · ${activeVoiceModels.length} tier${activeVoiceModels.length === 1 ? '' : 's'}`
-                            : 'T3 Edge-TTS'}
+                            : 'Default Edge-TTS'}
                         </div>
                       </div>
-                      <Link href="/dashboard/voice" className="caliper-btn-ghost px-3 py-1.5 text-[11px]">
-                        <Mic className="h-3.5 w-3.5" />
-                        <span>Studio</span>
+                      <Link href="/dashboard/voice" className="caliper-btn-ghost shrink-0 px-3 py-1.5 text-xs">
+                        <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Open</span>
                       </Link>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 pt-3.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-xs font-medium text-ink-primary">
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${persona ? 'bg-state-live' : 'bg-ink-muted'}`}
+                            aria-hidden="true"
+                          />
+                          <span>Personality</span>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-ink-secondary">
+                          {persona ? `@${persona.handle}` : 'Not created'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectTab('personality')}
+                        className="caliper-btn-ghost shrink-0 px-3 py-1.5 text-xs"
+                      >
+                        <Sliders className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Tune</span>
+                      </button>
                     </div>
                   </CardContent>
                 </Card>
@@ -552,7 +588,9 @@ function DashboardInner() {
                         Tune traits and system prompt. Preview unsaved drafts live before publishing.
                       </CardDescription>
                     </div>
-                    <Badge variant="secondary">Draft Live</Badge>
+                    <Badge variant={isPersonalityDirty ? 'warning' : 'secondary'}>
+                      {isPersonalityDirty ? 'Unsaved changes' : 'Saved'}
+                    </Badge>
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-5">
@@ -577,11 +615,11 @@ function DashboardInner() {
 
                   <Separator />
 
-                  <div className="space-y-4">
+                  <div className="space-y-5">
                     <div className="space-y-2">
-                      <div className="flex justify-between font-mono text-[11px] uppercase tracking-[0.06em]">
+                      <div className="flex items-center justify-between text-xs">
                         <Label htmlFor="trait-humor">Humor</Label>
-                        <span className="tabular-nums text-signal">{humor[0]}%</span>
+                        <span className="font-mono text-[11px] tabular-nums text-signal">{humor[0]}%</span>
                       </div>
                       <Slider
                         id="trait-humor"
@@ -590,11 +628,15 @@ function DashboardInner() {
                         min={0}
                         max={100}
                       />
+                      <div className="flex justify-between text-[11px] text-ink-muted">
+                        <span>Dry &amp; direct</span>
+                        <span>Playful</span>
+                      </div>
                     </div>
                     <div className="space-y-2">
-                      <div className="flex justify-between font-mono text-[11px] uppercase tracking-[0.06em]">
+                      <div className="flex items-center justify-between text-xs">
                         <Label htmlFor="trait-formality">Formality</Label>
-                        <span className="tabular-nums text-signal">{formality[0]}%</span>
+                        <span className="font-mono text-[11px] tabular-nums text-signal">{formality[0]}%</span>
                       </div>
                       <Slider
                         id="trait-formality"
@@ -603,11 +645,15 @@ function DashboardInner() {
                         min={0}
                         max={100}
                       />
+                      <div className="flex justify-between text-[11px] text-ink-muted">
+                        <span>Casual</span>
+                        <span>Formal</span>
+                      </div>
                     </div>
                     <div className="space-y-2">
-                      <div className="flex justify-between font-mono text-[11px] uppercase tracking-[0.06em]">
+                      <div className="flex items-center justify-between text-xs">
                         <Label htmlFor="trait-verbosity">Verbosity</Label>
-                        <span className="tabular-nums text-signal">{verbosity[0]}%</span>
+                        <span className="font-mono text-[11px] tabular-nums text-signal">{verbosity[0]}%</span>
                       </div>
                       <Slider
                         id="trait-verbosity"
@@ -616,6 +662,10 @@ function DashboardInner() {
                         min={0}
                         max={100}
                       />
+                      <div className="flex justify-between text-[11px] text-ink-muted">
+                        <span>Concise</span>
+                        <span>Detailed</span>
+                      </div>
                     </div>
                   </div>
 
@@ -662,7 +712,7 @@ function DashboardInner() {
                 <CardHeader>
                   <CardTitle>Live Sample Preview</CardTitle>
                   <CardDescription>
-                    Calls <code className="font-mono text-ink-primary">POST /api/twin/chat</code> with unsaved draft traits. Does not log to analytics.
+                    Test unsaved traits and system prompt in a sandbox turn without logging to analytics.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="flex-1 space-y-4">
@@ -754,12 +804,12 @@ function DashboardInner() {
                         <Bot className="h-4 w-4 text-ink-muted" />
                         Telegram &amp; Live Takeover
                       </CardTitle>
-                      <Badge variant="success">Active</Badge>
+                      <Badge variant="secondary">Webhook ready</Badge>
                     </div>
                   </CardHeader>
                   <CardContent>
                     <p className="text-xs leading-relaxed text-ink-secondary">
-                      Transcribes incoming voice notes and pings your Telegram with a one-click takeover console link whenever VIP or contract topics arise.
+                      Once a bot token is set on the backend, incoming voice notes transcribe automatically and send a takeover link when VIP or contract topics arise.
                     </p>
                   </CardContent>
                 </Card>
@@ -771,12 +821,12 @@ function DashboardInner() {
                         <MessageSquare className="h-4 w-4 text-ink-muted" />
                         WhatsApp Cloud API
                       </CardTitle>
-                      <Badge variant="secondary">Configured</Badge>
+                      <Badge variant="secondary">Webhook ready</Badge>
                     </div>
                   </CardHeader>
                   <CardContent>
                     <p className="text-xs leading-relaxed text-ink-secondary">
-                      Responds to inbound service conversations through the Meta Cloud API webhook with full RAG memory recall.
+                      Connect Meta Cloud API credentials to answer inbound WhatsApp threads using the same RAG memory vault.
                     </p>
                   </CardContent>
                 </Card>

@@ -164,8 +164,9 @@ describe('CALIPER design system tokens and anti-blue/violet guard', () => {
     expect(layout).toContain('IBM_Plex_Mono');
     expect(layout).toContain("variable: '--font-sans'");
     expect(layout).toContain("variable: '--font-mono'");
-    expect(layout).toContain("colorPrimary: '#FF4A1C'");
-    expect(layout).toContain("colorBackground: '#131311'");
+    expect(layout).toContain('content="#FF4A1C"');
+    expect(layout).toContain('content="#131311"');
+    expect(layout).not.toContain('ClerkProvider');
     expect(layout).not.toContain('grain-overlay');
   });
 

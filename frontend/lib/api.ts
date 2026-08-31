@@ -115,6 +115,7 @@ export type StreamEvent =
       tier?: string;
       phonemes?: PhonemeEvent[];
       cached?: boolean;
+      tts_error?: string;
     }
   | {
       type: 'done';
@@ -379,6 +380,7 @@ function toStreamEvent(eventName: string, rawJson: string): StreamEvent | null {
           ? { phonemes: payload.phonemes as PhonemeEvent[] }
           : {}),
         ...(typeof payload.cached === 'boolean' ? { cached: payload.cached } : {}),
+        ...(typeof payload.tts_error === 'string' ? { tts_error: payload.tts_error } : {}),
       };
     case 'done':
       return {

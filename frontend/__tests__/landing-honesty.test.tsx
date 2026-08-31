@@ -218,9 +218,9 @@ describe('Task 22: landing page honesty, CALIPER restyle, and shareable song pag
     for (const link of buildLinks) {
       expect(link).toHaveAttribute('href', '/dashboard/onboarding');
     }
-    expect(screen.getByText(/01 FACE \/ LAM/i)).toBeInTheDocument();
-    expect(screen.getByText(/02 VOICE \/ S1·PIPER/i)).toBeInTheDocument();
-    expect(screen.getByText(/03 SING \/ ACE\+RVC/i)).toBeInTheDocument();
+    expect(screen.getByText(/3D Likeness/i)).toBeInTheDocument();
+    expect(screen.getByText(/Voice & Consent/i)).toBeInTheDocument();
+    expect(screen.getByText(/Original Singing/i)).toBeInTheDocument();
     expect(screen.getByTestId('twin-stage')).toHaveAttribute('data-mode', 'idle');
     expect(screen.getByTestId('song-player-song-1')).toBeInTheDocument();
 

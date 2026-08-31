@@ -2,7 +2,8 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useAuth, useUser, UserButton } from '@clerk/nextjs';
+import { useAuth, useUser } from '@/lib/auth-client';
+import { AccountMenu } from '@/components/auth/AccountMenu';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -177,16 +178,30 @@ export default function FaceStudioPage() {
     };
   }, []);
 
+  const userId = user?.id ?? null;
+
   useEffect(() => {
-    if (!isLoaded || !user) return;
-    const defaultHandle = (user.username || 'harshal').toLowerCase();
-    setHandle((prev) => prev || defaultHandle);
-    setHandleInput((prev) => prev || defaultHandle);
-  }, [isLoaded, user]);
+    if (!isLoaded || !userId) return;
+    let cancelled = false;
+    void (async () => {
+      const token = await getToken();
+      if (!token || cancelled) return;
+      const res = await api.getBudgetMetrics(token);
+      if (cancelled) return;
+      const resolvedHandle = res.data?.persona_handle?.trim().toLowerCase() || '';
+      if (resolvedHandle) {
+        setHandle((prev) => prev || resolvedHandle);
+        setHandleInput((prev) => prev || resolvedHandle);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoaded, userId, getToken]);
 
   const loadAvatarState = useCallback(
     async (targetHandle: string, preferredVersionId?: string) => {
-      if (!targetHandle || !user) return;
+      if (!targetHandle || !userId) return;
       const token = await getToken();
       if (!token || !mountedRef.current) return;
 
@@ -210,14 +225,14 @@ export default function FaceStudioPage() {
         });
       }
     },
-    [user, getToken]
+    [userId, getToken]
   );
 
   useEffect(() => {
-    if (isLoaded && user && handle) {
+    if (isLoaded && userId && handle) {
       void loadAvatarState(handle);
     }
-  }, [isLoaded, user, handle, loadAvatarState]);
+  }, [isLoaded, userId, handle, loadAvatarState]);
 
   const stopCamera = useCallback(() => {
     cameraReqIdRef.current += 1;
@@ -714,7 +729,7 @@ export default function FaceStudioPage() {
             >
               Voice Studio
             </Link>
-            <UserButton />
+            <AccountMenu afterSignOutUrl="/" align="right" />
           </div>
         </div>
       </header>

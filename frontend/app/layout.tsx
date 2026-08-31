@@ -1,8 +1,6 @@
 import './globals.css';
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Archivo, IBM_Plex_Mono } from 'next/font/google';
-import { ClerkProvider } from '@clerk/nextjs';
-import { dark } from '@clerk/themes';
 
 const archivo = Archivo({
   subsets: ['latin'],
@@ -18,13 +16,18 @@ const ibmPlexMono = IBM_Plex_Mono({
   display: 'swap',
 });
 
+export const viewport: Viewport = {
+  themeColor: '#131311',
+};
+
 export const metadata: Metadata = {
-  title: 'ParaMe — Omnichannel AI Persona & 3D Digital Twin',
+  title: 'ParaMe — Your Interactive 3D Digital Twin',
   description:
-    'Create your photorealistic 3D digital twin with cloned voice, multimodal memory RAG, and omnichannel WebRTC calling.',
+    'Turn a portrait and consented voice recordings into a live 3D digital twin that speaks, remembers, and sings in the browser.',
   icons: {
-    icon: [{ url: '/favicon.svg', type: 'image/svg+xml' }],
-    apple: [{ url: '/favicon.svg', type: 'image/svg+xml' }],
+    icon: [{ url: '/favicon.svg?v=2', type: 'image/svg+xml' }],
+    shortcut: [{ url: '/favicon.svg?v=2', type: 'image/svg+xml' }],
+    apple: [{ url: '/favicon.svg?v=2', type: 'image/svg+xml' }],
   },
 };
 
@@ -33,46 +36,16 @@ export default function RootLayout({
 }: {
   children: React.ReactNode;
 }) {
-  const clerkPubKey =
-    process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY || 'pk_test_Y2xlcmsuaGVyby5kZXYk';
-
   return (
-    <ClerkProvider
-      publishableKey={clerkPubKey}
-      appearance={{
-        baseTheme: dark,
-        variables: {
-          colorPrimary: '#FF4A1C',
-          colorBackground: '#131311',
-          colorInputBackground: '#1B1B18',
-          colorInputText: '#F2EFE6',
-          colorText: '#F2EFE6',
-          colorTextSecondary: '#A3A096',
-          borderRadius: '10px',
-          fontFamily: 'var(--font-sans), Archivo, sans-serif',
-        },
-        elements: {
-          card: 'bg-chassis border border-hairline rounded-[14px] shadow-none',
-          formButtonPrimary:
-            'bg-signal hover:bg-signal-hover text-signal-ink font-semibold rounded-[10px] transition-colors duration-150 ease-detent',
-          headerTitle: 'text-ink-primary font-semibold text-lg',
-          headerSubtitle: 'text-ink-secondary text-xs',
-          socialButtonsBlockButton:
-            'border border-strong hover:bg-raised text-ink-primary rounded-[10px] transition-colors duration-150 ease-detent',
-          formFieldInput:
-            'bg-well border border-hairline focus:border-signal text-ink-primary rounded-[10px]',
-          footerActionLink: 'text-signal hover:text-signal-hover font-medium',
-        },
-      }}
-    >
-      <html lang="en" className={`dark ${archivo.variable} ${ibmPlexMono.variable}`}>
-        <head>
-          <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-        </head>
-        <body className="bg-void text-ink-primary font-sans antialiased min-h-screen">
-          {children}
-        </body>
-      </html>
-    </ClerkProvider>
+    <html lang="en" className={`dark ${archivo.variable} ${ibmPlexMono.variable}`}>
+      <head>
+        <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml" />
+        <meta name="color-primary" content="#FF4A1C" />
+        <meta name="color-background" content="#131311" />
+      </head>
+      <body className="bg-void text-ink-primary font-sans antialiased min-h-screen">
+        {children}
+      </body>
+    </html>
   );
 }

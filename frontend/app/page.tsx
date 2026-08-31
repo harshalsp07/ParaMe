@@ -1,6 +1,6 @@
 import React from 'react';
 import Link from 'next/link';
-import { ArrowRight, ArrowUpRight, Layers, Mic, Music2 } from 'lucide-react';
+import { ArrowRight, ArrowUpRight } from 'lucide-react';
 import type {
   AvatarMetadataResponse,
   Persona,
@@ -9,6 +9,8 @@ import type {
 } from '@/lib/api';
 import { LandingStageClient } from '@/components/landing/LandingStageClient';
 import { LandingSongGallery } from '@/components/landing/LandingSongGallery';
+import { SiteHeader } from '@/components/SiteHeader';
+import { BrandWordmark } from '@/components/BrandMark';
 
 const API_BASE =
   process.env.API_BASE_URL ||
@@ -54,148 +56,26 @@ export default async function HomePage() {
 
   return (
     <div className="min-h-screen bg-void text-ink-primary flex flex-col">
-      {/* Header */}
-      <header className="sticky top-0 z-50 border-b border-hairline bg-[color-mix(in_srgb,var(--bg-void)_88%,transparent)] backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-6 py-4">
-          <Link href="/" className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-[var(--radius-badge)] border border-strong bg-chassis font-mono text-sm font-semibold text-signal">
-              P
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-base font-semibold tracking-tight text-ink-primary">
-                ParaMe
-              </span>
-              <span className="rounded-[var(--radius-badge)] border border-hairline bg-well px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
-                2.0
-              </span>
-            </div>
-          </Link>
-
-          <nav className="hidden items-center gap-7 font-mono text-xs text-ink-secondary md:flex">
-            <a
-              href="#chapter-face"
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
-            >
-              01/FACE
-            </a>
-            <a
-              href="#chapter-voice"
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
-            >
-              02/VOICE
-            </a>
-            <a
-              href="#chapter-sing"
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
-            >
-              03/SING
-            </a>
-            <Link
-              href="/about"
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
-            >
-              /about
-            </Link>
-            <Link
-              href="/docs"
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
-            >
-              /docs
-            </Link>
-          </nav>
-
-          <div className="flex items-center gap-2.5">
-            <Link href="/dashboard/onboarding" className="caliper-btn-ghost hidden sm:inline-flex">
-              Build yours
-            </Link>
-            <Link href={`/u/${FEATURED_HANDLE}?action=talk`} className="caliper-btn-signal">
-              <span>Talk to Harshal</span>
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </Link>
-          </div>
-        </div>
-      </header>
+      <SiteHeader active="home" featuredHandle={FEATURED_HANDLE} />
 
       <main className="flex-1">
-        {/* Asymmetric Split Hero */}
-        <section className="border-b border-hairline caliper-dot-grid">
-          <div className="mx-auto grid max-w-7xl gap-12 px-6 py-16 lg:grid-cols-12 lg:items-center lg:py-24">
-            <div className="space-y-7 lg:col-span-7">
-              <div className="inline-flex items-center gap-2 rounded-[var(--radius-badge)] border border-hairline bg-chassis px-3 py-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-secondary">
-                <span className="h-1.5 w-1.5 rounded-full bg-signal" aria-hidden="true" />
-                <span>AI Digital Twin · 3D Gaussian Head · Dual-Tier Voice</span>
+        {/* Hero — open obsidian canvas, single focal portrait stage */}
+        <section className="border-b border-hairline">
+          <div className="mx-auto grid max-w-7xl gap-12 px-6 py-14 lg:grid-cols-12 lg:items-center lg:gap-16 lg:py-20">
+            <div className="space-y-8 lg:col-span-6">
+              <div className="space-y-5">
+                <h1 className="text-4xl font-semibold tracking-[-0.03em] text-ink-primary leading-[1.05] sm:text-5xl lg:text-[3.5rem]">
+                  Your digital twin, built to look, speak, and sing like you.
+                </h1>
+
+                <p className="max-w-lg text-[16px] leading-relaxed text-ink-secondary">
+                  Turn a single portrait and consented voice takes into an interactive AI digital
+                  twin that runs right in the browser, remembers real context, and performs
+                  original tracks in your timbre.
+                </p>
               </div>
 
-              <h1 className="text-4xl font-bold tracking-tight text-ink-primary leading-[1.06] sm:text-5xl lg:text-6xl">
-                An AI digital twin built from real geometry, real voice models, and measured telemetry.
-              </h1>
-
-              <p className="max-w-2xl text-base leading-relaxed text-ink-secondary">
-                ParaMe turns a portrait and consented voice recordings into an interactive AI digital
-                twin. It renders in the browser via a lazy-loaded Gaussian splat or GLB mesh, speaks
-                through a unified lip-sync audio bus, and performs original songs generated from
-                your own vocal timbre.
-              </p>
-
-              {/* Honest Live Metrics Readout */}
-              <div className="rounded-[var(--radius-card)] border border-hairline bg-chassis p-4 sm:p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
-                  <span className="caliper-label">PUBLIC END-TO-END LATENCY (30D)</span>
-                  <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted tabular-nums">
-                    SOURCE: /api/metrics/public
-                  </span>
-                </div>
-
-                {hasMeasuredLatency ? (
-                  <div className="mt-4 grid grid-cols-3 gap-4 font-mono">
-                    <div>
-                      <div className="text-[10px] uppercase tracking-[0.08em] text-ink-muted">
-                        p50
-                      </div>
-                      <div className="mt-1 text-2xl font-semibold tabular-nums text-ink-primary">
-                        {metricsRes!.p50_ms!.toFixed(1)}
-                        <span className="ml-1 text-xs font-normal text-ink-secondary">ms</span>
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] uppercase tracking-[0.08em] text-ink-muted">
-                        p95
-                      </div>
-                      <div className="mt-1 text-2xl font-semibold tabular-nums text-ink-primary">
-                        {metricsRes!.p95_ms!.toFixed(1)}
-                        <span className="ml-1 text-xs font-normal text-ink-secondary">ms</span>
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] uppercase tracking-[0.08em] text-ink-muted">
-                        SAMPLES
-                      </div>
-                      <div className="mt-1 text-2xl font-semibold tabular-nums text-state-live">
-                        {sampleCount}{' '}
-                        <span className="text-xs font-normal text-ink-secondary">samples</span>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <span
-                        className="h-2 w-2 rounded-full bg-state-warn"
-                        aria-hidden="true"
-                      />
-                      <span className="font-mono text-xs font-semibold uppercase tracking-[0.08em] text-state-warn">
-                        LIVE BENCHMARK COLLECTING
-                      </span>
-                    </div>
-                    <span className="font-mono text-xs tabular-nums text-ink-secondary">
-                      {sampleCount} / {MIN_BENCHMARK_SAMPLES} samples recorded
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {/* Hero CTAs */}
-              <div className="flex flex-wrap items-center gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-3">
                 <Link
                   href={`/u/${FEATURED_HANDLE}?action=talk`}
                   className="caliper-btn-signal px-6 py-3 text-sm"
@@ -211,193 +91,274 @@ export default async function HomePage() {
                   <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
                 </Link>
               </div>
+
+              {/* Quiet hairline-divided live telemetry readout */}
+              <div className="border-t border-hairline pt-6">
+                {hasMeasuredLatency ? (
+                  <div className="grid grid-cols-3 gap-6 font-mono">
+                    <div>
+                      <div className="text-[11px] uppercase tracking-[0.06em] text-ink-muted">
+                        Median (30d)
+                      </div>
+                      <div className="mt-1.5 text-2xl font-medium tabular-nums text-ink-primary">
+                        {metricsRes!.p50_ms!.toFixed(1)}
+                        <span className="ml-1 text-xs font-normal text-ink-secondary">ms</span>
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] uppercase tracking-[0.06em] text-ink-muted">
+                        p95 (30d)
+                      </div>
+                      <div className="mt-1.5 text-2xl font-medium tabular-nums text-ink-primary">
+                        {metricsRes!.p95_ms!.toFixed(1)}
+                        <span className="ml-1 text-xs font-normal text-ink-secondary">ms</span>
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] uppercase tracking-[0.06em] text-ink-muted">
+                        Measured
+                      </div>
+                      <div className="mt-1.5 text-2xl font-medium tabular-nums text-state-live">
+                        {sampleCount}{' '}
+                        <span className="text-xs font-normal text-ink-secondary">samples</span>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className="h-2 w-2 rounded-full bg-state-warn"
+                        aria-hidden="true"
+                      />
+                      <span className="font-mono text-xs font-medium uppercase tracking-[0.06em] text-state-warn">
+                        Live benchmark collecting
+                      </span>
+                    </div>
+                    <span className="font-mono text-xs tabular-nums text-ink-secondary">
+                      {sampleCount} / {MIN_BENCHMARK_SAMPLES} samples recorded
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="lg:col-span-5">
-              <div className="rounded-[var(--radius-card)] border border-hairline bg-chassis p-4">
-                <LandingStageClient
-                  persona={personaRes}
-                  avatar={avatarRes}
-                  handle={FEATURED_HANDLE}
-                />
+            <div className="lg:col-span-6">
+              <LandingStageClient
+                persona={personaRes}
+                avatar={avatarRes}
+                handle={FEATURED_HANDLE}
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Face band — clean hairline-divided index (no card soup) */}
+        <section id="face" className="border-b border-hairline">
+          <div className="mx-auto max-w-7xl px-6 py-20 lg:py-24">
+            <div className="grid gap-12 lg:grid-cols-12 lg:items-start">
+              <div className="space-y-4 lg:col-span-5">
+                <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
+                  3D Likeness
+                </p>
+                <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                  One portrait becomes a rigged head that renders anywhere.
+                </h2>
+                <p className="text-[15px] leading-relaxed text-ink-secondary">
+                  Every uploaded portrait goes through a single-view reconstruction job on demand,
+                  exporting both a Gaussian splat head and a fast preview poster. Visitors on older
+                  phones drop seamlessly to a lightweight 3D mesh without losing lip sync.
+                </p>
+              </div>
+
+              <div className="divide-y divide-hairline border-t border-b border-hairline lg:col-span-7">
+                <div className="grid gap-2 py-6 sm:grid-cols-12 sm:gap-6">
+                  <div className="text-sm font-semibold text-ink-primary sm:col-span-4">
+                    Fast first frame
+                  </div>
+                  <p className="text-sm leading-relaxed text-ink-secondary sm:col-span-8">
+                    A crisp preview poster paints immediately while the 3D engine loads lazily
+                    off the main bundle, keeping page loads snappy on mobile connections.
+                  </p>
+                </div>
+                <div className="grid gap-2 py-6 sm:grid-cols-12 sm:gap-6">
+                  <div className="text-sm font-semibold text-ink-primary sm:col-span-4">
+                    Automatic fallback
+                  </div>
+                  <p className="text-sm leading-relaxed text-ink-secondary sm:col-span-8">
+                    The stage watches frame times in real time and steps down resolution or switches
+                    to a Three.js GLB mesh whenever WebGL headroom gets tight.
+                  </p>
+                </div>
+                <div className="grid gap-2 py-6 sm:grid-cols-12 sm:gap-6">
+                  <div className="text-sm font-semibold text-ink-primary sm:col-span-4">
+                    Natural motion
+                  </div>
+                  <p className="text-sm leading-relaxed text-ink-secondary sm:col-span-8">
+                    A compact Rust/WASM animation engine drives 52 ARKit facial targets, eye gaze,
+                    and blinks every frame while honoring reduced-motion preferences.
+                  </p>
+                </div>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Chapter 01: FACE / LAM */}
-        <section id="chapter-face" className="border-b border-hairline">
-          <div className="mx-auto max-w-7xl px-6 py-20">
-            <div className="grid gap-10 lg:grid-cols-12 lg:items-start">
-              <div className="space-y-4 lg:col-span-5">
-                <div className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-[0.08em] text-oxide">
-                  <Layers className="h-4 w-4" aria-hidden="true" />
-                  <span>01 FACE / LAM</span>
-                </div>
-                <h2 className="text-3xl font-bold tracking-tight text-ink-primary">
-                  Single-view 3D Gaussian head with automatic mesh fallback.
-                </h2>
-                <p className="text-sm leading-relaxed text-ink-secondary">
-                  The Modal worker in <code className="font-mono text-ink-primary">gpu/build_face.py</code>{' '}
-                  runs pinned <code className="font-mono text-ink-primary">aigc3d/LAM</code> weights to
-                  build a rigged head archive and preview poster. If the exported zip exceeds 6 MiB,
-                  it prunes splats via <code className="font-mono text-ink-primary">@playcanvas/splat-transform</code>.
-                </p>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2 lg:col-span-7">
-                <div className="caliper-panel p-5 space-y-2">
-                  <div className="caliper-label">RENDERER PIPELINE</div>
-                  <div className="text-sm font-semibold text-ink-primary">
-                    Poster LCP -&gt; lazy splat or GLB
-                  </div>
-                  <p className="text-xs leading-relaxed text-ink-secondary">
-                    Visitors see an eager WebP poster first. The heavy splat renderer is imported
-                    dynamically off the main bundle and drops to a Three.js GLB mesh if WebGL
-                    performance falls behind.
-                  </p>
-                </div>
-                <div className="caliper-panel p-5 space-y-2">
-                  <div className="caliper-label">ANIMATION CORE</div>
-                  <div className="text-sm font-semibold text-ink-primary">
-                    Rust/WASM ARKit-52 animator
-                  </div>
-                  <p className="text-xs leading-relaxed text-ink-secondary">
-                    <code className="font-mono text-ink-primary">twin-core</code> outputs 60 floats
-                    per frame (52 ARKit blendshapes, head rotation, and dual eye gaze) while
-                    respecting <code className="font-mono text-ink-primary">prefers-reduced-motion</code>.
-                  </p>
+        {/* Voice band — seamless matte studio microphone photography */}
+        <section id="voice" className="border-b border-hairline">
+          <div className="mx-auto max-w-7xl px-6 py-20 lg:py-24">
+            <div className="grid gap-12 lg:grid-cols-12 lg:items-center">
+              <div className="order-2 lg:order-1 lg:col-span-6">
+                <div className="relative overflow-hidden">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/images/voice-studio-mic.webp"
+                    alt="Matte charcoal studio condenser microphone"
+                    width={1280}
+                    height={720}
+                    className="h-auto w-full object-cover select-none"
+                    decoding="async"
+                  />
                 </div>
               </div>
-            </div>
-          </div>
-        </section>
 
-        {/* Chapter 02: VOICE / S1·PIPER */}
-        <section id="chapter-voice" className="border-b border-hairline bg-chassis">
-          <div className="mx-auto max-w-7xl px-6 py-20">
-            <div className="grid gap-10 lg:grid-cols-12 lg:items-start">
-              <div className="space-y-4 lg:col-span-5">
-                <div className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-[0.08em] text-oxide">
-                  <Mic className="h-4 w-4" aria-hidden="true" />
-                  <span>02 VOICE / S1·PIPER</span>
+              <div className="order-1 space-y-6 lg:order-2 lg:col-span-6">
+                <div className="space-y-4">
+                  <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
+                    Voice &amp; Consent
+                  </p>
+                  <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                    Real speech cloning, gated by your spoken consent.
+                  </h2>
+                  <p className="text-[15px] leading-relaxed text-ink-secondary">
+                    Guided studio recording captures clean 16-bit PCM takes directly in the
+                    browser. Before training begins, speaker verification confirms the consent take
+                    matches the rest of the dataset and aborts if similarity falls below 0.65.
+                  </p>
                 </div>
-                <h2 className="text-3xl font-bold tracking-tight text-ink-primary">
-                  Two isolated speech tiers behind a consent-gated training job.
-                </h2>
-                <p className="text-sm leading-relaxed text-ink-secondary">
-                  Speech synthesis splits between high-fidelity{' '}
-                  <code className="font-mono text-ink-primary">OpenAudio S1-mini</code> (Modal L4 or
-                  hosted Fish API) and an isolated GPL-3.0{' '}
-                  <code className="font-mono text-ink-primary">piper1-gpl</code> CPU worker. No
-                  benchmark figures are fabricated; live numbers publish above once 10+ samples land.
-                </p>
+
+                <div className="divide-y divide-hairline border-t border-b border-hairline">
+                  <div className="flex flex-col gap-1 py-4 sm:flex-row sm:items-baseline sm:justify-between sm:gap-6">
+                    <span className="text-sm font-medium text-ink-primary">Expressive tier</span>
+                    <span className="text-sm text-ink-secondary sm:text-right">
+                      OpenAudio S1-mini on dedicated L4 GPU, with hosted API option
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-1 py-4 sm:flex-row sm:items-baseline sm:justify-between sm:gap-6">
+                    <span className="text-sm font-medium text-ink-primary">Responsive tier</span>
+                    <span className="text-sm text-ink-secondary sm:text-right">
+                      Isolated Piper ONNX CPU worker for fast, low-cost turns
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-1 py-4 sm:flex-row sm:items-baseline sm:justify-between sm:gap-6">
+                    <span className="text-sm font-medium text-ink-primary">Lip-sync timing</span>
+                    <span className="text-sm text-ink-secondary sm:text-right">
+                      40 ms audio delay bus so facial movement leads heard sound
+                    </span>
+                  </div>
+                </div>
+
                 <Link
                   href="/docs#benchmarks"
-                  className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-[0.06em] text-signal hover:text-signal-hover transition-colors duration-150 ease-detent"
+                  className="inline-flex items-center gap-1.5 text-sm font-medium text-signal transition-colors duration-150 ease-detent hover:text-signal-hover"
                 >
                   <span>Read benchmark status</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
                 </Link>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-3 lg:col-span-7">
-                <div className="rounded-[var(--radius-card)] border border-hairline bg-well p-5 space-y-2">
-                  <div className="caliper-label">TIER 1 · L4</div>
-                  <div className="text-sm font-semibold text-ink-primary">OpenAudio S1-mini</div>
-                  <p className="text-xs leading-relaxed text-ink-secondary">
-                    Expressive cloning for personal twins via{' '}
-                    <code className="font-mono text-ink-primary">gpu/speak_s1mini.py</code>, with a
-                    Fish API toggle for commercial use.
-                  </p>
-                </div>
-                <div className="rounded-[var(--radius-card)] border border-hairline bg-well p-5 space-y-2">
-                  <div className="caliper-label">TIER 2 · CPU</div>
-                  <div className="text-sm font-semibold text-ink-primary">Piper ONNX</div>
-                  <p className="text-xs leading-relaxed text-ink-secondary">
-                    Runs inside its own standalone container (<code className="font-mono text-ink-primary">gpu/speak_piper.py</code>)
-                    communicating solely over authenticated HTTP JSON.
-                  </p>
-                </div>
-                <div className="rounded-[var(--radius-card)] border border-hairline bg-well p-5 space-y-2">
-                  <div className="caliper-label">CONSENT &amp; SYNC</div>
-                  <div className="text-sm font-semibold text-ink-primary">ECAPA-TDNN + 40 ms bus</div>
-                  <p className="text-xs leading-relaxed text-ink-secondary">
-                    Training aborts if cosine similarity drops below{' '}
-                    <code className="font-mono text-ink-primary">0.65</code>. Playback delays
-                    audio 40 ms so facial lips lead heard sound.
-                  </p>
-                </div>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Chapter 03: SING / ACE+RVC */}
-        <section id="chapter-sing" className="border-b border-hairline">
-          <div className="mx-auto max-w-7xl px-6 py-20 space-y-10">
-            <div className="grid gap-6 lg:grid-cols-12 lg:items-end">
-              <div className="space-y-4 lg:col-span-7">
-                <div className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-[0.08em] text-oxide">
-                  <Music2 className="h-4 w-4" aria-hidden="true" />
-                  <span>03 SING / ACE+RVC</span>
-                </div>
-                <h2 className="text-3xl font-bold tracking-tight text-ink-primary">
-                  Original tracks converted into the twin&apos;s vocal timbre.
+        {/* Singing band — seamless matte analog reel platter + live gallery */}
+        <section id="sing" className="border-b border-hairline">
+          <div className="mx-auto max-w-7xl space-y-14 px-6 py-20 lg:py-24">
+            <div className="grid gap-12 lg:grid-cols-12 lg:items-center">
+              <div className="space-y-4 lg:col-span-5">
+                <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
+                  Original Singing
+                </p>
+                <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                  Generate short original tracks sung in your vocal timbre.
                 </h2>
-                <p className="text-sm leading-relaxed text-ink-secondary">
-                  <code className="font-mono text-ink-primary">gpu/sing.py</code> composes 20–90 s
-                  songs with <code className="font-mono text-ink-primary">ACE-Step-1.5</code>,
-                  splits stems with <code className="font-mono text-ink-primary">demucs</code>{' '}
-                  (<code className="font-mono text-ink-primary">htdemucs</code>), and converts
-                  vocals with RVC v2 or zero-shot <code className="font-mono text-ink-primary">seed-vc</code>.
-                  Prompt guardrails block artist imitation and copyrighted lyrics.
+                <p className="text-[15px] leading-relaxed text-ink-secondary">
+                  Songs run 20 to 90 seconds from original prompts, separate stems cleanly, and
+                  convert the vocal line into your trained voice model. Built-in guardrails block
+                  artist imitation and copyrighted lyrics before a GPU spins up.
                 </p>
               </div>
-              <div className="flex lg:col-span-5 lg:justify-end">
-                <div className="rounded-[var(--radius-control)] border border-hairline bg-chassis px-4 py-3 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-secondary">
-                  FEED: GET /api/songs?persona={FEATURED_HANDLE}&amp;limit=4
+
+              <div className="lg:col-span-7">
+                <div className="relative overflow-hidden">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/images/sing-reel-platter.webp"
+                    alt="Matte obsidian studio tape reel and turntable platter"
+                    width={1280}
+                    height={720}
+                    className="h-auto w-full object-cover select-none"
+                    decoding="async"
+                  />
                 </div>
               </div>
             </div>
 
-            <LandingSongGallery songs={songs} handle={FEATURED_HANDLE} />
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-hairline pb-3">
+                <h3 className="text-sm font-semibold text-ink-primary">
+                  Published tracks from Harshal
+                </h3>
+                <Link
+                  href={`/u/${encodeURIComponent(FEATURED_HANDLE)}`}
+                  className="text-xs font-medium text-ink-secondary transition-colors hover:text-ink-primary"
+                >
+                  Open full twin studio
+                </Link>
+              </div>
+              <LandingSongGallery songs={songs} handle={FEATURED_HANDLE} />
+            </div>
           </div>
         </section>
       </main>
 
-      {/* Footer */}
-      <footer className="bg-chassis">
-        <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-4 px-6 py-10 font-mono text-xs text-ink-muted sm:flex-row sm:items-center">
+      {/* Clean minimal footer */}
+      <footer className="bg-void">
+        <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-6 px-6 py-10 text-xs text-ink-muted sm:flex-row sm:items-center">
           <div className="flex items-center gap-3">
-            <span className="font-semibold text-ink-primary">ParaMe</span>
-            <span>·</span>
-            <span>CALIPER / Obsidian Matte</span>
+            <BrandWordmark markSize={20} />
+            <span aria-hidden="true">·</span>
+            <span>Interactive AI digital twins</span>
           </div>
           <div className="flex flex-wrap items-center gap-6">
             <Link
               href={`/u/${FEATURED_HANDLE}`}
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
+              className="transition-colors duration-150 ease-detent hover:text-ink-primary"
             >
-              /u/{FEATURED_HANDLE}
+              Try Harshal
             </Link>
             <Link
               href="/about"
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
+              className="transition-colors duration-150 ease-detent hover:text-ink-primary"
             >
-              /about
+              About
             </Link>
             <Link
               href="/docs"
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
+              className="transition-colors duration-150 ease-detent hover:text-ink-primary"
             >
-              /docs
+              Docs
             </Link>
             <Link
-              href="/dashboard/onboarding"
-              className="hover:text-ink-primary transition-colors duration-150 ease-detent"
+              href="/sign-in"
+              className="transition-colors duration-150 ease-detent hover:text-ink-primary"
             >
-              /dashboard/onboarding
+              Sign in
+            </Link>
+            <Link
+              href="/dashboard"
+              className="transition-colors duration-150 ease-detent hover:text-ink-primary"
+            >
+              Dashboard
             </Link>
           </div>
         </div>

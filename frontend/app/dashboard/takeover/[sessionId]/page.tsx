@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useAuth } from '@clerk/nextjs';
+import { useAuth } from '@/lib/auth-client';
 import { Room, RoomEvent, Track, type RemoteTrack } from 'livekit-client';
 import {
   ArrowLeft,

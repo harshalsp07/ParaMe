@@ -214,7 +214,7 @@ export function BudgetMeter({
         </div>
       </div>
 
-      {!loading && state === 'error' && (
+      {!loading && state === 'error' ? (
         <div
           role="alert"
           className="flex items-start gap-2.5 rounded-control border border-[color-mix(in_srgb,var(--state-error)_55%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2.5 text-xs text-state-error"
@@ -223,6 +223,11 @@ export function BudgetMeter({
           <p className="leading-snug text-ink-primary">
             HD voice &amp; singing paused; T2/T3 calls stay online
           </p>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3.5 text-xs text-ink-secondary">
+          <span>Guardrail pauses HD voice &amp; singing automatically at 90%.</span>
+          <span className="font-mono text-[11px] text-ink-muted">T2/T3 chat stays free</span>
         </div>
       )}
     </div>

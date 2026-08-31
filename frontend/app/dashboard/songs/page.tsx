@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useAuth, useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@/lib/auth-client';
 import { ExternalLink, Loader2, Music2, Play } from 'lucide-react';
 import { Sidebar } from '@/components/dashboard/Sidebar';
 import {
@@ -31,11 +31,13 @@ export default function SongsDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const userId = user?.id ?? null;
+
   useEffect(() => {
     let cancelled = false;
     async function load() {
       if (!isLoaded) return;
-      if (!user) {
+      if (!userId) {
         setLoading(false);
         return;
       }
@@ -71,7 +73,7 @@ export default function SongsDashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, isLoaded, getToken]);
+  }, [userId, isLoaded, getToken]);
 
   const email = user?.primaryEmailAddress?.emailAddress || null;
 

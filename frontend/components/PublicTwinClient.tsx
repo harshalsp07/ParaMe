@@ -151,6 +151,7 @@ export default function PublicTwinClient({
   const [muted, setMuted] = React.useState(false);
   const [callError, setCallError] = React.useState<string | null>(null);
   const roomRef = React.useRef<Room | null>(null);
+  const activeRemoteTrackIdRef = React.useRef<string | null>(null);
 
   // Chat state
   const [messages, setMessages] = React.useState<ChatMessageItem[]>(() => [
@@ -433,6 +434,7 @@ export default function PublicTwinClient({
 
   const disconnectRoom = React.useCallback(async () => {
     callEpochRef.current += 1;
+    activeRemoteTrackIdRef.current = null;
     const existing = roomRef.current;
     roomRef.current = null;
     voiceBusRef.current?.detachRemoteTrack();
@@ -586,12 +588,21 @@ export default function PublicTwinClient({
           return;
         }
         if (track.kind === Track.Kind.Audio && track.mediaStreamTrack) {
+          const trackKey = track.sid || track.mediaStreamTrack.id;
+          if (activeRemoteTrackIdRef.current === trackKey) {
+            return;
+          }
+          activeRemoteTrackIdRef.current = trackKey;
           voiceBusRef.current?.attachRemoteTrack(track.mediaStreamTrack);
         }
       });
 
       room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
         if (track.kind === Track.Kind.Audio) {
+          const trackKey = track.sid || track.mediaStreamTrack?.id;
+          if (!trackKey || activeRemoteTrackIdRef.current === trackKey) {
+            activeRemoteTrackIdRef.current = null;
+          }
           voiceBusRef.current?.detachRemoteTrack();
         }
       });
@@ -660,7 +671,11 @@ export default function PublicTwinClient({
         return;
       }
 
-      await room.localParticipant.setMicrophoneEnabled(true);
+      await room.localParticipant.setMicrophoneEnabled(true, {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      });
       if (!mountedRef.current || epoch !== callEpochRef.current) {
         if (roomRef.current === room) {
           roomRef.current = null;
@@ -787,14 +802,22 @@ export default function PublicTwinClient({
                 )
               );
             } else if (ev.type === 'sentence') {
+              if (speakReplies && ev.tts_error) {
+                setChatError(ev.tts_error);
+              }
               if (speakReplies && ev.audio_b64 && voiceBusRef.current) {
                 try {
                   const audioBuf = decodeBase64ToArrayBuffer(ev.audio_b64);
-                  void voiceBusRef.current.playSentence(
-                    audioBuf,
-                    ev.media_type ?? 'audio/mpeg',
-                    ev.phonemes
-                  );
+                  void voiceBusRef.current
+                    .playSentence(
+                      audioBuf,
+                      ev.media_type ?? 'audio/mpeg',
+                      ev.phonemes
+                    )
+                    .catch((err) => {
+                      console.warn('VoiceBus: playSentence failed', err);
+                      setChatError('Audio playback could not start. Click the page and try again.');
+                    });
                 } catch {
                   // Ignore malformed sentence audio payload.
                 }
@@ -914,155 +937,199 @@ export default function PublicTwinClient({
     );
   }
 
+  const MODE_BADGE_TEXT: Record<ModeName, string> = {
+    idle: 'READY',
+    listening: 'LISTENING',
+    thinking: 'THINKING',
+    speaking: 'SPEAKING',
+    singing: 'SINGING',
+  };
+  const energyPct = Math.min(100, Math.max(0, Math.round(energy * 100)));
+
   return (
-    <div className="min-h-screen bg-void text-ink-primary flex flex-col">
-      {/* Minimalist CALIPER header with persistent AI TWIN disclosure */}
-      <header className="sticky top-0 z-30 border-b border-hairline bg-[color-mix(in_srgb,var(--bg-void)_90%,transparent)] backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
+    <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-void text-ink-primary lg:flex-row">
+      {/* Full-viewport 1-on-1 video call stage */}
+      <main
+        className={cn(
+          'relative flex min-h-0 flex-1 flex-col overflow-hidden',
+          panelOpen && 'h-[48dvh] shrink-0 lg:h-full'
+        )}
+      >
+        {loading ? (
+          <div className="flex h-full w-full items-center justify-center bg-void caliper-dot-grid">
+            <span className="caliper-label">LOADING TWIN</span>
+          </div>
+        ) : (
+          <ErrorBoundary
+            fallback={
+              <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-void p-6 text-center">
+                <span className="caliper-label text-state-error">STAGE UNAVAILABLE</span>
+                <p className="max-w-sm text-[13px] text-ink-secondary">
+                  The 3D avatar could not be initialized. Voice and chat remain available.
+                </p>
+              </div>
+            }
+          >
+            <TwinStage
+              variant="call"
+              asset={stageAsset}
+              fallbackGlbUrl={fallbackGlbUrl}
+              animator={animatorProxyRef.current!}
+              energy={energy}
+              mode={mode}
+              mood={mood}
+              moodIntensity={moodIntensity}
+              alt={`${displayName}'s AI twin portrait`}
+              className="h-full w-full"
+            />
+          </ErrorBoundary>
+        )}
+
+        {/* Minimal floating top bar */}
+        <header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4">
+          <div className="pointer-events-auto flex min-w-0 items-center gap-2.5 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-3.5 py-1.5 backdrop-blur-md">
             <Link
               href="/"
-              className="shrink-0 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-muted transition-colors duration-150 ease-detent hover:text-ink-primary"
+              className="shrink-0 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-ink-muted transition-colors duration-150 ease-detent hover:text-ink-primary"
             >
               ParaMe
             </Link>
-            <span aria-hidden="true" className="h-3.5 w-px bg-border-hairline" />
-            <div className="flex min-w-0 items-baseline gap-2">
-              <h1 className="truncate text-[14px] font-semibold text-ink-primary">
-                {displayName}
-              </h1>
-              <span className="hidden truncate font-mono text-[11px] text-ink-muted sm:inline">
-                @{handle}
-              </span>
-            </div>
+            <span aria-hidden="true" className="h-3 w-px bg-border-hairline" />
+            <h1 className="truncate text-[13px] font-semibold text-ink-primary">
+              {displayName}
+            </h1>
+            <span className="hidden truncate font-mono text-[11px] text-ink-muted sm:inline">
+              @{handle}
+            </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2.5">
-            {callState === 'connected' && (
-              <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-badge)] border border-[color-mix(in_srgb,var(--state-live)_40%,transparent)] bg-[color-mix(in_srgb,var(--state-live)_10%,transparent)] px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-state-live">
-                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-state-live" />
-                Live
+          <div className="pointer-events-auto flex shrink-0 items-center gap-2">
+            {(callState === 'connected' || mode !== 'idle') && (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] backdrop-blur-md',
+                  callState === 'connected' || mode === 'speaking' || mode === 'singing'
+                    ? 'border-[color-mix(in_srgb,var(--state-live)_45%,transparent)] bg-[color-mix(in_srgb,var(--bg-void)_80%,transparent)] text-state-live'
+                    : mode === 'thinking'
+                      ? 'border-[color-mix(in_srgb,var(--state-warn)_45%,transparent)] bg-[color-mix(in_srgb,var(--bg-void)_80%,transparent)] text-state-warn'
+                      : 'border-[color-mix(in_srgb,var(--accent-signal)_45%,transparent)] bg-[color-mix(in_srgb,var(--bg-void)_80%,transparent)] text-signal'
+                )}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'h-1.5 w-1.5 rounded-full',
+                    callState === 'connected' || mode === 'speaking' || mode === 'singing'
+                      ? 'bg-state-live'
+                      : mode === 'thinking'
+                        ? 'bg-state-warn'
+                        : 'bg-signal'
+                  )}
+                />
+                {callState === 'connected' && mode === 'idle' ? 'LIVE' : MODE_BADGE_TEXT[mode]}
+                {energyPct > 0 && (
+                  <span className="hidden tabular-nums opacity-80 sm:inline">
+                    {String(energyPct).padStart(2, '0')}%
+                  </span>
+                )}
               </span>
             )}
-            <span
-              className="inline-flex items-center rounded-[var(--radius-badge)] border border-strong bg-chassis px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary"
-            >
+            <span className="inline-flex items-center rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary backdrop-blur-md">
               AI TWIN
             </span>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-4 py-6 sm:px-6">
-        {showReturningGreeting && (
-          <div
-            role="status"
-            className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-hairline bg-chassis px-4 py-2.5 text-[13px] text-ink-secondary"
-          >
-            <span>{RETURNING_VISITOR_GREETING}</span>
-            <button
-              type="button"
-              onClick={() => setShowReturningGreeting(false)}
-              aria-label="Dismiss greeting"
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-badge)] text-ink-muted hover:text-ink-primary"
+        {/* Contextual banners (returning visitor, ?action=talk, call errors) */}
+        <div className="pointer-events-none absolute inset-x-0 top-16 z-20 mx-auto flex max-w-lg flex-col items-center gap-2 px-4">
+          {showReturningGreeting && (
+            <div
+              role="status"
+              className="pointer-events-auto flex w-full items-center justify-between gap-3 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_90%,transparent)] px-4 py-2 text-[12px] text-ink-secondary backdrop-blur-md"
             >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {showTalkReadyPrompt && callState === 'idle' && (
-          <div
-            role="status"
-            className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-strong bg-chassis px-4 py-2.5 text-[13px] text-ink-primary"
-          >
-            <span>Ready to talk — press Talk or T</span>
-            <button
-              type="button"
-              onClick={() => setShowTalkReadyPrompt(false)}
-              aria-label="Dismiss talk prompt"
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-badge)] text-ink-muted hover:text-ink-primary"
-            >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {callError && (
-          <div
-            role="alert"
-            className="rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_40%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-4 py-2.5 text-[13px] text-state-error"
-          >
-            {callError}
-          </div>
-        )}
-
-        <div
-          className={cn(
-            'grid flex-1 items-start gap-6',
-            panelOpen ? 'lg:grid-cols-12' : 'grid-cols-1'
-          )}
-        >
-          {/* Stage column */}
-          <div
-            className={cn(
-              'relative mx-auto flex w-full flex-col items-center gap-3',
-              panelOpen ? 'lg:col-span-5 max-w-md lg:max-w-none' : 'max-w-md'
-            )}
-          >
-            {loading ? (
-              <div className="aspect-[4/5] w-full rounded-[var(--radius-card)] border border-hairline bg-well flex items-center justify-center caliper-dot-grid">
-                <span className="caliper-label">LOADING TWIN</span>
-              </div>
-            ) : (
-              <ErrorBoundary
-                fallback={
-                  <div className="aspect-[4/5] w-full rounded-[var(--radius-card)] border border-hairline bg-chassis flex flex-col items-center justify-center gap-2 p-6 text-center">
-                    <span className="caliper-label text-state-error">STAGE UNAVAILABLE</span>
-                    <p className="text-[13px] text-ink-secondary">
-                      The 3D avatar could not be initialized. Voice and chat remain available.
-                    </p>
-                  </div>
-                }
+              <span>{RETURNING_VISITOR_GREETING}</span>
+              <button
+                type="button"
+                onClick={() => setShowReturningGreeting(false)}
+                aria-label="Dismiss greeting"
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-ink-muted hover:text-ink-primary"
               >
-                <TwinStage
-                  asset={stageAsset}
-                  fallbackGlbUrl={fallbackGlbUrl}
-                  animator={animatorProxyRef.current!}
-                  energy={energy}
-                  mode={mode}
-                  mood={mood}
-                  moodIntensity={moodIntensity}
-                  alt={`${displayName}'s AI twin portrait`}
-                />
-              </ErrorBoundary>
-            )}
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
-            {/* Memory card pops cleanly beside the reticle when RAG returns a photo */}
-            {activeMemoryCard && (
-              <MemoryCard
-                memory={activeMemoryCard}
-                onAsk={(prompt) => {
-                  setActiveMemoryCard(null);
-                  void handleSendMessage(prompt);
-                }}
-                onDismiss={() => setActiveMemoryCard(null)}
-                className="lg:absolute lg:-right-4 lg:top-8 lg:z-20 lg:translate-x-full"
-              />
-            )}
+          {showTalkReadyPrompt && callState === 'idle' && (
+            <div
+              role="status"
+              className="pointer-events-auto flex w-full items-center justify-between gap-3 rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_90%,transparent)] px-4 py-2 text-[12px] text-ink-primary backdrop-blur-md"
+            >
+              <span>Ready to talk — press Talk or T</span>
+              <button
+                type="button"
+                onClick={() => setShowTalkReadyPrompt(false)}
+                aria-label="Dismiss talk prompt"
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-ink-muted hover:text-ink-primary"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
-            {bio && !panelOpen && (
-              <p className="max-w-sm text-center text-[13px] leading-relaxed text-ink-secondary">
-                {bio}
-              </p>
-            )}
+          {callError && (
+            <div
+              role="alert"
+              className="pointer-events-auto w-full rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_45%,transparent)] bg-[color-mix(in_srgb,var(--bg-void)_88%,transparent)] px-4 py-2 text-center text-[12px] text-state-error backdrop-blur-md"
+            >
+              {callError}
+            </div>
+          )}
+        </div>
 
+        {/* Memory card pops cleanly beside the portrait when RAG returns a photo */}
+        {activeMemoryCard && (
+          <MemoryCard
+            memory={activeMemoryCard}
+            onAsk={(prompt) => {
+              setActiveMemoryCard(null);
+              void handleSendMessage(prompt);
+            }}
+            onDismiss={() => setActiveMemoryCard(null)}
+            className="absolute right-4 top-20 z-30 sm:right-6"
+          />
+        )}
+
+        {/* Bottom floating caption strip + single-row pill call dock */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2.5 px-3 pb-4 sm:gap-3 sm:px-6 sm:pb-6">
+          {bio && !panelOpen && !captionText && callState === 'idle' && (
+            <p className="hidden max-w-lg rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_72%,transparent)] px-4 py-1.5 text-center text-[12px] leading-relaxed text-ink-secondary backdrop-blur-md sm:block sm:text-[13px]">
+              {bio}
+            </p>
+          )}
+
+          {captionText && (
             <Captions
               text={captionText}
               speaker={captionSpeaker}
               streaming={isStreaming}
+              className="pointer-events-auto max-w-2xl"
             />
+          )}
 
+          {showIdleNudge && activePanel === 'none' && callState === 'idle' && (
+            <button
+              type="button"
+              onClick={() => {
+                resetIdleTimer();
+                setActivePanel('chat');
+              }}
+              className="pointer-events-auto rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_86%,transparent)] px-3.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted backdrop-blur-md transition-colors duration-150 ease-detent hover:border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] hover:text-ink-primary"
+            >
+              Say hello or ask {displayName} anything
+            </button>
+          )}
+
+          <div className="pointer-events-auto max-w-full">
             <Dock
               callState={callState}
               muted={muted}
@@ -1079,69 +1146,55 @@ export default function PublicTwinClient({
                 setActivePanel(next);
               }}
               talkButtonRef={talkButtonRef}
-              className="w-full"
             />
-
-            {showIdleNudge && activePanel === 'none' && callState === 'idle' && (
-              <button
-                type="button"
-                onClick={() => {
-                  resetIdleTimer();
-                  setActivePanel('chat');
-                }}
-                className="rounded-[var(--radius-badge)] border border-hairline bg-chassis px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted transition-colors duration-150 ease-detent hover:border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] hover:text-ink-primary"
-              >
-                Say hello or ask {displayName} anything
-              </button>
-            )}
           </div>
-
-          {/* Right utility panel */}
-          {panelOpen && (
-            <div className="lg:col-span-7 w-full">
-              {activePanel === 'chat' && (
-                <ChatPanel
-                  displayName={displayName}
-                  messages={messages}
-                  inputValue={chatInput}
-                  onInputChange={(v) => {
-                    resetIdleTimer();
-                    setChatInput(v);
-                  }}
-                  onSend={(text) => void handleSendMessage(text)}
-                  onStop={handleStop}
-                  onTypingChange={setIsTyping}
-                  isStreaming={isStreaming}
-                  speakReplies={speakReplies}
-                  onToggleSpeakReplies={() => setSpeakReplies((prev) => !prev)}
-                  showIdleNudge={showIdleNudge}
-                  error={chatError}
-                  onClose={() => setActivePanel('none')}
-                />
-              )}
-
-              {activePanel === 'sing' && (
-                <SingPanel
-                  username={handle}
-                  voiceBus={voiceBusRef.current}
-                  onSingingChange={setIsSinging}
-                  initialSongId={initialSongId}
-                  onClose={() => setActivePanel('none')}
-                />
-              )}
-
-              {activePanel === 'memories' && (
-                <MemoryDrawer
-                  memories={memories}
-                  loading={memoriesLoading}
-                  onAsk={(prompt) => void handleSendMessage(prompt)}
-                  onClose={() => setActivePanel('none')}
-                />
-              )}
-            </div>
-          )}
         </div>
       </main>
+
+      {/* Full-height side rail drawer (desktop) / bottom drawer (mobile) */}
+      {panelOpen && (
+        <aside className="flex min-h-0 flex-1 flex-col border-t border-hairline bg-chassis lg:h-full lg:w-[400px] lg:flex-none lg:border-l lg:border-t-0 xl:w-[440px]">
+          {activePanel === 'chat' && (
+            <ChatPanel
+              displayName={displayName}
+              messages={messages}
+              inputValue={chatInput}
+              onInputChange={(v) => {
+                resetIdleTimer();
+                setChatInput(v);
+              }}
+              onSend={(text) => void handleSendMessage(text)}
+              onStop={handleStop}
+              onTypingChange={setIsTyping}
+              isStreaming={isStreaming}
+              speakReplies={speakReplies}
+              onToggleSpeakReplies={() => setSpeakReplies((prev) => !prev)}
+              showIdleNudge={showIdleNudge}
+              error={chatError}
+              onClose={() => setActivePanel('none')}
+            />
+          )}
+
+          {activePanel === 'sing' && (
+            <SingPanel
+              username={handle}
+              voiceBus={voiceBusRef.current}
+              onSingingChange={setIsSinging}
+              initialSongId={initialSongId}
+              onClose={() => setActivePanel('none')}
+            />
+          )}
+
+          {activePanel === 'memories' && (
+            <MemoryDrawer
+              memories={memories}
+              loading={memoriesLoading}
+              onAsk={(prompt) => void handleSendMessage(prompt)}
+              onClose={() => setActivePanel('none')}
+            />
+          )}
+        </aside>
+      )}
     </div>
   );
 }
