@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import array
 import asyncio
 import contextlib
 import io
 import logging
+import math
+import os
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import av
@@ -17,16 +20,26 @@ import httpx
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIStatusError, tts
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
+from livekit.agents.utils.audio import AudioByteStream
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SAMPLE_RATE = 24000
+# WebRTC Opus operates natively at 48 kHz; decoding directly to 48 kHz avoids
+# double resampling (48 -> 24 -> 48) for Fish Audio and improves sibilance clarity.
+DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_NUM_CHANNELS = 1
 DEFAULT_FRAME_MS = 20
 DEFAULT_EDGE_VOICE = "en-US-ChristopherNeural"
 FILLER_DELAY_S = 0.35
 FILLERS_DIR = Path(__file__).resolve().parent / "fillers"
 VALID_TIERS = frozenset({"t1", "t2", "t3", "fish_api"})
+
+# -1.0 dBTP headroom ceiling with a smooth tanh knee above 0.85 prevents
+# harsh digital clipping crackle on hot MP3/Opus decoder peaks.
+SOFT_LIMIT_KNEE = 0.85
+SOFT_LIMIT_CEILING = 10.0 ** (-1.0 / 20.0)
+EDGE_FADE_MS = 2.0
+FRAME_YIELD_MASK = 3  # yield every 4 frames (~80 ms) so VAD/WebRTC pacing never starves
 
 _MOOD_STRIP_RE = re.compile(
     r"\[MOOD:\s*[^\]]*\]|<mood\b[^>]*/?>|</mood\s*>",
@@ -40,12 +53,101 @@ def strip_mood_tags(text: str) -> str:
     return _MOOD_STRIP_RE.sub("", text).strip()
 
 
+def soft_limit_sample(
+    value: float,
+    *,
+    knee: float = SOFT_LIMIT_KNEE,
+    ceiling: float = SOFT_LIMIT_CEILING,
+) -> float:
+    """Softly compress peaks above ``knee`` toward ``ceiling`` using tanh."""
+    if not math.isfinite(value):
+        return 0.0
+    mag = abs(value)
+    if mag <= knee:
+        return value
+    headroom = ceiling - knee
+    if headroom <= 0.0:
+        return math.copysign(ceiling, value)
+    compressed = knee + headroom * math.tanh((mag - knee) / headroom)
+    return math.copysign(min(compressed, ceiling), value)
+
+
+def soft_limit_s16_pcm(
+    pcm_bytes: bytes,
+    *,
+    num_channels: int = DEFAULT_NUM_CHANNELS,
+    knee: float = SOFT_LIMIT_KNEE,
+    ceiling: float = SOFT_LIMIT_CEILING,
+) -> bytes:
+    """Apply soft-knee peak limiting to signed 16-bit little-endian PCM bytes."""
+    bytes_per_sample = 2 * num_channels
+    usable_len = (len(pcm_bytes) // bytes_per_sample) * bytes_per_sample
+    if usable_len <= 0:
+        return b""
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable_len])
+    knee_i16 = knee * 32767.0
+    for i, raw in enumerate(samples):
+        if abs(raw) > knee_i16:
+            limited = soft_limit_sample(raw / 32767.0, knee=knee, ceiling=ceiling)
+            samples[i] = max(-32767, min(32767, int(round(limited * 32767.0))))
+    return samples.tobytes()
+
+
+def _float32_plane_to_limited_s16(
+    float_bytes: bytes,
+    *,
+    knee: float = SOFT_LIMIT_KNEE,
+    ceiling: float = SOFT_LIMIT_CEILING,
+) -> bytes:
+    """Convert packed float32 PCM to int16 PCM with soft-knee peak limiting."""
+    usable_len = (len(float_bytes) // 4) * 4
+    if usable_len <= 0:
+        return b""
+    floats = array.array("f")
+    floats.frombytes(float_bytes[:usable_len])
+    out = array.array("h", [0]) * len(floats)
+    for i, val in enumerate(floats):
+        limited = soft_limit_sample(val, knee=knee, ceiling=ceiling)
+        out[i] = max(-32767, min(32767, int(round(limited * 32767.0))))
+    return out.tobytes()
+
+
+def _apply_edge_fade_s16(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int,
+    num_channels: int,
+    fade_ms: float = EDGE_FADE_MS,
+) -> bytes:
+    """Apply a brief cosine fade-in/out on utterance boundaries to eliminate DC pops."""
+    bytes_per_sample = 2 * num_channels
+    usable_len = (len(pcm_bytes) // bytes_per_sample) * bytes_per_sample
+    total_samples = usable_len // bytes_per_sample
+    fade_samples = min(max(1, int(sample_rate * fade_ms / 1000.0)), total_samples // 4)
+    if fade_samples <= 1 or total_samples < 8:
+        return pcm_bytes[:usable_len]
+
+    samples_arr = array.array("h")
+    samples_arr.frombytes(pcm_bytes[:usable_len])
+    for i in range(fade_samples):
+        gain = 0.5 - 0.5 * math.cos(math.pi * i / fade_samples)
+        base_in = i * num_channels
+        base_out = (total_samples - 1 - i) * num_channels
+        for ch in range(num_channels):
+            samples_arr[base_in + ch] = int(round(samples_arr[base_in + ch] * gain))
+            samples_arr[base_out + ch] = int(round(samples_arr[base_out + ch] * gain))
+    return samples_arr.tobytes()
+
+
 def _chunk_pcm_to_frames(
     pcm_bytes: bytes,
     *,
     sample_rate: int,
     num_channels: int,
     frame_ms: int = DEFAULT_FRAME_MS,
+    apply_edge_fade: bool = True,
+    apply_limiter: bool = True,
 ) -> list[rtc.AudioFrame]:
     bytes_per_sample = 2 * num_channels
     if not pcm_bytes:
@@ -53,41 +155,25 @@ def _chunk_pcm_to_frames(
     usable_len = (len(pcm_bytes) // bytes_per_sample) * bytes_per_sample
     if usable_len <= 0:
         return []
-    pcm = bytearray(pcm_bytes[:usable_len])
 
-    # Apply a subtle 5 ms linear fade-in/fade-out on utterance boundaries to prevent pops/clicks.
-    total_samples = usable_len // bytes_per_sample
-    fade_samples = min(max(1, int(sample_rate * 0.005)), total_samples // 4)
-    if fade_samples > 1 and total_samples >= 8:
-        import array
-
-        samples_arr = array.array("h")
-        samples_arr.frombytes(pcm)
-        for i in range(fade_samples):
-            gain = i / fade_samples
-            base_in = i * num_channels
-            base_out = (total_samples - 1 - i) * num_channels
-            for ch in range(num_channels):
-                samples_arr[base_in + ch] = int(samples_arr[base_in + ch] * gain)
-                samples_arr[base_out + ch] = int(samples_arr[base_out + ch] * gain)
-        pcm = bytearray(samples_arr.tobytes())
+    pcm = pcm_bytes[:usable_len]
+    if apply_limiter:
+        pcm = soft_limit_s16_pcm(pcm, num_channels=num_channels)
+    if apply_edge_fade:
+        pcm = _apply_edge_fade_s16(
+            pcm,
+            sample_rate=sample_rate,
+            num_channels=num_channels,
+        )
 
     frame_samples = max(1, int(sample_rate * frame_ms / 1000))
-    frame_bytes = frame_samples * bytes_per_sample
-    frames: list[rtc.AudioFrame] = []
-    for offset in range(0, len(pcm), frame_bytes):
-        chunk = bytes(pcm[offset : offset + frame_bytes])
-        samples = len(chunk) // bytes_per_sample
-        if samples <= 0:
-            continue
-        frames.append(
-            rtc.AudioFrame(
-                data=chunk,
-                sample_rate=sample_rate,
-                num_channels=num_channels,
-                samples_per_channel=samples,
-            )
-        )
+    byte_stream = AudioByteStream(
+        sample_rate=sample_rate,
+        num_channels=num_channels,
+        samples_per_channel=frame_samples,
+    )
+    frames = list(byte_stream.push(pcm))
+    frames.extend(byte_stream.flush())
     return frames
 
 
@@ -98,8 +184,9 @@ def decode_audio_to_frames(
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     num_channels: int = DEFAULT_NUM_CHANNELS,
     frame_ms: int = DEFAULT_FRAME_MS,
+    apply_edge_fade: bool = True,
 ) -> list[rtc.AudioFrame]:
-    """Decode Ogg/Opus, MP3, WAV, or raw int16 PCM bytes into real LiveKit AudioFrames."""
+    """Decode Ogg/Opus, MP3, WAV, or raw int16 PCM bytes into uniform LiveKit AudioFrames."""
     if not audio_bytes:
         return []
 
@@ -110,10 +197,14 @@ def decode_audio_to_frames(
             sample_rate=sample_rate,
             num_channels=num_channels,
             frame_ms=frame_ms,
+            apply_edge_fade=apply_edge_fade,
+            apply_limiter=True,
         )
 
     layout = "mono" if num_channels == 1 else "stereo"
-    resampler = av.AudioResampler(format="s16", layout=layout, rate=sample_rate)
+    # Resample to packed float32 first so hot decoder peaks (>1.0) are softly limited
+    # before int16 quantization rather than hard-clipped inside libswresample.
+    resampler = av.AudioResampler(format="flt", layout=layout, rate=sample_rate)
     pcm_out = bytearray()
 
     with av.open(io.BytesIO(audio_bytes)) as container:
@@ -123,15 +214,17 @@ def decode_audio_to_frames(
 
         for frame in container.decode(audio_stream):
             for resampled in resampler.resample(frame):
-                pcm_out.extend(bytes(resampled.planes[0]))
+                pcm_out.extend(_float32_plane_to_limited_s16(bytes(resampled.planes[0])))
         for resampled in resampler.resample(None):
-            pcm_out.extend(bytes(resampled.planes[0]))
+            pcm_out.extend(_float32_plane_to_limited_s16(bytes(resampled.planes[0])))
 
     return _chunk_pcm_to_frames(
         bytes(pcm_out),
         sample_rate=sample_rate,
         num_channels=num_channels,
         frame_ms=frame_ms,
+        apply_edge_fade=apply_edge_fade,
+        apply_limiter=False,  # already soft-limited during float32 -> s16 conversion
     )
 
 
@@ -191,7 +284,7 @@ async def run_with_filler(
 
 
 class TwinTTS(tts.TTS):
-    """TTS adapter calling backend /api/tts using a single tier locked for the session."""
+    """TTS adapter calling backend /api/tts (or /api/tts/stream) on a locked session tier."""
 
     def __init__(
         self,
@@ -205,6 +298,7 @@ class TwinTTS(tts.TTS):
         client: httpx.AsyncClient | None = None,
         on_ttfb: Callable[[float], None] | None = None,
         fillers_dir: Path | None = None,
+        stream_enabled: bool | None = None,
     ) -> None:
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False, aligned_transcript=False),
@@ -222,6 +316,12 @@ class TwinTTS(tts.TTS):
         self._client = client
         self._on_ttfb = on_ttfb
         self._fillers_dir = fillers_dir or FILLERS_DIR
+        self._stream_enabled = (
+            os.environ.get("TTS_STREAM_ENABLED", "0").strip() == "1"
+            if stream_enabled is None
+            else bool(stream_enabled)
+        )
+        self._stream_supported = True
 
     @property
     def locked_tier(self) -> str | None:
@@ -321,27 +421,7 @@ class TwinTTS(tts.TTS):
                 raise APIConnectionError(f"TTS returned empty audio on tier {tier}")
             media_type = resp.headers.get("content-type", "audio/ogg; codecs=opus")
             raw_used_tier = resp.headers.get("x-tts-tier", "").strip()
-
-            if self._tier_confirmed:
-                if raw_used_tier and raw_used_tier != self._locked_tier:
-                    raise APIConnectionError(
-                        f"TTS tier mismatch mid-call: locked '{self._locked_tier}' but backend returned '{raw_used_tier}'",
-                        retryable=False,
-                    )
-                used_tier = self._locked_tier or tier
-            else:
-                if raw_used_tier in VALID_TIERS:
-                    if raw_used_tier != self._locked_tier:
-                        logger.info(
-                            "Confirmed TTS tier '%s' on turn 1 (warm-up hint was '%s'); locking for session",
-                            raw_used_tier,
-                            self._locked_tier,
-                        )
-                    self._locked_tier = raw_used_tier
-                else:
-                    self._locked_tier = tier
-                self._tier_confirmed = True
-                used_tier = self._locked_tier
+            used_tier = self._confirm_or_verify_tier(raw_used_tier, tier)
 
             cached = resp.headers.get("x-tts-cached", "false").lower() == "true"
             return audio, media_type, used_tier, cached
@@ -352,6 +432,106 @@ class TwinTTS(tts.TTS):
         finally:
             if owns_client:
                 await client.aclose()
+
+    def _confirm_or_verify_tier(self, raw_used_tier: str, requested_tier: str) -> str:
+        """Lock X-TTS-Tier on turn 1 and reject mid-call tier switches."""
+        if self._tier_confirmed:
+            if raw_used_tier and raw_used_tier != self._locked_tier:
+                raise APIConnectionError(
+                    f"TTS tier mismatch mid-call: locked '{self._locked_tier}' but backend returned '{raw_used_tier}'",
+                    retryable=False,
+                )
+            return self._locked_tier or requested_tier
+
+        if raw_used_tier in VALID_TIERS:
+            if raw_used_tier != self._locked_tier:
+                logger.info(
+                    "Confirmed TTS tier '%s' on turn 1 (warm-up hint was '%s'); locking for session",
+                    raw_used_tier,
+                    self._locked_tier,
+                )
+            self._locked_tier = raw_used_tier
+        else:
+            self._locked_tier = requested_tier
+        self._tier_confirmed = True
+        return self._locked_tier
+
+    async def stream_audio_bytes(
+        self,
+        raw_text: str,
+    ) -> tuple[str, AsyncIterator[bytes]] | None:
+        """Open a streaming TTS request to /api/tts/stream if enabled and supported.
+
+        Returns ``(media_type, byte_chunk_iterator)`` or ``None`` if disabled or if
+        the backend returns 404/405 so callers fall back cleanly to ``/api/tts``.
+        """
+        if not self._stream_enabled or not self._stream_supported:
+            return None
+        clean_text = strip_mood_tags(raw_text)
+        if not clean_text:
+            return None
+
+        tier = await self.resolve_tier()
+        owns_client = self._client is None
+        client = self._client or httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=3.0, read=20.0, write=5.0, pool=3.0)
+        )
+        payload = {
+            "text": clean_text,
+            "voice": self._voice,
+            "persona_handle": self._persona_handle,
+            "tier": tier,
+            "cache_ok": True,
+        }
+        try:
+            req = client.build_request("POST", f"{self._api_base_url}/api/tts/stream", json=payload)
+            resp = await client.send(req, stream=True)
+        except httpx.HTTPError as exc:
+            if owns_client:
+                await client.aclose()
+            raise APIConnectionError(
+                f"TTS stream HTTP error on locked tier {tier}: {type(exc).__name__}"
+            ) from exc
+
+        if resp.status_code in (404, 405):
+            await resp.aclose()
+            if owns_client:
+                await client.aclose()
+            self._stream_supported = False
+            return None
+
+        if resp.status_code != 200:
+            body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+            await resp.aclose()
+            if owns_client:
+                await client.aclose()
+            raise APIStatusError(
+                f"TTS stream failed with HTTP {resp.status_code} on tier {tier}",
+                status_code=resp.status_code,
+                body=body,
+            )
+
+        media_type = resp.headers.get("content-type", "audio/mpeg")
+        raw_used_tier = resp.headers.get("x-tts-tier", "").strip()
+        try:
+            self._confirm_or_verify_tier(raw_used_tier, tier)
+        except Exception:
+            await resp.aclose()
+            if owns_client:
+                await client.aclose()
+            raise
+
+        async def _iter_chunks() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in resp.aiter_bytes():
+                    if chunk:
+                        yield chunk
+            finally:
+                await resp.aclose()
+                if owns_client:
+                    await client.aclose()
+
+        return media_type, _iter_chunks()
 
     def synthesize(
         self,
@@ -367,7 +547,7 @@ class TwinTTS(tts.TTS):
 
 
 class TwinTTSChunkedStream(tts.ChunkedStream):
-    """ChunkedStream that decodes backend TTS audio into real LiveKit AudioFrames."""
+    """ChunkedStream that decodes backend TTS audio into uniform LiveKit AudioFrames."""
 
     def __init__(
         self,
@@ -381,6 +561,74 @@ class TwinTTSChunkedStream(tts.ChunkedStream):
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         started = time.perf_counter()
+        streamed = await self._tts_adapter.stream_audio_bytes(self._input_text)
+        if streamed is not None:
+            media_type, chunk_iter = streamed
+            mt = media_type.lower().strip()
+            segment_id = f"seg-{uuid.uuid4().hex[:12]}"
+            output_emitter.initialize(
+                request_id=f"tts-{uuid.uuid4().hex[:12]}",
+                sample_rate=self._tts_adapter.sample_rate,
+                num_channels=self._tts_adapter.num_channels,
+                mime_type="audio/pcm",
+                stream=True,
+            )
+            output_emitter.start_segment(segment_id=segment_id)
+            ttfb_recorded = False
+            try:
+                if mt.startswith("audio/pcm") or mt.startswith("audio/raw"):
+                    frame_samples = max(1, int(self._tts_adapter.sample_rate * DEFAULT_FRAME_MS / 1000))
+                    byte_stream = AudioByteStream(
+                        sample_rate=self._tts_adapter.sample_rate,
+                        num_channels=self._tts_adapter.num_channels,
+                        samples_per_channel=frame_samples,
+                    )
+                    frame_idx = 0
+                    async for chunk in chunk_iter:
+                        if not ttfb_recorded:
+                            ttfb_recorded = True
+                            if self._tts_adapter._on_ttfb is not None:
+                                self._tts_adapter._on_ttfb((time.perf_counter() - started) * 1000.0)
+                        limited = soft_limit_s16_pcm(chunk, num_channels=self._tts_adapter.num_channels)
+                        for frame in byte_stream.push(limited):
+                            output_emitter.push_frame(frame)
+                            frame_idx += 1
+                            if frame_idx & FRAME_YIELD_MASK == 0:
+                                await asyncio.sleep(0)
+                    for frame in byte_stream.flush():
+                        output_emitter.push_frame(frame)
+                    output_emitter.flush()
+                    return
+
+                # Compressed stream (MP3/Opus): collect chunks and emit TTFB on first byte.
+                buf = bytearray()
+                async for chunk in chunk_iter:
+                    if not ttfb_recorded:
+                        ttfb_recorded = True
+                        if self._tts_adapter._on_ttfb is not None:
+                            self._tts_adapter._on_ttfb((time.perf_counter() - started) * 1000.0)
+                    buf.extend(chunk)
+                if not buf:
+                    output_emitter.flush()
+                    return
+                frames = await asyncio.to_thread(
+                    decode_audio_to_frames,
+                    bytes(buf),
+                    media_type,
+                    sample_rate=self._tts_adapter.sample_rate,
+                    num_channels=self._tts_adapter.num_channels,
+                )
+                if not frames:
+                    raise APIConnectionError("Decoded TTS audio produced zero frames")
+                for idx, frame in enumerate(frames):
+                    output_emitter.push_frame(frame)
+                    if idx & FRAME_YIELD_MASK == FRAME_YIELD_MASK:
+                        await asyncio.sleep(0)
+                output_emitter.flush()
+                return
+            finally:
+                output_emitter.end_segment()
+
         audio_bytes, media_type, _tier, _cached = await self._tts_adapter.synthesize_bytes(
             self._input_text
         )
@@ -411,6 +659,6 @@ class TwinTTSChunkedStream(tts.ChunkedStream):
 
         for idx, frame in enumerate(frames):
             output_emitter.push_frame(frame)
-            if idx & 15 == 15:
+            if idx & FRAME_YIELD_MASK == FRAME_YIELD_MASK:
                 await asyncio.sleep(0)
         output_emitter.flush()

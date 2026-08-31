@@ -837,3 +837,99 @@ async def test_report_latency_includes_rag_and_stt_provider():
     assert ok is True
     assert captured[0]["rag_ms"] == 42.0
     assert captured[0]["stt_provider"] == "deepgram"
+
+
+def test_twin_tts_48khz_uniform_frames_and_soft_limiter():
+    from agent.twin_tts import (
+        DEFAULT_SAMPLE_RATE,
+        SOFT_LIMIT_CEILING,
+        decode_audio_to_frames,
+        soft_limit_s16_pcm,
+    )
+
+    assert DEFAULT_SAMPLE_RATE == 48000
+    # Overdriven s16 PCM peaks must be compressed under -1 dBTP without wrap/clipping.
+    hot = struct.pack("<6h", 0, 16000, 32767, -32768, 30000, -30000)
+    limited = soft_limit_s16_pcm(hot, num_channels=1)
+    vals = struct.unpack("<6h", limited)
+    ceiling_i16 = int(round(SOFT_LIMIT_CEILING * 32767.0))
+    assert vals[0] == 0
+    assert vals[1] == 16000
+    assert all(abs(v) <= ceiling_i16 for v in vals)
+    assert vals[2] > vals[4] > vals[1]
+
+    # 55 ms @ 48 kHz = 2640 samples -> two uniform 960-sample (20 ms) frames + 720-sample flush frame.
+    pcm = struct.pack("<2640h", *([12000] * 2640))
+    frames = decode_audio_to_frames(pcm, "audio/pcm", sample_rate=48000, num_channels=1)
+    assert [f.sample_rate for f in frames] == [48000, 48000, 48000]
+    assert [f.samples_per_channel for f in frames] == [960, 960, 720]
+
+
+@pytest.mark.asyncio
+async def test_twin_tts_streams_pcm_and_falls_back_on_404():
+    from agent.twin_tts import TwinTTS
+
+    seen_paths: list[str] = []
+    opus_audio = _make_ogg_opus_bytes(sample_rate=48000, duration_ms=60)
+    pcm_chunk_a = struct.pack("<1000h", *([8000] * 1000))
+    pcm_chunk_b = struct.pack("<1000h", *([9000] * 1000))
+
+    async def _pcm_stream():
+        yield pcm_chunk_a
+        yield pcm_chunk_b
+
+    def handler_stream(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/api/tts/stream":
+            return httpx.Response(
+                200,
+                headers={"content-type": "audio/pcm; rate=48000", "X-TTS-Tier": "t3"},
+                content=pcm_chunk_a + pcm_chunk_b,
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_stream)) as client:
+        adapter = TwinTTS(
+            api_base_url="http://backend:8000",
+            persona_handle="harshal",
+            locked_tier="t3",
+            client=client,
+            stream_enabled=True,
+        )
+        s = adapter.synthesize("Streaming test.")
+        frames = [ev.frame async for ev in s]
+        await s.aclose()
+        assert len(frames) >= 2
+        assert all(f.sample_rate == 48000 for f in frames)
+        assert seen_paths == ["/api/tts/stream"]
+
+    fallback_paths: list[str] = []
+
+    def handler_fallback(request: httpx.Request) -> httpx.Response:
+        fallback_paths.append(request.url.path)
+        if request.url.path == "/api/tts/stream":
+            return httpx.Response(404)
+        if request.url.path == "/api/tts":
+            return httpx.Response(
+                200,
+                content=opus_audio,
+                headers={"content-type": "audio/ogg; codecs=opus", "X-TTS-Tier": "t3"},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_fallback)) as client:
+        adapter = TwinTTS(
+            api_base_url="http://backend:8000",
+            persona_handle="harshal",
+            locked_tier="t3",
+            client=client,
+            stream_enabled=True,
+        )
+        s1 = adapter.synthesize("First fallback.")
+        frames1 = [ev.frame async for ev in s1]
+        await s1.aclose()
+        s2 = adapter.synthesize("Second skips stream.")
+        frames2 = [ev.frame async for ev in s2]
+        await s2.aclose()
+        assert len(frames1) > 0 and len(frames2) > 0
+        assert fallback_paths == ["/api/tts/stream", "/api/tts", "/api/tts"]
