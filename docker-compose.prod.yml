@@ -1,0 +1,28 @@
+services:
+  db:
+    restart: always
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  caddy:
+    restart: always
+
+  livekit:
+    restart: always
+
+  backend:
+    restart: always
+    environment:
+      - PORT=8000
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres_password_123}@db:5432/${POSTGRES_DB:-parame}
+
+  agent:
+    restart: always
+    environment:
+      - PERSONA_HANDLE=${PERSONA_HANDLE:-harshal}
+      - API_BASE_URL=http://backend:8000
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

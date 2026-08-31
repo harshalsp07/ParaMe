@@ -3,7 +3,7 @@
 }
 
 # Production site: parame.harshalsp.com
-parame.harshalsp.com {
+api.harshalsp.com, parame.harshalsp.com {
     # Forward LiveKit WebRTC and WebSocket traffic
     @livekit path /rtc* /livekit*
     handle @livekit {
@@ -19,11 +19,6 @@ parame.harshalsp.com {
     # Health check endpoint
     handle /health {
         respond "OK" 200
-    }
-
-    # Frontend Next.js / OpenNext static assets
-    handle {
-        reverse_proxy frontend:3000
     }
 }
 

@@ -2,9 +2,17 @@
     email admin@harshalsp.com
 }
 
-api.harshalsp.com, parame.harshalsp.com {
-    # Never expose internal agent/webhook-only routes to the public internet.
-    @internal path /internal/* /metrics
+api.harshalsp.com {
+    # Allow HMAC-SHA256-verified Modal job webhooks (/internal/jobs/*).
+    handle /internal/jobs/* {
+        reverse_proxy backend:8000
+    }
+
+    # Never expose internal agent-only routes or metrics to the public internet.
+    @internal {
+        path /internal/* /metrics
+        not path /internal/jobs/*
+    }
     handle @internal {
         respond 404
     }
@@ -20,7 +28,14 @@ api.harshalsp.com, parame.harshalsp.com {
 }
 
 :80 {
-    @internal path /internal/* /metrics
+    handle /internal/jobs/* {
+        reverse_proxy backend:8000
+    }
+
+    @internal {
+        path /internal/* /metrics
+        not path /internal/jobs/*
+    }
     handle @internal {
         respond 404
     }

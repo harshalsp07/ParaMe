@@ -78,13 +78,37 @@ if command -v ufw >/dev/null 2>&1; then
     fi
 fi
 
-# Oracle Cloud iptables fallback rules.
+# Oracle Cloud iptables fallback rules (insert before REJECT rule, idempotent).
 if command -v iptables >/dev/null 2>&1; then
-    sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
-    sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
+    open_tcp_port() {
+        local port="$1"
+        if ! sudo iptables -C INPUT -m state --state NEW -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
+            local reject_line
+            reject_line="$(sudo iptables -L INPUT -n --line-numbers | awk '/REJECT/ {print $1; exit}')"
+            if [[ -n "$reject_line" ]]; then
+                sudo iptables -I INPUT "$reject_line" -m state --state NEW -p tcp --dport "$port" -j ACCEPT
+            else
+                sudo iptables -A INPUT -m state --state NEW -p tcp --dport "$port" -j ACCEPT
+            fi
+        fi
+    }
+    open_udp_port() {
+        local port="$1"
+        if ! sudo iptables -C INPUT -m state --state NEW -p udp --dport "$port" -j ACCEPT 2>/dev/null; then
+            local reject_line
+            reject_line="$(sudo iptables -L INPUT -n --line-numbers | awk '/REJECT/ {print $1; exit}')"
+            if [[ -n "$reject_line" ]]; then
+                sudo iptables -I INPUT "$reject_line" -m state --state NEW -p udp --dport "$port" -j ACCEPT
+            else
+                sudo iptables -A INPUT -m state --state NEW -p udp --dport "$port" -j ACCEPT
+            fi
+        fi
+    }
+    open_tcp_port 80
+    open_tcp_port 443
     if [[ "$SELFHOST_LK" -eq 1 ]]; then
-        sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 7881 -j ACCEPT 2>/dev/null || true
-        sudo iptables -I INPUT 6 -m state --state NEW -p udp --dport 7882 -j ACCEPT 2>/dev/null || true
+        open_tcp_port 7881
+        open_udp_port 7882
     fi
     sudo netfilter-persistent save 2>/dev/null || true
 fi

@@ -74,6 +74,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      - PERSONA_HANDLE=${PERSONA_HANDLE:-harshal}
+      - API_BASE_URL=http://backend:8000
     depends_on:
       - livekit
       - backend
