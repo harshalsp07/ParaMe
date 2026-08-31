@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 MIN_SENTENCE_CHARS = 18
+FAST_FIRST_CHUNK_MIN_CHARS = 36
 
 _SINGLE_WORD_ABBREVIATIONS = frozenset(
     {"dr", "mr", "mrs", "ms", "prof", "vs", "etc", "st"}
@@ -20,13 +21,27 @@ class SentenceBuffer:
     Preserves common abbreviations (e.g., i.e., Dr., Mr., Mrs., Ms., Prof.,
     vs., etc., St.), decimals (2.5), URLs, and ellipses (...), splitting on
     `.`, `?`, `!`, or `\\n` once the buffered candidate reaches `min_chars`.
+    When ``fast_first_chunk=True``, the very first emitted chunk may also split
+    at a clause boundary (`,`, `;`, `:`, or `—`) after `first_chunk_min_chars`
+    so TTS starts speaking sooner on long opening sentences.
     """
 
-    def __init__(self, min_chars: int = MIN_SENTENCE_CHARS) -> None:
+    def __init__(
+        self,
+        min_chars: int = MIN_SENTENCE_CHARS,
+        *,
+        fast_first_chunk: bool = False,
+        first_chunk_min_chars: int = FAST_FIRST_CHUNK_MIN_CHARS,
+    ) -> None:
         if min_chars < 1:
             raise ValueError("min_chars must be >= 1")
+        if first_chunk_min_chars < 1:
+            raise ValueError("first_chunk_min_chars must be >= 1")
         self.min_chars = min_chars
+        self.fast_first_chunk = fast_first_chunk
+        self.first_chunk_min_chars = first_chunk_min_chars
         self._buffer = ""
+        self._emitted_any = False
 
     def push(self, token: str) -> list[str]:
         """Append a streamed token and return zero or more completed sentences."""
@@ -39,6 +54,8 @@ class SentenceBuffer:
         """Emit any remaining buffered text at end-of-stream."""
         remaining = self._buffer.strip()
         self._buffer = ""
+        if remaining:
+            self._emitted_any = True
         return remaining or None
 
     def _drain(self) -> list[str]:
@@ -51,6 +68,7 @@ class SentenceBuffer:
             candidate = self._buffer[:split_idx].strip()
             self._buffer = self._buffer[split_idx:].lstrip()
             if candidate:
+                self._emitted_any = True
                 emitted.append(candidate)
 
         return emitted
@@ -67,6 +85,17 @@ class SentenceBuffer:
                     return i + 1
                 i += 1
                 continue
+
+            if (
+                self.fast_first_chunk
+                and not self._emitted_any
+                and ch in ",;:—"
+                and i + 1 < length
+                and text[i + 1].isspace()
+            ):
+                candidate = text[: i + 1].strip()
+                if len(candidate) >= self.first_chunk_min_chars:
+                    return i + 1
 
             if ch in ".?!":
                 # Keep consecutive punctuation together (e.g. "...", "?!", "!!").

@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -138,6 +138,74 @@ async def synthesize_speech(
         headers={
             "X-TTS-Tier": result.tier,
             "X-TTS-Cached": "true" if result.cached else "false",
+        },
+    )
+
+
+@router.post("/stream")
+async def synthesize_speech_stream(
+    req: TTSRequest,
+    db: AsyncSession = Depends(get_db),
+    tts_router: TTSRouter = Depends(get_tts_router),
+):
+    """Stream TTS audio chunks as soon as the provider emits them (low TTFB)."""
+    clean_text = req.text.strip()
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text is required")
+
+    try:
+        if req.persona_handle:
+            persona = await _fetch_public_persona(db, req.persona_handle)
+            hint = validate_tier(req.tier) if req.tier is not None else None
+            resolved_tier = await tts_router.resolve_session_tier(db, persona, hint=hint)
+            media_type, used_tier, chunk_iter = await tts_router.synth_stream(
+                db,
+                clean_text,
+                persona,
+                resolved_tier,
+                voice=req.voice,
+                cache_ok=(req.cache_ok and resolved_tier != "t3"),
+            )
+        else:
+            if req.tier is not None and req.tier != "t3":
+                raise HTTPException(
+                    status_code=400,
+                    detail="persona_handle is required for non-default TTS tiers",
+                )
+            dummy_persona = {"handle": "default", "active_voice_version": 0}
+            media_type, used_tier, chunk_iter = await tts_router.synth_stream(
+                None,
+                clean_text,
+                dummy_persona,
+                "t3",
+                voice=req.voice,
+                cache_ok=False,
+            )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TTSError:
+        raise HTTPException(status_code=502, detail="TTS synthesis failed") from None
+    except Exception:
+        logger.exception("Unexpected TTS stream failure")
+        raise HTTPException(status_code=502, detail="TTS synthesis failed") from None
+
+    async def _body():
+        try:
+            async for chunk in chunk_iter:
+                if chunk:
+                    yield chunk
+        except Exception:
+            logger.exception("Error while streaming TTS chunks tier=%s", used_tier)
+
+    return StreamingResponse(
+        _body(),
+        media_type=media_type,
+        headers={
+            "X-TTS-Tier": used_tier,
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
         },
     )
 

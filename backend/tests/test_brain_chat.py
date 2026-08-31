@@ -1148,3 +1148,25 @@ async def test_streaming_generators_never_reuse_closed_request_db():
     assert internal_rag_closed_before_llm == [True]
     assert len(internal_request_db.opened_sessions) == 1
     assert internal_request_db.opened_sessions[0].closed is True
+
+
+def test_voice_prompt_adaptive_groq_reasoning_and_fast_first_chunk():
+    from services.brain import _build_groq_kwargs, build_system_prompt
+    from services.sentence_splitter import SentenceBuffer
+
+    prompt = build_system_prompt(_sample_persona(), [], "voice")
+    assert "multi-sentence explanations" in prompt
+    assert "Reply in 1-2 short spoken sentences" not in prompt
+
+    assert _build_groq_kwargs("openai/gpt-oss-120b") == {"reasoning_effort": "low"}
+    assert _build_groq_kwargs("llama-3.3-70b-versatile") == {}
+
+    buf = SentenceBuffer(fast_first_chunk=True)
+    # First chunk splits cleanly at a clause comma once >= 36 chars.
+    first = buf.push("Sure thing, when you look closely at how real-time audio works, ")
+    assert first == ["Sure thing, when you look closely at how real-time audio works,"]
+    # Subsequent chunk waits for a true sentence terminator rather than splitting on commas.
+    second = buf.push("it uses small frames, steady clocks, ")
+    assert second == []
+    third = buf.push("and smart buffering to sound crisp. ")
+    assert third == ["it uses small frames, steady clocks, and smart buffering to sound crisp."]

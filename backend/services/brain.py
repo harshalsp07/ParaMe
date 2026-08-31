@@ -25,7 +25,8 @@ from services.sentence_splitter import SentenceBuffer
 logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_VOICE_GROQ_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_PRIMARY_PROVIDER = "groq"
 DEFAULT_FIRST_TOKEN_TIMEOUT_S = 3.0
 DEFAULT_GROQ_FIRST_TOKEN_TIMEOUT_S = 6.0
@@ -361,8 +362,9 @@ def build_system_prompt(
     voice_rule = ""
     if norm_channel == "voice":
         voice_rule = (
-            "\n5. VOICE MODE: Reply in 1-2 short spoken sentences with no markdown, "
-            "bullet lists, or emojis."
+            "\n5. VOICE MODE: Speak naturally with no markdown, bullet lists, or emojis. "
+            "Keep simple greetings and quick replies concise (1-2 sentences), and give "
+            "clear, complete multi-sentence explanations whenever the user asks a detailed question."
         )
 
     return (
@@ -491,6 +493,13 @@ def _make_default_gemini_stream(model_name: str) -> ProviderStreamFn:
     return _stream
 
 
+def _build_groq_kwargs(model_name: str) -> dict[str, Any]:
+    """Return extra Groq request kwargs; clamp reasoning effort for gpt-oss models."""
+    if model_name.strip().lower().startswith("openai/gpt-oss"):
+        return {"reasoning_effort": "low"}
+    return {}
+
+
 def _make_default_groq_stream(model_name: str) -> ProviderStreamFn:
     async def _stream(
         system_prompt: str,
@@ -514,6 +523,7 @@ def _make_default_groq_stream(model_name: str) -> ProviderStreamFn:
                 messages=_to_groq_messages(system_prompt, history, user_text),
                 temperature=0.7,
                 stream=True,
+                **_build_groq_kwargs(model_name),
             )
             async for chunk in response_stream:
                 choices = getattr(chunk, "choices", None)
@@ -544,6 +554,7 @@ class TwinBrain:
         groq_first_token_timeout_s: float = DEFAULT_GROQ_FIRST_TOKEN_TIMEOUT_S,
         gemini_model: str | None = None,
         groq_model: str | None = None,
+        voice_groq_model: str | None = None,
         primary_provider: str | None = None,
     ) -> None:
         self._search_fn = search_fn or search_memories
@@ -552,6 +563,10 @@ class TwinBrain:
         )
         self._groq_model = groq_model or os.environ.get(
             "GROQ_MODEL", DEFAULT_GROQ_MODEL
+        )
+        self._voice_groq_model = voice_groq_model or os.environ.get(
+            "VOICE_GROQ_MODEL",
+            groq_model or os.environ.get("GROQ_MODEL", DEFAULT_VOICE_GROQ_MODEL),
         )
         raw_primary = (
             primary_provider
@@ -564,6 +579,15 @@ class TwinBrain:
         )
         self._groq_stream_fn = groq_stream_fn or _make_default_groq_stream(
             self._groq_model
+        )
+        self._voice_groq_stream_fn = (
+            groq_stream_fn
+            if groq_stream_fn is not None
+            else (
+                self._groq_stream_fn
+                if self._voice_groq_model == self._groq_model
+                else _make_default_groq_stream(self._voice_groq_model)
+            )
         )
         self._first_token_timeout_s = first_token_timeout_s
         self._groq_first_token_timeout_s = groq_first_token_timeout_s
@@ -640,6 +664,12 @@ class TwinBrain:
         system_prompt = build_system_prompt(persona, memories, channel)
 
         active_stream: AsyncIterator[str] | None = None
+        norm_channel = (channel or "web").strip().lower()
+        groq_fn = (
+            self._voice_groq_stream_fn
+            if norm_channel == "voice"
+            else self._groq_stream_fn
+        )
         if self._primary_provider == "gemini":
             primary_name, primary_fn, primary_timeout = (
                 "gemini",
@@ -648,13 +678,13 @@ class TwinBrain:
             )
             fallback_name, fallback_fn, fallback_timeout = (
                 "groq",
-                self._groq_stream_fn,
+                groq_fn,
                 self._groq_first_token_timeout_s,
             )
         else:
             primary_name, primary_fn, primary_timeout = (
                 "groq",
-                self._groq_stream_fn,
+                groq_fn,
                 self._first_token_timeout_s,
             )
             fallback_name, fallback_fn, fallback_timeout = (
@@ -704,7 +734,7 @@ class TwinBrain:
                 llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000.0, 1)
 
             mood_parser = _LeadingMoodParser()
-            sentence_buf = SentenceBuffer()
+            sentence_buf = SentenceBuffer(fast_first_chunk=(norm_channel == "voice"))
             sentence_index = 0
             mood_emitted = False
 

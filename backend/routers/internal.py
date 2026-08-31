@@ -99,20 +99,32 @@ async def internal_brain_stream(
     brain: TwinBrain = Depends(get_brain),
     session_factory=Depends(get_session_factory),
 ):
-    result = await db.execute(
-        text(
-            """
-            SELECT id, handle, display_name, bio, system_prompt, traits, is_public
-            FROM personas
-            WHERE handle = :handle
-            LIMIT 1
-            """
-        ),
-        {"handle": req.persona_handle.lower().strip()},
-    )
-    persona = result.fetchone()
-    if not persona:
-        raise HTTPException(status_code=404, detail="Persona not found")
+    clean_handle = req.persona_handle.lower().strip()
+    bind_id = bind_cache_key(db)
+    cache_key = ("internal_persona", bind_id, clean_handle) if bind_id is not None else None
+    persona = None
+    if cache_key is not None:
+        hit, cached = public_cache.get(cache_key)
+        if hit:
+            persona = cached
+
+    if persona is None:
+        result = await db.execute(
+            text(
+                """
+                SELECT id, handle, display_name, bio, system_prompt, traits, is_public
+                FROM personas
+                WHERE handle = :handle
+                LIMIT 1
+                """
+            ),
+            {"handle": clean_handle},
+        )
+        persona = result.fetchone()
+        if not persona:
+            raise HTTPException(status_code=404, detail="Persona not found")
+        if cache_key is not None:
+            public_cache.set(cache_key, persona, ttl_s=30.0)
 
     session_id = req.session_id or str(uuid.uuid4())
 

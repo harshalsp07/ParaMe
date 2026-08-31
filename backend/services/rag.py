@@ -19,6 +19,38 @@ logger = logging.getLogger(__name__)
 CANDIDATE_LIMIT = 20
 RRF_K = 60
 DEFAULT_VECTOR_CAST = "halfvec"
+_TRIVIAL_UTTERANCES = frozenset(
+    {
+        "hi",
+        "hey",
+        "hello",
+        "yo",
+        "sup",
+        "yes",
+        "yeah",
+        "yep",
+        "no",
+        "nope",
+        "ok",
+        "okay",
+        "sure",
+        "thanks",
+        "thank you",
+        "bye",
+        "goodbye",
+        "nice",
+        "cool",
+        "got it",
+        "alright",
+        "sounds good",
+    }
+)
+
+
+def is_trivial_utterance(query: str) -> bool:
+    """Return True for short phatic greetings/acks that do not benefit from RAG."""
+    cleaned = " ".join(query.lower().strip().strip(".,!?").split())
+    return cleaned in _TRIVIAL_UTTERANCES
 
 _EMBEDDING_TYPE_SQL = text("""
     SELECT format_type(a.atttypid, a.atttypmod) AS embedding_type
@@ -353,12 +385,24 @@ async def search_memories(
     if not isinstance(query, str):
         return []
     cleaned_query = query.strip()
-    if not cleaned_query or limit <= 0:
+    if not cleaned_query or limit <= 0 or is_trivial_utterance(cleaned_query):
         return []
 
     candidate_limit = max(CANDIDATE_LIMIT, limit)
     persona_id_param = _coerce_id_param(persona_id)
-    query_vector = await embeddings.embed_text(cleaned_query, task_type="RETRIEVAL_QUERY")
+    embed_timeout = embeddings.DEFAULT_QUERY_EMBED_TIMEOUT_S
+    try:
+        query_vector = await embeddings.embed_text(
+            cleaned_query,
+            task_type="RETRIEVAL_QUERY",
+            timeout_s=embed_timeout,
+        )
+    except TypeError:
+        # Backward compatibility for test stubs accepting (text, task_type=...).
+        query_vector = await embeddings.embed_text(
+            cleaned_query,
+            task_type="RETRIEVAL_QUERY",
+        )
 
     # Single-RTT fast path on real SQLAlchemy engines (avoids ~8 extra cross-region RTTs).
     has_real_bind = False

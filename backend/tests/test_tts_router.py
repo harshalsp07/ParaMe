@@ -955,8 +955,9 @@ async def test_chat_stream_speak_true_degrades_gracefully_on_tts_error():
 async def test_r2_cache_io_runs_off_event_loop_thread():
     import threading
 
-    from services.tts import TTSRouter
+    from services.tts import TTSRouter, reset_ram_tts_cache
 
+    reset_ram_tts_cache()
     loop_thread_id = threading.get_ident()
     get_thread_ids: list[int] = []
     put_thread_ids: list[int] = []
@@ -989,6 +990,7 @@ async def test_r2_cache_io_runs_off_event_loop_thread():
 
     router = TTSRouter(storage=_ThreadRecordingStorage(), t3_synth_fn=_fake_t3)
     res_miss = await router.synth(db, "Offload check", persona, "t3")
+    reset_ram_tts_cache()
     res_hit = await router.synth(db, "Offload check", persona, "t3")
 
     assert res_miss.cached is False
@@ -997,6 +999,57 @@ async def test_r2_cache_io_runs_off_event_loop_thread():
     assert len(put_thread_ids) == 1
     assert all(tid != loop_thread_id for tid in get_thread_ids)
     assert all(tid != loop_thread_id for tid in put_thread_ids)
+
+
+async def test_ram_lru_cache_and_long_text_chunking():
+    from services.tts import TTSRouter, _split_long_tts_text, reset_ram_tts_cache
+
+    reset_ram_tts_cache()
+    persona = SimpleNamespace(**_make_persona(active_voice_version=1))
+    db = _FakeDB(personas=[vars(persona)])
+    calls = 0
+
+    async def _fake_t3(_text: str, _voice: str | None = None):
+        nonlocal calls
+        calls += 1
+        return b"mp3-ram", "audio/mpeg"
+
+    router = TTSRouter(storage=_FakeStorage(), t3_synth_fn=_fake_t3)
+    r1 = await router.synth(db, "Hey there, good to see you!", persona, "t3")
+    r2 = await router.synth(db, "Hey there, good to see you!", persona, "t3")
+    assert r1.cached is False and r2.cached is True
+    assert calls == 1
+
+    long_text = ("This is a long spoken explanation sentence. " * 60).strip()
+    parts = _split_long_tts_text(long_text, max_len=2000)
+    assert len(parts) >= 2
+    assert all(len(p) <= 2000 for p in parts)
+
+
+async def test_tts_stream_endpoint_returns_streaming_headers():
+    from routers import tts as tts_router_mod
+    from services.tts import TTSRouter, reset_ram_tts_cache
+
+    reset_ram_tts_cache()
+
+    async def _fake_t3(text: str, _voice: str | None = None):
+        return f"audio:{text}".encode("utf-8"), "audio/mpeg"
+
+    app = FastAPI()
+    app.include_router(tts_router_mod.router)
+    app.dependency_overrides[tts_router_mod.get_tts_router] = lambda: TTSRouter(
+        storage=_FakeStorage(),
+        t3_synth_fn=_fake_t3,
+    )
+    app.dependency_overrides[tts_router_mod.get_db] = lambda: _FakeDB()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/api/tts/stream", json={"text": "Stream me!"})
+    assert resp.status_code == 200
+    assert resp.headers["x-tts-tier"] == "t3"
+    assert resp.headers["x-accel-buffering"] == "no"
+    assert resp.content == b"audio:Stream me!"
 
 
 async def test_t3_cache_does_not_collide_across_different_voices():

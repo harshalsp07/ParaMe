@@ -9,8 +9,10 @@ import io
 import logging
 import os
 import re
+import time
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -32,6 +34,10 @@ logger = logging.getLogger(__name__)
 Tier = Literal["t1", "t2", "t3", "fish_api"]
 VALID_TIERS = frozenset({"t1", "t2", "t3", "fish_api"})
 CACHE_MAX_TEXT_LEN = 220
+RAM_CACHE_MAX_TEXT_LEN = 280
+RAM_CACHE_TTL_S = 3600.0
+DEFAULT_RAM_CACHE_MAX_BYTES = 16 * 1024 * 1024
+MODAL_MAX_TEXT_LEN = 2000
 T1_EST_COST_CENTS = 0.5
 T1_WARM_TIMEOUT_S = 1.8
 DEFAULT_EDGE_VOICE = "en-US-ChristopherNeural"
@@ -42,6 +48,98 @@ _WS_COLLAPSE_RE = re.compile(r"\s+")
 _MODAL_T1_TIMEOUT = httpx.Timeout(connect=1.8, read=12.0, write=3.0, pool=1.8)
 _MODAL_T2_TIMEOUT = httpx.Timeout(connect=2.0, read=10.0, write=3.0, pool=2.0)
 _WARM_TRIGGER_TIMEOUT = httpx.Timeout(connect=1.5, read=2.5, write=1.5, pool=1.5)
+
+_modal_clients: dict[tuple[str, int], httpx.AsyncClient] = {}
+
+
+def _get_modal_client(label: str, timeout: httpx.Timeout) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    key = (label, id(loop))
+    client = _modal_clients.get(key)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=timeout)
+        _modal_clients[key] = client
+    return client
+
+
+def _split_long_tts_text(clean_text: str, max_len: int = MODAL_MAX_TEXT_LEN) -> list[str]:
+    """Split text exceeding ``max_len`` cleanly on sentence/whitespace boundaries."""
+    if len(clean_text) <= max_len:
+        return [clean_text]
+    chunks: list[str] = []
+    remaining = clean_text
+    while remaining:
+        if len(remaining) <= max_len:
+            chunks.append(remaining)
+            break
+        window = remaining[:max_len]
+        split_at = max(window.rfind(". "), window.rfind("? "), window.rfind("! "), window.rfind("\n"))
+        if split_at >= max_len // 3:
+            cut = split_at + 1
+        else:
+            ws = window.rfind(" ")
+            cut = ws if ws >= max_len // 3 else max_len
+        part = remaining[:cut].strip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[cut:].strip()
+    return chunks or [clean_text[:max_len]]
+
+
+class _ByteBudgetLRUCache:
+    """Bounded in-memory byte-budgeted TTL cache for hot repeated TTS phrases."""
+
+    def __init__(self, max_bytes: int = DEFAULT_RAM_CACHE_MAX_BYTES) -> None:
+        self._max_bytes = max(0, int(max_bytes))
+        self._used_bytes = 0
+        self._items: OrderedDict[str, tuple[float, bytes, str]] = OrderedDict()
+
+    def get(self, key: str) -> tuple[bytes, str] | None:
+        entry = self._items.get(key)
+        if entry is None:
+            return None
+        expires_at, audio, media_type = entry
+        if time.monotonic() >= expires_at:
+            self._items.pop(key, None)
+            self._used_bytes -= len(audio)
+            return None
+        self._items.move_to_end(key)
+        return audio, media_type
+
+    def set(self, key: str, audio: bytes, media_type: str, ttl_s: float = RAM_CACHE_TTL_S) -> None:
+        if self._max_bytes <= 0 or not audio or len(audio) > self._max_bytes:
+            return
+        prev = self._items.pop(key, None)
+        if prev is not None:
+            self._used_bytes -= len(prev[1])
+        while self._used_bytes + len(audio) > self._max_bytes and self._items:
+            _old_key, (_exp, old_audio, _mt) = self._items.popitem(last=False)
+            self._used_bytes -= len(old_audio)
+        self._items[key] = (time.monotonic() + ttl_s, audio, media_type)
+        self._used_bytes += len(audio)
+
+    def clear(self) -> None:
+        self._items.clear()
+        self._used_bytes = 0
+
+
+def _ram_cache_max_bytes() -> int:
+    raw = os.environ.get("VOICE_TTS_RAM_CACHE_MB", "").strip()
+    if not raw:
+        return DEFAULT_RAM_CACHE_MAX_BYTES
+    try:
+        mb = float(raw)
+    except ValueError:
+        return DEFAULT_RAM_CACHE_MAX_BYTES
+    return max(0, int(mb * 1024 * 1024))
+
+
+_ram_phrase_cache = _ByteBudgetLRUCache()
+
+
+def reset_ram_tts_cache() -> None:
+    """Clear the in-memory TTS phrase cache (primarily for tests)."""
+    _ram_phrase_cache.clear()
 
 
 class TTSError(RuntimeError):
@@ -195,16 +293,16 @@ async def _default_synth_modal(
         raise TTSError(f"TTS tier {tier_label} is not configured")
 
     payload = {"handle": handle, "version": version, "text": clean_text}
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        try:
-            resp = await client.post(
-                f"{base_url}/synth",
-                headers=_internal_headers(),
-                json=payload,
-            )
-        except httpx.HTTPError as exc:
-            logger.warning("Modal TTS error tier=%s: %s", tier_label, type(exc).__name__)
-            raise TTSError(f"TTS tier {tier_label} synthesis failed") from exc
+    client = _get_modal_client(f"modal:{tier_label}", timeout)
+    try:
+        resp = await client.post(
+            f"{base_url}/synth",
+            headers=_internal_headers(),
+            json=payload,
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("Modal TTS error tier=%s: %s", tier_label, type(exc).__name__)
+        raise TTSError(f"TTS tier {tier_label} synthesis failed") from exc
 
     if resp.status_code != 200:
         logger.warning("Modal TTS status=%s tier=%s", resp.status_code, tier_label)
@@ -227,27 +325,41 @@ async def _default_synth_modal(
     return audio_bytes, str(media_type), phonemes
 
 
-async def _default_synth_t3(
+async def _default_stream_t3(
     clean_text: str,
     voice: str | None = None,
-) -> tuple[bytes, str]:
+) -> AsyncIterator[bytes]:
     try:
         import edge_tts
     except ImportError as exc:
         raise TTSError("Edge-TTS is not available") from exc
 
     selected_voice = (voice or DEFAULT_EDGE_VOICE).strip() or DEFAULT_EDGE_VOICE
+    emitted = False
     try:
         communicate = edge_tts.Communicate(clean_text, selected_voice)
-        audio_stream = io.BytesIO()
         async for chunk in communicate.stream():
             if chunk.get("type") == "audio":
-                audio_stream.write(chunk["data"])
-        audio_bytes = audio_stream.getvalue()
+                data = chunk.get("data")
+                if data:
+                    emitted = True
+                    yield data
     except Exception as exc:
         logger.warning("Edge-TTS synthesis error: %s", type(exc).__name__)
         raise TTSError("TTS tier t3 synthesis failed") from exc
 
+    if not emitted:
+        raise TTSError("TTS tier t3 returned empty audio")
+
+
+async def _default_synth_t3(
+    clean_text: str,
+    voice: str | None = None,
+) -> tuple[bytes, str]:
+    audio_stream = io.BytesIO()
+    async for data in _default_stream_t3(clean_text, voice=voice):
+        audio_stream.write(data)
+    audio_bytes = audio_stream.getvalue()
     if not audio_bytes:
         raise TTSError("TTS tier t3 returned empty audio")
     return audio_bytes, MP3_MEDIA_TYPE
@@ -499,6 +611,21 @@ class TTSRouter:
         non_default_t3_voice = (
             selected_tier == "t3" and selected_t3_voice != DEFAULT_EDGE_VOICE
         )
+        ram_cache_key = (
+            f"ram:{handle}:{voice_version}:{selected_tier}:{selected_t3_voice if selected_tier == 't3' else ''}:"
+            f"{hashlib.sha256(normalize_cache_text(raw_text).encode('utf-8')).hexdigest()}"
+        )
+        if cache_ok and len(raw_text) <= RAM_CACHE_MAX_TEXT_LEN:
+            ram_hit = _ram_phrase_cache.get(ram_cache_key)
+            if ram_hit is not None:
+                return TTSResult(
+                    audio=ram_hit[0],
+                    media_type=ram_hit[1],
+                    tier=selected_tier,
+                    phonemes=None,
+                    cached=True,
+                )
+
         should_cache = (
             cache_ok
             and len(raw_text) <= CACHE_MAX_TEXT_LEN
@@ -509,22 +636,47 @@ class TTSRouter:
             cache_key = build_cache_key(handle, voice_version, selected_tier, raw_text)
             cached_bytes = await asyncio.to_thread(self._read_cache, cache_key)
             if cached_bytes:
+                mt = default_media_type_for_tier(selected_tier)
+                if len(raw_text) <= RAM_CACHE_MAX_TEXT_LEN:
+                    _ram_phrase_cache.set(ram_cache_key, cached_bytes, mt)
                 return TTSResult(
                     audio=cached_bytes,
-                    media_type=default_media_type_for_tier(selected_tier),
+                    media_type=mt,
                     tier=selected_tier,
                     phonemes=None,
                     cached=True,
                 )
 
-        audio, media_type, phonemes = await self._synthesize_locked_tier(
-            selected_tier,
-            handle,
-            voice_version,
-            clean_text,
-            snapshot=snapshot,
-            voice=voice,
-        )
+        if selected_tier in ("t1", "t2") and len(clean_text) > MODAL_MAX_TEXT_LEN:
+            # Auto-chunk long replies cleanly so Modal's MAX_TEXT_LEN safety limit never rejects them.
+            parts = _split_long_tts_text(clean_text, MODAL_MAX_TEXT_LEN)
+            audio_parts: list[bytes] = []
+            media_type = OPUS_MEDIA_TYPE
+            phonemes: list[dict[str, Any]] | None = None
+            for part in parts:
+                part_audio, part_mt, _part_ph = await self._synthesize_locked_tier(
+                    selected_tier,
+                    handle,
+                    voice_version,
+                    part,
+                    snapshot=snapshot,
+                    voice=voice,
+                )
+                audio_parts.append(part_audio)
+                media_type = part_mt
+            audio = b"".join(audio_parts)
+        else:
+            audio, media_type, phonemes = await self._synthesize_locked_tier(
+                selected_tier,
+                handle,
+                voice_version,
+                clean_text,
+                snapshot=snapshot,
+                voice=voice,
+            )
+
+        if cache_ok and len(raw_text) <= RAM_CACHE_MAX_TEXT_LEN:
+            _ram_phrase_cache.set(ram_cache_key, audio, media_type)
 
         if should_cache and cache_key is not None:
             await asyncio.to_thread(self._write_cache, cache_key, audio, media_type)
@@ -536,6 +688,93 @@ class TTSRouter:
             phonemes=phonemes,
             cached=False,
         )
+
+    async def synth_stream(
+        self,
+        db: AsyncSession | None,
+        raw_text: str,
+        persona: Any,
+        tier: str,
+        *,
+        voice: str | None = None,
+        voice_models: VoiceModelSnapshot | None = None,
+        cache_ok: bool = True,
+    ) -> tuple[str, Tier, AsyncIterator[bytes]]:
+        """Stream audio bytes incrementally for low TTFB on live voice calls."""
+        selected_tier = validate_tier(tier)
+        clean_text = raw_text.strip()
+        if not clean_text:
+            raise ValueError("text must be non-empty")
+
+        handle = str(_persona_attr(persona, "handle", "")).strip().lower()
+        active_ver = _extract_voice_version(persona)
+        persona_id = _persona_attr(persona, "id")
+        snapshot = voice_models
+        if selected_tier in ("fish_api", "t1", "t2") and snapshot is None and db is not None and persona_id is not None:
+            snapshot = await self.load_voice_models(db, persona_id, active_voice_version=active_ver)
+
+        voice_version = _version_for_tier(active_ver, selected_tier, snapshot)
+        selected_t3_voice = (voice or DEFAULT_EDGE_VOICE).strip() or DEFAULT_EDGE_VOICE
+        ram_cache_key = (
+            f"ram:{handle}:{voice_version}:{selected_tier}:{selected_t3_voice if selected_tier == 't3' else ''}:"
+            f"{hashlib.sha256(normalize_cache_text(raw_text).encode('utf-8')).hexdigest()}"
+        )
+        if cache_ok and len(raw_text) <= RAM_CACHE_MAX_TEXT_LEN:
+            ram_hit = _ram_phrase_cache.get(ram_cache_key)
+            if ram_hit is not None:
+                async def _cached_iter() -> AsyncIterator[bytes]:
+                    yield ram_hit[0]
+
+                return ram_hit[1], selected_tier, _cached_iter()
+
+        if selected_tier == "t3" and self._t3_synth_fn is None:
+            media_type = MP3_MEDIA_TYPE
+
+            async def _edge_iter() -> AsyncIterator[bytes]:
+                collected = bytearray() if cache_ok and len(raw_text) <= RAM_CACHE_MAX_TEXT_LEN else None
+                async for chunk in _default_stream_t3(clean_text, voice=voice):
+                    if collected is not None:
+                        collected.extend(chunk)
+                    yield chunk
+                if collected is not None and collected:
+                    _ram_phrase_cache.set(ram_cache_key, bytes(collected), media_type)
+
+            return media_type, selected_tier, _edge_iter()
+
+        if selected_tier == "fish_api" and self._fish_synth_fn is None:
+            if not fish_api.is_fish_api_enabled():
+                raise TTSError("Fish Audio API is disabled")
+            ref_id = snapshot.fish_ref_id if snapshot is not None else None
+            if not ref_id:
+                raise TTSError("Persona has no Fish Audio reference voice")
+            media_type = OPUS_MEDIA_TYPE
+
+            async def _fish_iter() -> AsyncIterator[bytes]:
+                collected = bytearray() if cache_ok and len(raw_text) <= RAM_CACHE_MAX_TEXT_LEN else None
+                async for chunk in fish_api.stream_fish_s2(clean_text, ref_id):
+                    if collected is not None:
+                        collected.extend(chunk)
+                    yield chunk
+                if collected is not None and collected:
+                    _ram_phrase_cache.set(ram_cache_key, bytes(collected), media_type)
+
+            return media_type, selected_tier, _fish_iter()
+
+        # Fallback for Modal t1/t2 or injected test synth_fn: synthesize once and yield.
+        res = await self.synth(
+            db,
+            raw_text,
+            persona,
+            selected_tier,
+            cache_ok=cache_ok,
+            voice=voice,
+            voice_models=snapshot,
+        )
+
+        async def _single_iter() -> AsyncIterator[bytes]:
+            yield res.audio
+
+        return res.media_type, res.tier, _single_iter()
 
     def _read_cache(self, key: str) -> bytes | None:
         try:

@@ -597,3 +597,42 @@ async def test_seed_sql_and_seed_embeddings_cli_idempotent():
 
     assert await se.backfill_embeddings(conn_fail, embed_fn=_fail_embed, dry_run=False) == (0, 1, 1)
     assert conn_fail.rows[0]["embedding"] is None
+
+
+@pytest.mark.asyncio
+async def test_trivial_utterance_skips_rag_and_embed_cache_hits(monkeypatch):
+    import uuid
+    from services import embeddings, rag
+
+    embeddings.reset_embedding_cache()
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    embed_calls = 0
+
+    class _FakeAioModels:
+        async def embed_content(self, **_kwargs):
+            nonlocal embed_calls
+            embed_calls += 1
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[0.1] * embeddings.EMBEDDING_DIMENSIONS)]
+            )
+
+    class _FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.aio = SimpleNamespace(models=_FakeAioModels())
+
+    monkeypatch.setattr(embeddings.genai, "Client", _FakeClient)
+
+    assert rag.is_trivial_utterance("Hi!") is True
+    assert rag.is_trivial_utterance("thanks") is True
+    assert rag.is_trivial_utterance("Tell me about my Kyoto trip") is False
+
+    # Trivial greetings bypass embeddings completely.
+    hits = await rag.search_memories(None, str(uuid.uuid4()), "Hey!", limit=4)
+    assert hits == []
+    assert embed_calls == 0
+
+    # Identical retrieval queries hit the in-memory LRU cache.
+    v1 = await embeddings.embed_text("Favorite Kyoto spot", task_type="RETRIEVAL_QUERY")
+    v2 = await embeddings.embed_text("favorite  kyoto spot", task_type="RETRIEVAL_QUERY")
+    assert v1 is not None and v2 == v1
+    assert embed_calls == 1

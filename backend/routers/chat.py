@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import inspect
 import json
@@ -243,6 +244,50 @@ async def chat_stream(
         brain_stream: Any = None
         reply_parts: list[str] = []
         completed = False
+        pending_tts: list[tuple[dict[str, Any], asyncio.Task[dict[str, Any]]]] = []
+
+        async def _run_sentence_tts(sentence_text: str) -> dict[str, Any]:
+            if tts_fn is not None:
+                tts_meta = await tts_fn(sentence_text, persona)
+                return tts_meta if isinstance(tts_meta, dict) else {}
+            try:
+                tts_res = await tts_router.synth(
+                    None,
+                    sentence_text,
+                    persona,
+                    locked_tier,
+                    cache_ok=(locked_tier != "t3"),
+                    voice_models=voice_snapshot,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "SSE sentence TTS failed session=%s tier=%s: %s",
+                    session_id,
+                    locked_tier,
+                    type(exc).__name__,
+                )
+                return {"tts_error": "Voice synthesis temporarily unavailable."}
+            return {
+                "audio_b64": base64.b64encode(tts_res.audio).decode("ascii"),
+                "media_type": tts_res.media_type,
+                "tier": tts_res.tier,
+                "phonemes": tts_res.phonemes,
+                "cached": tts_res.cached,
+            }
+
+        async def _drain_completed_tts(wait_all: bool = False) -> list[dict[str, Any]]:
+            emitted_payloads: list[dict[str, Any]] = []
+            while pending_tts and (wait_all or pending_tts[0][1].done()):
+                base_payload, task = pending_tts.pop(0)
+                if await request.is_disconnected():
+                    task.cancel()
+                    continue
+                extra = await task
+                if await request.is_disconnected():
+                    continue
+                base_payload.update(extra)
+                emitted_payloads.append(base_payload)
+            return emitted_payloads
 
         try:
             # Open a short-lived session for RAG only so FastAPI closing Depends(get_db)
@@ -297,48 +342,20 @@ async def chat_stream(
                     yield _format_sse("token", {"t": event.t})
                 elif isinstance(event, SentenceEvent):
                     payload: dict[str, Any] = {"i": event.i, "text": event.text}
-                    if req.speak and tts_fn is not None:
+                    if req.speak and (tts_fn is not None or locked_tier is not None):
                         if await request.is_disconnected():
                             break
-                        tts_meta = await tts_fn(event.text, persona)
-                        if await request.is_disconnected():
-                            break
-                        if isinstance(tts_meta, dict):
-                            payload.update(tts_meta)
-                    elif req.speak and locked_tier is not None:
-                        if await request.is_disconnected():
-                            break
-                        try:
-                            tts_res = await tts_router.synth(
-                                None,
-                                event.text,
-                                persona,
-                                locked_tier,
-                                cache_ok=(locked_tier != "t3"),
-                                voice_models=voice_snapshot,
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "SSE sentence TTS failed session=%s tier=%s: %s",
-                                session_id,
-                                locked_tier,
-                                type(exc).__name__,
-                            )
-                            payload["tts_error"] = "Voice synthesis temporarily unavailable."
-                        else:
-                            if await request.is_disconnected():
-                                break
-                            payload.update(
-                                {
-                                    "audio_b64": base64.b64encode(tts_res.audio).decode("ascii"),
-                                    "media_type": tts_res.media_type,
-                                    "tier": tts_res.tier,
-                                    "phonemes": tts_res.phonemes,
-                                    "cached": tts_res.cached,
-                                }
-                            )
-                    yield _format_sse("sentence", payload)
+                        # Start TTS immediately so sentence N+1 overlaps with N while preserving order.
+                        task = asyncio.create_task(_run_sentence_tts(event.text))
+                        pending_tts.append((payload, task))
+                        for ready_payload in await _drain_completed_tts(wait_all=False):
+                            yield _format_sse("sentence", ready_payload)
+                    else:
+                        yield _format_sse("sentence", payload)
                 elif isinstance(event, DoneEvent):
+                    if pending_tts:
+                        for ready_payload in await _drain_completed_tts(wait_all=True):
+                            yield _format_sse("sentence", ready_payload)
                     completed = True
                     yield _format_sse(
                         "done",
@@ -374,6 +391,11 @@ async def chat_stream(
                     {"detail": "Unable to generate a response right now."},
                 )
         finally:
+            for _payload, task in pending_tts:
+                if not task.done():
+                    task.cancel()
+            if pending_tts:
+                await asyncio.gather(*(t for _p, t in pending_tts), return_exceptions=True)
             if brain_stream is not None:
                 await _maybe_aclose(brain_stream)
 
