@@ -17,7 +17,8 @@
     "NEXT_PUBLIC_API_URL": "https://api.harshalsp.com",
     "NEXT_PUBLIC_APP_URL": "https://parame.harshalsp.com",
     "BETTER_AUTH_URL": "https://parame.harshalsp.com",
-    "NEXT_PUBLIC_LIVEKIT_URL": "wss://huddly-hdpgsqgh.livekit.cloud"
+    "NEXT_PUBLIC_LIVEKIT_URL": "wss://huddly-hdpgsqgh.livekit.cloud",
+    "NEXT_PUBLIC_TURNSTILE_SITE_KEY": "0x4AAAAAAHAEnqgZfvPJsXwE"
   },
   "assets": {
     "directory": ".open-next/assets",

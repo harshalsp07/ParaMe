@@ -1,3 +1,6 @@
+# Local all-in-one development stack (includes Postgres + self-hosted LiveKit).
+# For 1 GB AMD micro VM production deploys, use:
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml up -d --build
 services:
   db:
     image: pgvector/pgvector:pg16
@@ -6,7 +9,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-parame}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_password_123}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./backend/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
@@ -16,7 +19,7 @@ services:
     networks:
       - parame_net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -40,12 +43,14 @@ services:
     container_name: parame_livekit
     restart: unless-stopped
     command: --config /etc/livekit.yaml
+    environment:
+      - "LIVEKIT_KEYS=${LIVEKIT_API_KEY:-}: ${LIVEKIT_API_SECRET:-}"
     ports:
       - "7880:7880"
       - "7881:7881"
       - "7882:7882/udp"
     volumes:
-      - ./config/livekit.yaml:/etc/livekit.yaml:ro
+      - ./infra/livekit.yaml:/etc/livekit.yaml:ro
     networks:
       - parame_net
 
@@ -56,10 +61,12 @@ services:
     container_name: parame_backend
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - PORT=8000
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres_password_123}@db:5432/${POSTGRES_DB:-parame}
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-change_me}@db:5432/${POSTGRES_DB:-parame}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,172.16.0.0/12}
     depends_on:
       db:
         condition: service_healthy
@@ -73,10 +80,15 @@ services:
     container_name: parame_voice_agent
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - PERSONA_HANDLE=${PERSONA_HANDLE:-harshal}
       - API_BASE_URL=http://backend:8000
+      - LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0
+      - STT_PROVIDER=${STT_PROVIDER:-auto}
+      - STT_LANGUAGE=${STT_LANGUAGE:-multi}
+      - TTS_STREAM_ENABLED=${TTS_STREAM_ENABLED:-1}
     depends_on:
       - livekit
       - backend

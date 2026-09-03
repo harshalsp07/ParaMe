@@ -59,7 +59,7 @@ free -h
 
 echo ""
 echo "🐳 Starting ParaMe Docker services..."
-docker compose up -d --build
+docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml up -d --build
 
 echo ""
 echo "✅ ParaMe stack is starting. Check status with: docker compose ps"

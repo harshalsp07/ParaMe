@@ -14,7 +14,7 @@ services:
     environment:
       - PORT=8000
       - ENVIRONMENT=production
-      - LLM_PRIMARY=groq
+      - LLM_PRIMARY=${LLM_PRIMARY:-groq}
     logging:
       driver: json-file
       options:
@@ -30,8 +30,11 @@ services:
       - API_BASE_URL=http://backend:8000
       - LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0
       - STT_PROVIDER=${STT_PROVIDER:-auto}
-      - STT_LANGUAGE=${STT_LANGUAGE:-en}
+      - STT_LANGUAGE=${STT_LANGUAGE:-multi}
       - TTS_STREAM_ENABLED=${TTS_STREAM_ENABLED:-1}
+      - FISH_PREBUFFER_MS=${FISH_PREBUFFER_MS:-600}
+      - FISH_CHUNK_LENGTH=${FISH_CHUNK_LENGTH:-200}
+      - OPENBLAS_CORETYPE=Haswell
       - OMP_NUM_THREADS=1
       - OPENBLAS_NUM_THREADS=1
       - MKL_NUM_THREADS=1

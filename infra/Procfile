@@ -1,0 +1,2 @@
+# Optional secondary HA host (GitHub Student Developer Pack: Heroku $13/mo x 24 mo)
+web: cd backend && uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}

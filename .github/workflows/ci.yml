@@ -42,6 +42,8 @@ jobs:
           fi
       - name: Run latency_bench unit tests
         run: pytest ../tools/test_latency_bench.py -v
+      - name: Byte-compile backend, scripts, and tools
+        run: python -m compileall -q . ../scripts ../tools
 
   agent:
     runs-on: ubuntu-latest
@@ -53,13 +55,41 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt pytest
+      - run: pip install -r requirements.txt pytest pytest-asyncio pyyaml
       - run: |
           if [ -d tests ] && [ -n "$(find tests -name 'test_*.py' -print -quit)" ]; then
-            pytest
+            pytest -v
           else
             echo "No agent tests yet; skipping pytest."
           fi
+      - name: Validate Compose stacks and VM setup script
+        working-directory: .
+        run: |
+          bash -n infra/setup_vm.sh
+          docker compose -f infra/docker-compose.yml config --quiet
+          docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml config --quiet
+          CLOUDFLARE_TUNNEL_TOKEN=ci-placeholder docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml -f infra/docker-compose.tunnel.yml config --quiet
+          LIVEKIT_API_KEY=ci-key LIVEKIT_API_SECRET=ci-secret docker compose -f infra/docker-compose.yml -f infra/docker-compose.selfhost-lk.yml config --quiet
+          docker compose -f docker-compose.yml config --quiet
+          POSTGRES_PASSWORD=ci-placeholder docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+
+  gpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pytest pytest-asyncio httpx boto3
+      - run: pytest gpu/tests -v
+      - run: python -m compileall -q gpu
+
+  mobile-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path mobile/rust-bridge/Cargo.toml
 
   twin-core:
     runs-on: ubuntu-latest

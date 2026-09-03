@@ -1,0 +1,67 @@
+# ParaMe v2 — Zero-Open-Port Cloudflare Tunnel Overlay
+# Usage (from repo root):
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml -f infra/docker-compose.tunnel.yml up -d
+#
+# Oracle 1 GB AMD Micro VM memory targets:
+#   - Container RSS sum <= 480 MiB (cloudflared 40m + backend 200m + agent 240m)
+#   - Host total used RAM (free -m) <= 650 MiB, zero active swap churn
+#   - Close inbound firewall ports 80/443 on OCI Security List + host ufw/iptables once
+#     CLOUDFLARE_TUNNEL_TOKEN is configured.
+#   - SECURITY: When routing Tunnel directly to http://backend:8000 (bypassing Caddy),
+#     add Cloudflare Tunnel ingress or WAF rules blocking /internal/* (except
+#     HMAC-verified /internal/jobs/*) and /metrics from the public internet.
+#   - caddy service is moved to profile "legacy-proxy" so it does not consume RAM.
+
+services:
+  caddy:
+    profiles:
+      - legacy-proxy
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: parame_cloudflared
+    restart: always
+    command: tunnel --no-autoupdate run
+    mem_limit: 40m
+    oom_score_adj: -500
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}
+      - GOGC=50
+    depends_on:
+      - backend
+    networks:
+      - parame_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backend:
+    mem_limit: 200m
+    oom_score_adj: -200
+    environment:
+      - PORT=8000
+      - ENVIRONMENT=production
+      - LLM_PRIMARY=${LLM_PRIMARY:-groq}
+      - LIVEKIT_MODE=${LIVEKIT_MODE:-cloud}
+
+  agent:
+    mem_limit: 240m
+    oom_score_adj: 100
+    cpu_shares: 1536
+    environment:
+      - PERSONA_HANDLE=${PERSONA_HANDLE:-harshal}
+      - API_BASE_URL=http://backend:8000
+      - LIVEKIT_MODE=${LIVEKIT_MODE:-cloud}
+      - LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0
+      - STT_PROVIDER=${STT_PROVIDER:-auto}
+      - STT_LANGUAGE=${STT_LANGUAGE:-multi}
+      - TTS_STREAM_ENABLED=${TTS_STREAM_ENABLED:-1}
+      - FISH_PREBUFFER_MS=${FISH_PREBUFFER_MS:-600}
+      - FISH_CHUNK_LENGTH=${FISH_CHUNK_LENGTH:-200}
+      - OPENBLAS_CORETYPE=Haswell
+      - OMP_NUM_THREADS=1
+      - OPENBLAS_NUM_THREADS=1
+      - MKL_NUM_THREADS=1
+      - ORT_NUM_THREADS=1

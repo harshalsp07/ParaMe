@@ -1,3 +1,6 @@
+# Legacy full-stack production override for self-hosted Postgres + LiveKit hosts.
+# For the lean 1 GB AMD micro VM (Neon Postgres + LiveKit Cloud), use instead:
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml up -d --build
 services:
   db:
     restart: always
@@ -14,13 +17,15 @@ services:
     restart: always
     environment:
       - PORT=8000
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres_password_123}@db:5432/${POSTGRES_DB:-parame}
+      - ENVIRONMENT=production
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-parame}
 
   agent:
     restart: always
     environment:
       - PERSONA_HANDLE=${PERSONA_HANDLE:-harshal}
       - API_BASE_URL=http://backend:8000
+      - LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0
 
 volumes:
   pgdata:

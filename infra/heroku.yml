@@ -1,0 +1,6 @@
+# Optional Heroku container deploy manifest (secondary HA host)
+build:
+  docker:
+    web: backend/Dockerfile
+run:
+  web: uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}

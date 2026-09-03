@@ -3,7 +3,11 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
-    LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0
+    LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    ORT_NUM_THREADS=1
 
 WORKDIR /app
 
@@ -11,9 +15,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && useradd --create-home --shell /usr/sbin/nologin agent
 
-COPY twin_llm.py twin_tts.py twin_tools.py main.py /app/agent/
+COPY twin_llm.py twin_tts.py twin_tools.py acoustic_shield.py tts_chunker.py main.py /app/agent/
 COPY fillers /app/agent/fillers
-COPY tools /app/agent/tools
 
 USER agent
 
