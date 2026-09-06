@@ -84,6 +84,9 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
         "0005_latency_breakdown.sql",
+        "0006_connectors_and_temporal_memory.sql",
+        "0007_multitenancy_consent_and_billing.sql",
+        "0008_memory_os_and_identity.sql",
     ]
 
     assert (
@@ -113,44 +116,50 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         == "sqlite+aiosqlite:///:memory:"
     )
 
+    orig_engine = session.engine
+    orig_session_local = session.AsyncSessionLocal
+    orig_get_db = session.get_db
     monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-pooler.neon.tech/neondb?sslmode=require")
-    reloaded = importlib.reload(session)
-    assert reloaded.engine.url.drivername == "postgresql+asyncpg"
-    assert reloaded.engine.url.query.get("ssl") == "require"
-    assert "sslmode" not in reloaded.engine.url.query
+    try:
+        reloaded = importlib.reload(session)
+        assert reloaded.engine.url.drivername == "postgresql+asyncpg"
+        assert reloaded.engine.url.query.get("ssl") == "require"
+        assert "sslmode" not in reloaded.engine.url.query
 
-    pool = reloaded.engine.pool
-    assert pool.size() == 5
-    assert pool._max_overflow == 3
-    assert pool._pre_ping is False
-    assert pool._recycle == 180
+        pool = reloaded.engine.pool
+        assert pool.size() == 5
+        assert pool._max_overflow == 3
+        assert pool._pre_ping is False
+        assert pool._recycle == 180
 
-    captured = {}
+        captured = {}
 
-    def fake_create_async_engine(url, **kwargs):
-        captured["url"] = url
-        captured["kwargs"] = kwargs
-        return object()
+        def fake_create_async_engine(url, **kwargs):
+            captured["url"] = url
+            captured["kwargs"] = kwargs
+            return object()
 
-    monkeypatch.setattr(reloaded, "create_async_engine", fake_create_async_engine)
-    reloaded.build_engine("postgres://user:pass@ep-pooler.neon.tech/neondb?sslmode=require")
-    assert captured["url"] == "postgresql+asyncpg://user:pass@ep-pooler.neon.tech/neondb?ssl=require"
-    assert captured["kwargs"]["pool_size"] == 5
-    assert captured["kwargs"]["max_overflow"] == 3
-    assert captured["kwargs"]["pool_pre_ping"] is False
-    assert captured["kwargs"]["pool_recycle"] == 180
-    assert captured["kwargs"]["connect_args"] == {
-        "statement_cache_size": 0,
-        "prepared_statement_cache_size": 0,
-    }
+        monkeypatch.setattr(reloaded, "create_async_engine", fake_create_async_engine)
+        reloaded.build_engine("postgres://user:pass@ep-pooler.neon.tech/neondb?sslmode=require")
+        assert captured["url"] == "postgresql+asyncpg://user:pass@ep-pooler.neon.tech/neondb?ssl=require"
+        assert captured["kwargs"]["pool_size"] == 5
+        assert captured["kwargs"]["max_overflow"] == 3
+        assert captured["kwargs"]["pool_pre_ping"] is False
+        assert captured["kwargs"]["pool_recycle"] == 180
+        assert captured["kwargs"]["connect_args"] == {
+            "statement_cache_size": 0,
+            "prepared_statement_cache_size": 0,
+        }
 
-    captured.clear()
-    reloaded.build_engine("sqlite+aiosqlite:///:memory:")
-    assert captured["url"] == "sqlite+aiosqlite:///:memory:"
-    assert captured["kwargs"]["connect_args"] == {}
-
-    monkeypatch.undo()
-    importlib.reload(session)
+        captured.clear()
+        reloaded.build_engine("sqlite+aiosqlite:///:memory:")
+        assert captured["url"] == "sqlite+aiosqlite:///:memory:"
+        assert captured["kwargs"]["connect_args"] == {}
+    finally:
+        monkeypatch.undo()
+        session.engine = orig_engine
+        session.AsyncSessionLocal = orig_session_local
+        session.get_db = orig_get_db
 
 
 def test_to_asyncpg_dsn():
@@ -204,10 +213,13 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
         "0005_latency_breakdown.sql",
+        "0006_connectors_and_temporal_memory.sql",
+        "0007_multitenancy_consent_and_billing.sql",
+        "0008_memory_os_and_identity.sql",
     ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 5
-    assert conn.commits == 5
+    assert conn.tx_count == 8
+    assert conn.commits == 8
     assert conn.rollbacks == 0
     assert conn.applied_versions == {
         "0001_init.sql",
@@ -215,14 +227,17 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
         "0005_latency_breakdown.sql",
+        "0006_connectors_and_temporal_memory.sql",
+        "0007_multitenancy_consent_and_billing.sql",
+        "0008_memory_os_and_identity.sql",
     }
-    assert len(conn.applied_sql) == 5
+    assert len(conn.applied_sql) == 8
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 5
-    assert conn.commits == 5
-    assert len(conn.applied_sql) == 5
+    assert conn.tx_count == 8
+    assert conn.commits == 8
+    assert len(conn.applied_sql) == 8
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
@@ -231,15 +246,21 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
         "0005_latency_breakdown.sql",
+        "0006_connectors_and_temporal_memory.sql",
+        "0007_multitenancy_consent_and_billing.sql",
+        "0008_memory_os_and_identity.sql",
     ]
-    assert partial_conn.tx_count == 4
-    assert partial_conn.commits == 4
+    assert partial_conn.tx_count == 7
+    assert partial_conn.commits == 7
     assert partial_conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
         "0003_usage_ledger_unique.sql",
         "0004_better_auth.sql",
         "0005_latency_breakdown.sql",
+        "0006_connectors_and_temporal_memory.sql",
+        "0007_multitenancy_consent_and_billing.sql",
+        "0008_memory_os_and_identity.sql",
     }
 
 
