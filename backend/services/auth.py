@@ -196,7 +196,7 @@ async def require_persona_owner(
     """Load persona by handle and verify the authenticated Clerk user owns it."""
     clean_handle = handle.lower().strip()
     query = text("""
-        SELECT id, clerk_user_id, handle, display_name, bio, system_prompt,
+        SELECT id, tenant_id, clerk_user_id, handle, display_name, bio, system_prompt,
                avatar_glb_url, avatar_provider, voice_provider, voice_config,
                traits, social_links, is_public, active_avatar_id,
                active_voice_version, consent_verified_at, consent_embedding_key
