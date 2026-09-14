@@ -184,6 +184,12 @@ class _FakeDB:
                     if str(links.get("discord_guild_id", "")) == val:
                         return _FakeResult([SimpleNamespace(**p)])
                 return _FakeResult([])
+            if "WHERE id = :pid" in sql or "SELECT tenant_id FROM personas" in sql:
+                pid = str(bound.get("pid", ""))
+                for p in self.personas:
+                    if str(p["id"]) == pid:
+                        return _FakeResult([SimpleNamespace(**p)])
+                return _FakeResult([])
             if "WHERE handle = :handle" in sql:
                 handle = str(bound.get("handle", "")).lower()
                 require_public = "is_public = true" in sql
@@ -201,7 +207,8 @@ class _FakeDB:
                 meta = json.loads(meta)
             row = {
                 "id": mem_id,
-                "persona_id": bound["persona_id"],
+                "persona_id": bound.get("persona_id") or bound.get("pid"),
+                "tenant_id": bound.get("tenant_id") or bound.get("tid"),
                 "source_type": bound["source_type"],
                 "media_url": bound.get("media_url"),
                 "narrative_text": bound["narrative_text"],
@@ -307,6 +314,7 @@ def _sample_persona(
 ) -> dict[str, Any]:
     return {
         "id": uuid.uuid4(),
+        "tenant_id": uuid.uuid4(),
         "clerk_user_id": clerk_user_id,
         "handle": handle,
         "display_name": handle.capitalize(),

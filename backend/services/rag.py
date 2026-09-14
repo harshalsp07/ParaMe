@@ -1,11 +1,15 @@
-"""Hybrid pgvector + Postgres FTS RAG retrieval with Reciprocal Rank Fusion."""
+"""Hybrid pgvector + Postgres FTS RAG retrieval with Reciprocal Rank Fusion,
+bi-temporal & visibility guards, FSRS retention boosting, reranking, and 1-hop graph expansion.
+"""
 
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -13,6 +17,7 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from services import embeddings
+from services.reranker import RerankCandidate, rerank_candidates
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +56,88 @@ def is_trivial_utterance(query: str) -> bool:
     """Return True for short phatic greetings/acks that do not benefit from RAG."""
     cleaned = " ".join(query.lower().strip().strip(".,!?").split())
     return cleaned in _TRIVIAL_UTTERANCES
+
+
+def _compute_retention(
+    *,
+    is_pinned: bool = False,
+    salience: float = 0.5,
+    stability_days: float = 30.0,
+    last_recalled_at: datetime | str | None = None,
+    captured_at: datetime | str | None = None,
+) -> float:
+    if is_pinned:
+        return 1.0
+    anchor = last_recalled_at or captured_at
+    days_elapsed = 0.0
+    if anchor is not None:
+        if isinstance(anchor, str):
+            try:
+                anchor = datetime.fromisoformat(anchor.replace("Z", "+00:00"))
+            except ValueError:
+                anchor = None
+        if isinstance(anchor, datetime):
+            if anchor.tzinfo is None:
+                anchor = anchor.replace(tzinfo=timezone.utc)
+            days_elapsed = max(0.0, (datetime.now(timezone.utc) - anchor).total_seconds() / 86400.0)
+    safe_stability = max(1.0, float(stability_days or 30.0))
+    retrievability = 1.0 / (1.0 + days_elapsed / (9.0 * safe_stability))
+    safe_salience = max(0.0, min(1.0, float(salience if salience is not None else 0.5)))
+    return round(max(0.15, min(1.0, 0.72 * retrievability + 0.28 * safe_salience)), 4)
+
+
+def _iso_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def _build_filter_clause(
+    *,
+    table_alias: str = "",
+    include_owner_only: bool = False,
+    visitor_id: str | None = None,
+    as_of: datetime | None = None,
+    include_expired: bool = False,
+    memory_types: Sequence[str] | None = None,
+    for_vector: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    p = f"{table_alias}." if table_alias else ""
+    clauses: list[str] = [f"{p}persona_id = :persona_id"]
+    params: dict[str, Any] = {}
+
+    if as_of is not None:
+        clauses.append(f"{p}valid_from <= :as_of")
+        clauses.append(f"({p}valid_until IS NULL OR {p}valid_until > :as_of)")
+        params["as_of"] = as_of
+    elif not include_expired:
+        clauses.append(f"{p}valid_until IS NULL")
+
+    if include_owner_only:
+        if visitor_id:
+            clauses.append(f"({p}visibility IN ('public', 'owner_only') OR ({p}visibility = 'visitor' AND {p}visitor_id = :visitor_id))")
+            params["visitor_id"] = visitor_id
+        else:
+            clauses.append(f"{p}visibility IN ('public', 'owner_only')")
+    elif visitor_id:
+        clauses.append(f"({p}visibility = 'public' OR ({p}visibility = 'visitor' AND {p}visitor_id = :visitor_id))")
+        params["visitor_id"] = visitor_id
+    else:
+        clauses.append(f"{p}visibility = 'public'")
+
+    if memory_types:
+        clean_types = [str(t).strip().lower() for t in memory_types if str(t).strip()]
+        if clean_types:
+            clauses.append(f"{p}memory_type = ANY(:memory_types)")
+            params["memory_types"] = clean_types
+
+    if for_vector:
+        clauses.append(f"{p}embedding IS NOT NULL")
+        clauses.append(f"({p}embedding_model IS NULL OR {p}embedding_model = :active_model)")
+        params["active_model"] = embeddings.EMBEDDING_MODEL
+
+    return " AND ".join(clauses), params
+
 
 _EMBEDDING_TYPE_SQL = text("""
     SELECT format_type(a.atttypid, a.atttypmod) AS embedding_type
@@ -102,91 +189,6 @@ _HYDRATE_MEMORIES_SQL = text("""
       AND id IN :ids
 """).bindparams(bindparam("ids", expanding=True))
 
-_HYBRID_RRF_CTE_SQL = {
-    "halfvec": text("""
-        WITH vec AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:vector AS halfvec)) AS r
-            FROM persona_memories
-            WHERE persona_id = :persona_id
-              AND embedding IS NOT NULL
-            ORDER BY embedding <=> CAST(:vector AS halfvec)
-            LIMIT :candidate_limit
-        ),
-        fts AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC) AS r
-            FROM persona_memories
-            WHERE persona_id = :persona_id
-              AND fts @@ websearch_to_tsquery('english', :query)
-            ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC
-            LIMIT :candidate_limit
-        ),
-        fused AS (
-            SELECT
-                COALESCE(vec.id, fts.id) AS id,
-                COALESCE(1.0 / (:rrf_k + vec.r), 0.0) + COALESCE(1.0 / (:rrf_k + fts.r), 0.0) AS score,
-                COALESCE(vec.r, 999999) AS first_rank
-            FROM vec
-            FULL OUTER JOIN fts ON vec.id = fts.id
-            ORDER BY score DESC, first_rank ASC, id ASC
-            LIMIT :limit
-        )
-        SELECT
-            m.id,
-            m.source_type,
-            m.media_url,
-            m.narrative_text,
-            m.metadata,
-            m.captured_at,
-            fused.score
-        FROM fused
-        JOIN persona_memories m
-          ON m.id = fused.id
-         AND m.persona_id = :persona_id
-        ORDER BY fused.score DESC, fused.first_rank ASC, m.id ASC
-    """),
-    "vector": text("""
-        WITH vec AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:vector AS vector)) AS r
-            FROM persona_memories
-            WHERE persona_id = :persona_id
-              AND embedding IS NOT NULL
-            ORDER BY embedding <=> CAST(:vector AS vector)
-            LIMIT :candidate_limit
-        ),
-        fts AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC) AS r
-            FROM persona_memories
-            WHERE persona_id = :persona_id
-              AND fts @@ websearch_to_tsquery('english', :query)
-            ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC
-            LIMIT :candidate_limit
-        ),
-        fused AS (
-            SELECT
-                COALESCE(vec.id, fts.id) AS id,
-                COALESCE(1.0 / (:rrf_k + vec.r), 0.0) + COALESCE(1.0 / (:rrf_k + fts.r), 0.0) AS score,
-                COALESCE(vec.r, 999999) AS first_rank
-            FROM vec
-            FULL OUTER JOIN fts ON vec.id = fts.id
-            ORDER BY score DESC, first_rank ASC, id ASC
-            LIMIT :limit
-        )
-        SELECT
-            m.id,
-            m.source_type,
-            m.media_url,
-            m.narrative_text,
-            m.metadata,
-            m.captured_at,
-            fused.score
-        FROM fused
-        JOIN persona_memories m
-          ON m.id = fused.id
-         AND m.persona_id = :persona_id
-        ORDER BY fused.score DESC, fused.first_rank ASC, m.id ASC
-    """),
-}
-
 _cast_cache: WeakKeyDictionary[Any, str] = WeakKeyDictionary()
 
 
@@ -199,6 +201,23 @@ class MemoryHit:
     metadata: dict[str, Any]
     captured_at: str | None
     score: float
+    memory_type: str = "world_fact"
+    entity_tags: list[str] = field(default_factory=list)
+    is_pinned: bool = False
+    salience: float = 0.5
+    stability_days: float = 30.0
+    recall_count: int = 0
+    valid_from: str | None = None
+    valid_until: str | None = None
+    episode_summary: str | None = None
+    foresight_note: str | None = None
+    scene_id: str | None = None
+    retention_score: float = 1.0
+    via_edge: str | None = None
+    vector_rank: int | None = None
+    fts_rank: int | None = None
+    rrf_score: float | None = None
+    rerank_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -209,6 +228,23 @@ class MemoryHit:
             "metadata": self.metadata,
             "captured_at": self.captured_at,
             "score": self.score,
+            "memory_type": self.memory_type,
+            "entity_tags": self.entity_tags,
+            "is_pinned": self.is_pinned,
+            "salience": self.salience,
+            "stability_days": self.stability_days,
+            "recall_count": self.recall_count,
+            "valid_from": self.valid_from,
+            "valid_until": self.valid_until,
+            "episode_summary": self.episode_summary,
+            "foresight_note": self.foresight_note,
+            "scene_id": self.scene_id,
+            "retention_score": self.retention_score,
+            "via_edge": self.via_edge,
+            "vector_rank": self.vector_rank,
+            "fts_rank": self.fts_rank,
+            "rrf_score": self.rrf_score,
+            "rerank_score": self.rerank_score,
         }
 
 
@@ -233,11 +269,7 @@ def rrf_fuse(
     k: int = RRF_K,
     limit: int = 4,
 ) -> list[tuple[str, float]]:
-    """Fuse ranked document ID lists via Reciprocal Rank Fusion.
-
-    Duplicate IDs within a single ranked list are deduplicated (keeping the
-    highest rank) so a document cannot double-score within one retriever.
-    """
+    """Fuse ranked document ID lists via Reciprocal Rank Fusion."""
     if k <= 0:
         raise ValueError("k must be positive")
     if limit <= 0:
@@ -324,25 +356,124 @@ async def _detect_embedding_cast(db: AsyncSession) -> str:
     return cast_type
 
 
+def _row_to_hit(
+    row: Any,
+    *,
+    score: float,
+    vector_rank: int | None = None,
+    fts_rank: int | None = None,
+    rrf_score: float | None = None,
+    via_edge: str | None = None,
+) -> MemoryHit:
+    metadata = dict(row.metadata) if isinstance(getattr(row, "metadata", None), Mapping) else {}
+    is_pinned = bool(getattr(row, "is_pinned", False))
+    salience = float(getattr(row, "salience", 0.5) if getattr(row, "salience", None) is not None else 0.5)
+    stability_days = float(
+        getattr(row, "stability_days", 30.0) if getattr(row, "stability_days", None) is not None else 30.0
+    )
+    retention = _compute_retention(
+        is_pinned=is_pinned,
+        salience=salience,
+        stability_days=stability_days,
+        last_recalled_at=getattr(row, "last_recalled_at", None),
+        captured_at=getattr(row, "captured_at", None),
+    )
+    raw_tags = getattr(row, "entity_tags", None)
+    tags = [str(t) for t in raw_tags] if isinstance(raw_tags, (list, tuple)) else []
+    scene_raw = getattr(row, "scene_id", None)
+    return MemoryHit(
+        id=str(row.id),
+        source_type=str(getattr(row, "source_type", "manual") or "manual"),
+        media_url=getattr(row, "media_url", None),
+        narrative_text=str(getattr(row, "narrative_text", "") or ""),
+        metadata=metadata,
+        captured_at=_iso_or_none(getattr(row, "captured_at", None)),
+        score=float(score),
+        memory_type=str(getattr(row, "memory_type", "world_fact") or "world_fact"),
+        entity_tags=tags,
+        is_pinned=is_pinned,
+        salience=salience,
+        stability_days=stability_days,
+        recall_count=int(getattr(row, "recall_count", 0) or 0),
+        valid_from=_iso_or_none(getattr(row, "valid_from", None)),
+        valid_until=_iso_or_none(getattr(row, "valid_until", None)),
+        episode_summary=getattr(row, "episode_summary", None),
+        foresight_note=getattr(row, "foresight_note", None),
+        scene_id=str(scene_raw) if scene_raw is not None else None,
+        retention_score=retention,
+        via_edge=via_edge,
+        vector_rank=vector_rank,
+        fts_rank=fts_rank,
+        rrf_score=rrf_score,
+    )
+
+
+def _apply_retention_boost(hits: list[MemoryHit]) -> list[MemoryHit]:
+    for h in hits:
+        boost = 0.85 + 0.15 * h.retention_score
+        if h.is_pinned:
+            boost *= 1.08
+        h.score = round(h.score * boost, 6)
+    hits.sort(key=lambda item: item.score, reverse=True)
+    return hits
+
+
+async def _maybe_rerank(query: str, hits: list[MemoryHit], *, limit: int) -> list[MemoryHit]:
+    provider = os.environ.get("RERANK_PROVIDER", "none").strip().lower()
+    if len(hits) <= 1 or provider in ("", "none"):
+        return hits[:limit]
+    try:
+        ranked_cands, _rerank_ms = await rerank_candidates(
+            query,
+            [RerankCandidate(id=h.id, text=h.narrative_text, score=h.score) for h in hits],
+            top_k=limit,
+        )
+    except Exception:
+        logger.debug("Reranker failed; keeping retention-boosted RRF order", exc_info=True)
+        return hits[:limit]
+    hit_map = {h.id: h for h in hits}
+    out: list[MemoryHit] = []
+    for cand in ranked_cands:
+        hit = hit_map.get(cand.id)
+        if hit is not None:
+            hit.rerank_score = float(getattr(cand, "score", hit.score))
+            out.append(hit)
+    return out[:limit] if out else hits[:limit]
+
+
 async def _vector_candidates(
     db: AsyncSession,
     persona_id: Any,
     query_vector: Sequence[float],
     candidate_limit: int,
+    *,
+    where_clause: str | None = None,
+    extra_params: dict[str, Any] | None = None,
 ) -> list[str]:
     cast_type = await _detect_embedding_cast(db)
-    sql = _VECTOR_SEARCH_SQL[cast_type]
-    vector_literal = format_pgvector(query_vector)
-    try:
-        result = await _execute_with_savepoint(
-            db,
-            sql,
-            {
-                "persona_id": persona_id,
-                "vector": vector_literal,
-                "candidate_limit": candidate_limit,
-            },
+    sql = (
+        text(
+            f"""
+            SELECT id
+            FROM persona_memories
+            WHERE {where_clause}
+            ORDER BY embedding <=> CAST(:vector AS {cast_type})
+            LIMIT :candidate_limit
+            """
         )
+        if where_clause
+        else _VECTOR_SEARCH_SQL[cast_type]
+    )
+    vector_literal = format_pgvector(query_vector)
+    params: dict[str, Any] = {
+        "persona_id": persona_id,
+        "vector": vector_literal,
+        "candidate_limit": candidate_limit,
+    }
+    if extra_params:
+        params.update(extra_params)
+    try:
+        result = await _execute_with_savepoint(db, sql, params)
         return [str(row.id) for row in result.fetchall()]
     except Exception:
         logger.warning("pgvector search failed; falling back to FTS-only", exc_info=True)
@@ -354,20 +485,96 @@ async def _fts_candidates(
     persona_id: Any,
     query: str,
     candidate_limit: int,
+    *,
+    where_clause: str | None = None,
+    extra_params: dict[str, Any] | None = None,
 ) -> list[str]:
-    try:
-        result = await _execute_with_savepoint(
-            db,
-            _FTS_SEARCH_SQL,
-            {
-                "persona_id": persona_id,
-                "query": query,
-                "candidate_limit": candidate_limit,
-            },
+    sql = (
+        text(
+            f"""
+            SELECT id
+            FROM persona_memories
+            WHERE {where_clause}
+              AND fts @@ websearch_to_tsquery('english', :query)
+            ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC
+            LIMIT :candidate_limit
+            """
         )
+        if where_clause
+        else _FTS_SEARCH_SQL
+    )
+    params: dict[str, Any] = {
+        "persona_id": persona_id,
+        "query": query,
+        "candidate_limit": candidate_limit,
+    }
+    if extra_params:
+        params.update(extra_params)
+    try:
+        result = await _execute_with_savepoint(db, sql, params)
         return [str(row.id) for row in result.fetchall()]
     except Exception:
         logger.warning("FTS search failed", exc_info=True)
+        return []
+
+
+async def expand_graph_neighbors(
+    db: AsyncSession,
+    persona_id: str,
+    seed_ids: Sequence[str],
+    *,
+    include_owner_only: bool = False,
+    visitor_id: str | None = None,
+    as_of: datetime | None = None,
+    limit: int = 3,
+) -> list[MemoryHit]:
+    """Traverse active bidirectional 1-hop memory_edges (supports, part_of, related_to)."""
+    clean_seeds = [str(s) for s in seed_ids if s]
+    if not clean_seeds or limit <= 0:
+        return []
+    where_clause, filter_params = _build_filter_clause(
+        table_alias="m",
+        include_owner_only=include_owner_only,
+        visitor_id=visitor_id,
+        as_of=as_of,
+    )
+    sql = text(
+        f"""
+        SELECT
+            m.id, m.source_type, m.media_url, m.narrative_text, m.metadata, m.captured_at,
+            m.memory_type, m.entity_tags, m.is_pinned, m.salience, m.stability_days,
+            m.recall_count, m.last_recalled_at, m.valid_from, m.valid_until,
+            m.episode_summary, m.foresight_note, m.scene_id,
+            e.relation AS via_edge
+        FROM memory_edges e
+        JOIN persona_memories m
+          ON (
+              (e.source_memory_id = ANY(:seed_ids) AND m.id = e.target_memory_id)
+              OR (e.target_memory_id = ANY(:seed_ids) AND m.id = e.source_memory_id)
+          )
+        WHERE e.persona_id = :persona_id
+          AND e.valid_until IS NULL
+          AND e.relation IN ('supports', 'part_of', 'related_to')
+          AND NOT (m.id = ANY(:seed_ids))
+          AND {where_clause}
+        ORDER BY m.is_pinned DESC, m.salience DESC
+        LIMIT :neighbor_limit
+        """
+    )
+    params: dict[str, Any] = {
+        "persona_id": _coerce_id_param(persona_id),
+        "seed_ids": [_coerce_id_param(s) for s in clean_seeds],
+        "neighbor_limit": limit,
+    }
+    params.update(filter_params)
+    try:
+        res = await _execute_with_savepoint(db, sql, params)
+        return [
+            _row_to_hit(row, score=0.014, via_edge=str(getattr(row, "via_edge", "related_to")))
+            for row in res.fetchall()
+        ]
+    except Exception:
+        logger.debug("1-hop graph expansion unavailable", exc_info=True)
         return []
 
 
@@ -376,11 +583,19 @@ async def search_memories(
     persona_id: str,
     query: str,
     limit: int = 4,
+    *,
+    include_owner_only: bool = False,
+    visitor_id: str | None = None,
+    as_of: datetime | None = None,
+    memory_types: Sequence[str] | None = None,
+    include_expired: bool = False,
+    explain: bool = False,
 ) -> list[MemoryHit]:
     """Run hybrid pgvector top-20 + Postgres FTS top-20 retrieval fused with RRF.
 
-    Gracefully degrades to FTS-only when embedding generation returns None or
-    the vector query fails. Always scopes retrieval to persona_id.
+    Fixes D1: applies temporal/visibility/embedding_model filters on BOTH the single-RTT
+    Neon fast path and split fallback, boosts by FSRS retention, and runs rerank_candidates
+    after fetching an expanded candidate pool.
     """
     if not isinstance(query, str):
         return []
@@ -389,8 +604,11 @@ async def search_memories(
         return []
 
     candidate_limit = max(CANDIDATE_LIMIT, limit)
+    rerank_active = os.environ.get("RERANK_PROVIDER", "none").strip().lower() not in ("", "none")
+    cte_fetch_limit = max(limit * 3, 12) if rerank_active or explain else limit
     persona_id_param = _coerce_id_param(persona_id)
     embed_timeout = embeddings.DEFAULT_QUERY_EMBED_TIMEOUT_S
+
     try:
         query_vector = await embeddings.embed_text(
             cleaned_query,
@@ -398,13 +616,11 @@ async def search_memories(
             timeout_s=embed_timeout,
         )
     except TypeError:
-        # Backward compatibility for test stubs accepting (text, task_type=...).
         query_vector = await embeddings.embed_text(
             cleaned_query,
             task_type="RETRIEVAL_QUERY",
         )
 
-    # Single-RTT fast path on real SQLAlchemy engines (avoids ~8 extra cross-region RTTs).
     has_real_bind = False
     get_bind = getattr(db, "get_bind", None)
     if callable(get_bind):
@@ -415,58 +631,149 @@ async def search_memories(
 
     if has_real_bind and query_vector is not None:
         cast_type = await _detect_embedding_cast(db)
-        cte_sql = _HYBRID_RRF_CTE_SQL[cast_type]
-        vector_literal = format_pgvector(query_vector)
-        try:
-            result = await db.execute(
-                cte_sql,
-                {
-                    "persona_id": persona_id_param,
-                    "vector": vector_literal,
-                    "query": cleaned_query,
-                    "candidate_limit": candidate_limit,
-                    "rrf_k": RRF_K,
-                    "limit": limit,
-                },
+        vec_where, vec_params = _build_filter_clause(
+            include_owner_only=include_owner_only,
+            visitor_id=visitor_id,
+            as_of=as_of,
+            include_expired=include_expired,
+            memory_types=memory_types,
+            for_vector=True,
+        )
+        fts_where, fts_params = _build_filter_clause(
+            include_owner_only=include_owner_only,
+            visitor_id=visitor_id,
+            as_of=as_of,
+            include_expired=include_expired,
+            memory_types=memory_types,
+            for_vector=False,
+        )
+        cte_sql = text(
+            f"""
+            WITH vec AS (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:vector AS {cast_type})) AS r
+                FROM persona_memories
+                WHERE {vec_where}
+                ORDER BY embedding <=> CAST(:vector AS {cast_type})
+                LIMIT :candidate_limit
+            ),
+            fts AS (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC) AS r
+                FROM persona_memories
+                WHERE {fts_where}
+                  AND fts @@ websearch_to_tsquery('english', :query)
+                ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', :query)) DESC
+                LIMIT :candidate_limit
+            ),
+            fused AS (
+                SELECT
+                    COALESCE(vec.id, fts.id) AS id,
+                    vec.r AS vec_rank,
+                    fts.r AS fts_rank,
+                    COALESCE(1.0 / (:rrf_k + vec.r), 0.0) + COALESCE(1.0 / (:rrf_k + fts.r), 0.0) AS score,
+                    COALESCE(vec.r, 999999) AS first_rank
+                FROM vec
+                FULL OUTER JOIN fts ON vec.id = fts.id
+                ORDER BY score DESC, first_rank ASC, id ASC
+                LIMIT :fetch_limit
             )
-            hits: list[MemoryHit] = []
-            for row in result.fetchall():
-                captured_at = None
-                if row.captured_at is not None:
-                    captured_at = (
-                        row.captured_at.isoformat()
-                        if hasattr(row.captured_at, "isoformat")
-                        else str(row.captured_at)
-                    )
-                metadata = dict(row.metadata) if isinstance(row.metadata, Mapping) else {}
-                hits.append(
-                    MemoryHit(
-                        id=str(row.id),
-                        source_type=row.source_type,
-                        media_url=row.media_url,
-                        narrative_text=row.narrative_text,
-                        metadata=metadata,
-                        captured_at=captured_at,
-                        score=float(row.score),
-                    )
+            SELECT
+                m.id, m.source_type, m.media_url, m.narrative_text, m.metadata, m.captured_at,
+                m.memory_type, m.entity_tags, m.is_pinned, m.salience, m.stability_days,
+                m.recall_count, m.last_recalled_at, m.valid_from, m.valid_until,
+                m.episode_summary, m.foresight_note, m.scene_id,
+                fused.vec_rank, fused.fts_rank, fused.score
+            FROM fused
+            JOIN persona_memories m
+              ON m.id = fused.id
+             AND m.persona_id = :persona_id
+            ORDER BY fused.score DESC, fused.first_rank ASC, m.id ASC
+            """
+        )
+        cte_params: dict[str, Any] = {
+            "persona_id": persona_id_param,
+            "vector": format_pgvector(query_vector),
+            "query": cleaned_query,
+            "candidate_limit": candidate_limit,
+            "rrf_k": RRF_K,
+            "fetch_limit": cte_fetch_limit,
+        }
+        cte_params.update(fts_params)
+        cte_params.update(vec_params)
+        try:
+            result = await db.execute(cte_sql, cte_params)
+            hits = [
+                _row_to_hit(
+                    row,
+                    score=float(row.score),
+                    vector_rank=int(row.vec_rank) if getattr(row, "vec_rank", None) is not None else None,
+                    fts_rank=int(row.fts_rank) if getattr(row, "fts_rank", None) is not None else None,
+                    rrf_score=round(float(row.score), 6),
                 )
-            return hits
+                for row in result.fetchall()
+            ]
+            hits = _apply_retention_boost(hits)
+            return await _maybe_rerank(cleaned_query, hits, limit=limit)
         except Exception:
             logger.warning("Combined hybrid RRF CTE failed; falling back to split search", exc_info=True)
             rollback = getattr(db, "rollback", None)
             if callable(rollback):
                 await rollback()
 
+    use_custom_filters = (
+        include_owner_only
+        or visitor_id is not None
+        or as_of is not None
+        or include_expired
+        or bool(memory_types)
+    )
+    vec_where_fb: str | None = None
+    vec_params_fb: dict[str, Any] | None = None
+    fts_where_fb: str | None = None
+    fts_params_fb: dict[str, Any] | None = None
+    if use_custom_filters or has_real_bind:
+        vec_where_fb, vec_params_fb = _build_filter_clause(
+            include_owner_only=include_owner_only,
+            visitor_id=visitor_id,
+            as_of=as_of,
+            include_expired=include_expired,
+            memory_types=memory_types,
+            for_vector=True,
+        )
+        fts_where_fb, fts_params_fb = _build_filter_clause(
+            include_owner_only=include_owner_only,
+            visitor_id=visitor_id,
+            as_of=as_of,
+            include_expired=include_expired,
+            memory_types=memory_types,
+            for_vector=False,
+        )
+
     vector_ids: list[str] = []
     if query_vector is not None:
-        vector_ids = await _vector_candidates(db, persona_id_param, query_vector, candidate_limit)
+        vector_ids = await _vector_candidates(
+            db,
+            persona_id_param,
+            query_vector,
+            candidate_limit,
+            where_clause=vec_where_fb,
+            extra_params=vec_params_fb,
+        )
 
-    fts_ids = await _fts_candidates(db, persona_id_param, cleaned_query, candidate_limit)
+    fts_ids = await _fts_candidates(
+        db,
+        persona_id_param,
+        cleaned_query,
+        candidate_limit,
+        where_clause=fts_where_fb,
+        extra_params=fts_params_fb,
+    )
 
-    fused = rrf_fuse(vector_ids, fts_ids, k=RRF_K, limit=limit)
+    fused = rrf_fuse(vector_ids, fts_ids, k=RRF_K, limit=cte_fetch_limit)
     if not fused:
         return []
 
+    vec_rank_map = {doc_id: idx for idx, doc_id in enumerate(vector_ids, start=1)}
+    fts_rank_map = {doc_id: idx for idx, doc_id in enumerate(fts_ids, start=1)}
     id_params = [_coerce_id_param(doc_id) for doc_id, _ in fused]
     result = await db.execute(
         _HYDRATE_MEMORIES_SQL,
@@ -477,28 +784,20 @@ async def search_memories(
     )
     rows_by_id = {str(row.id): row for row in result.fetchall()}
 
-    hits: list[MemoryHit] = []
+    hits = []
     for doc_id, score in fused:
         row = rows_by_id.get(doc_id)
         if row is None:
             continue
-        captured_at = None
-        if row.captured_at is not None:
-            captured_at = (
-                row.captured_at.isoformat()
-                if hasattr(row.captured_at, "isoformat")
-                else str(row.captured_at)
-            )
-        metadata = dict(row.metadata) if isinstance(row.metadata, Mapping) else {}
         hits.append(
-            MemoryHit(
-                id=str(row.id),
-                source_type=row.source_type,
-                media_url=row.media_url,
-                narrative_text=row.narrative_text,
-                metadata=metadata,
-                captured_at=captured_at,
+            _row_to_hit(
+                row,
                 score=float(score),
+                vector_rank=vec_rank_map.get(doc_id),
+                fts_rank=fts_rank_map.get(doc_id),
+                rrf_score=round(float(score), 6),
             )
         )
-    return hits
+    if has_real_bind or explain:
+        hits = _apply_retention_boost(hits)
+    return await _maybe_rerank(cleaned_query, hits, limit=limit)
