@@ -7,10 +7,11 @@ import json
 import logging
 import math
 import os
+import time
 import uuid
 from typing import Any, Literal, TypeVar
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import text
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import AsyncSessionLocal, get_db
 from services import budget
-from services.auth import require_clerk_user
+from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 from services.jobs import (
     PUBLIC_JOB_ERROR,
     JobManager,
@@ -26,6 +27,7 @@ from services.jobs import (
     terminal_event_for_job,
     verify_signature,
 )
+from services.ttl_cache import public_cache
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,7 @@ router = APIRouter(prefix="/api/jobs", tags=["Jobs"])
 internal_router = APIRouter(prefix="/internal/jobs", tags=["Internal Jobs"])
 
 SSE_POLL_INTERVAL_SECONDS = 1.0
+SSE_HEARTBEAT_INTERVAL_SECONDS = 15.0
 PUBLIC_JOB_TYPES = frozenset({"sing"})
 _SING_PROGRESS_STAGES = frozenset(
     {"composing", "separating", "converting", "mixing", "animating"}
@@ -385,6 +388,36 @@ class JobCompleteRequest(BaseModel):
         return value
 
 
+@router.get("/active")
+async def list_active_jobs(
+    handle: str = Query(..., min_length=1, max_length=50),
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return in-flight (queued or running) jobs for a persona owned by the caller."""
+    persona = await require_persona_owner(db, handle.strip().lower(), user)
+    result = await db.execute(
+        text(
+            """
+            SELECT id, persona_id, type, status, progress, stage,
+                   result, error, created_at, updated_at
+            FROM jobs
+            WHERE persona_id = :persona_id
+              AND status IN ('queued', 'running')
+            ORDER BY created_at DESC
+            LIMIT 20
+            """
+        ),
+        {"persona_id": persona.id},
+    )
+    rows = result.fetchall()
+    jobs_out: list[dict[str, Any]] = []
+    for row in rows:
+        mapping = getattr(row, "_mapping", None)
+        jobs_out.append(serialize_job(dict(mapping) if mapping is not None else dict(vars(row))))
+    return {"jobs": jobs_out}
+
+
 @router.get("/{job_id}")
 async def get_job_status(
     job_id: uuid.UUID,
@@ -448,6 +481,20 @@ async def stream_job_events(
                 yield _format_sse(*terminal)
                 return
 
+            last_stage = latest.get("stage")
+            last_progress = float(latest.get("progress") or 0.0)
+            yield _format_sse(
+                "progress",
+                {
+                    "job_id": job_id_str,
+                    "status": latest.get("status") or "queued",
+                    "stage": last_stage or "queued",
+                    "progress": last_progress,
+                    "result": latest.get("result"),
+                },
+            )
+            last_emit_monotonic = time.monotonic()
+
             while True:
                 if await request.is_disconnected():
                     break
@@ -468,12 +515,14 @@ async def stream_job_events(
                         break
                     polled_stage = polled.get("stage")
                     polled_progress = float(polled.get("progress") or 0.0)
+                    emitted = False
                     if polled_stage != last_stage:
                         last_stage = polled_stage
                         yield _format_sse(
                             "stage",
                             {"job_id": job_id_str, "stage": polled_stage or "running"},
                         )
+                        emitted = True
                     if polled_progress != last_progress:
                         last_progress = polled_progress
                         yield _format_sse(
@@ -486,6 +535,12 @@ async def stream_job_events(
                                 "result": polled.get("result"),
                             },
                         )
+                        emitted = True
+                    if emitted:
+                        last_emit_monotonic = time.monotonic()
+                    elif (time.monotonic() - last_emit_monotonic) >= SSE_HEARTBEAT_INTERVAL_SECONDS:
+                        yield ": keepalive\n\n"
+                        last_emit_monotonic = time.monotonic()
                     continue
 
                 event_name = msg["event"]
@@ -496,6 +551,7 @@ async def stream_job_events(
                     last_stage = event_data.get("stage", last_stage)
                     last_progress = float(event_data.get("progress", last_progress))
                 yield _format_sse(event_name, event_data)
+                last_emit_monotonic = time.monotonic()
                 if event_name in ("done", "error"):
                     break
         finally:
@@ -631,6 +687,22 @@ async def internal_job_complete(
         ) from exc
 
     if updated is not None:
+        if req.status == "completed":
+            job_type = updated.get("type")
+            payload_meta = _as_dict(updated.get("payload"))
+            raw_handle = payload_meta.get("handle")
+            clean_handle = raw_handle.strip().lower() if isinstance(raw_handle, str) and raw_handle.strip() else None
+            if job_type == "sing":
+                public_cache.invalidate_where(
+                    lambda k: isinstance(k, tuple) and len(k) >= 1 and k[0] == "songs_public"
+                )
+            elif job_type == "build_face":
+                public_cache.invalidate_where(
+                    lambda k: isinstance(k, tuple)
+                    and len(k) >= 3
+                    and k[0] == "avatar_public"
+                    and (clean_handle is None or k[2] == clean_handle)
+                )
         manager.publish_terminal(updated)
 
     final_job = updated if updated is not None else existing

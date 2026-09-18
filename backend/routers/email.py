@@ -17,6 +17,7 @@ from routers.omnichannel import (
     resolve_persona,
 )
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
+from services.redis_cache import shared_redis
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,8 @@ async def _process_email_bg(
         if persona is None:
             logger.warning("No persona found for inbound email")
             return
+        if await shared_redis.is_kill_switch_active(str(persona.id)):
+            return
 
         reply_text = await generate_twin_response(
             db, persona, text_body, "email", session_id=f"email:{from_email}"
@@ -80,15 +83,24 @@ async def email_webhook(request: Request, bg_tasks: BackgroundTasks):
     if not os.environ.get("RESEND_API_KEY", "").strip():
         raise HTTPException(status_code=501, detail="RESEND_API_KEY not configured")
 
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except ValueError:
+        return {"status": "ignored"}
+    if not isinstance(payload, dict):
+        return {"status": "ignored"}
     from_email = payload.get("from", "")
     subject = payload.get("subject", "")
     text_body = payload.get("text", "") or payload.get("html", "")
 
-    if not from_email or not text_body:
+    if not isinstance(from_email, str) or not isinstance(text_body, str) or not from_email.strip() or not text_body.strip():
         return {"status": "ignored"}
+    if not isinstance(subject, str):
+        subject = ""
 
     persona_handle = payload.get("persona_handle")
+    if persona_handle is not None and not isinstance(persona_handle, str):
+        persona_handle = None
     bg_tasks.add_task(
         _process_email_bg,
         from_email,

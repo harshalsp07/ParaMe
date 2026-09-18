@@ -1,9 +1,13 @@
+import asyncio
+from contextlib import asynccontextmanager
 import os
+import time
 import structlog
 from prometheus_client import Counter, Gauge, generate_latest, CONTENT_TYPE_LATEST
 from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
-from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover
+from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover, ingest, flywheel, consent, killswitch, billing, interview, analytics, device_auth
+from services.telemetry import telemetry
 
 structlog.configure(
     processors=[
@@ -25,10 +29,45 @@ structlog.configure(
 
 logger = structlog.get_logger()
 
+async def _axiom_flush_loop() -> None:
+    while True:
+        await asyncio.sleep(15.0)
+        try:
+            await telemetry.flush_once()
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    flush_task: asyncio.Task[None] | None = None
+    if os.environ.get("AXIOM_TOKEN", "").strip():
+        telemetry.emit_log({
+            "event": "backend_startup",
+            "service": "parame-backend",
+            "environment": os.environ.get("ENVIRONMENT", "development"),
+        })
+        flush_task = asyncio.create_task(_axiom_flush_loop())
+    try:
+        yield
+    finally:
+        if flush_task is not None:
+            flush_task.cancel()
+            try:
+                await flush_task
+            except asyncio.CancelledError:
+                pass
+            try:
+                await telemetry.flush_once()
+            except Exception:
+                pass
+
+
 app = FastAPI(
     title="ParaMe - Omnichannel AI Digital Twin & Persona API",
     description="Backend API Gateway & Real-Time WebRTC Media Token Provisioner",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 REQUEST_COUNT = Counter("http_requests_total", "Total HTTP requests", ["method", "endpoint", "status"])
@@ -37,14 +76,29 @@ REQUEST_IN_PROGRESS = Gauge("http_requests_in_progress", "HTTP requests currentl
 @app.middleware("http")
 async def log_requests(request, call_next):
     method = request.method
-    endpoint = request.url.path
-    REQUEST_IN_PROGRESS.labels(method, endpoint).inc()
+    raw_path = request.url.path
+    t0 = time.monotonic()
+    # Use matched route template (available after routing) to bound Prometheus label cardinality.
+    response = None
+    in_prog_label = raw_path if raw_path in ("/", "/health", "/metrics") else "route"
+    REQUEST_IN_PROGRESS.labels(method, in_prog_label).inc()
     try:
         response = await call_next(request)
-        REQUEST_COUNT.labels(method, endpoint, str(response.status_code)).inc()
+        route = request.scope.get("route")
+        metric_endpoint = getattr(route, "path", None) or "unmatched"
+        REQUEST_COUNT.labels(method, metric_endpoint, str(response.status_code)).inc()
+        if raw_path not in ("/health", "/metrics"):
+            telemetry.emit_log({
+                "event": "http_request",
+                "service": "parame-backend",
+                "method": method,
+                "path": metric_endpoint,
+                "status": response.status_code,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            })
         return response
     finally:
-        REQUEST_IN_PROGRESS.labels(method, endpoint).dec()
+        REQUEST_IN_PROGRESS.labels(method, in_prog_label).dec()
 
 @app.get("/metrics")
 async def metrics():
@@ -97,11 +151,22 @@ app.include_router(voice_status.router)
 app.include_router(voice_studio.router)
 app.include_router(songs.router)
 app.include_router(avatars.router)
+app.include_router(device_auth.router)
 app.include_router(memories.router)
 app.include_router(takeover.router)
 app.include_router(email.router)
 app.include_router(photos.router)
 app.include_router(notion.router)
+app.include_router(ingest.router)
+app.include_router(flywheel.router)
+app.include_router(consent.router)
+app.include_router(killswitch.router)
+app.include_router(billing.router)
+app.include_router(interview.router)
+app.include_router(analytics.router)
+
+from mcp_server import mount_mcp_if_available
+mount_mcp_if_available(app)
 
 @app.get("/")
 async def root():

@@ -30,9 +30,15 @@ from services.brain import (
     TokenEvent,
     TwinBrain,
     TwinBrainError,
+    UnansweredFlagEvent,
 )
+from services.memory_extractor import enqueue_memory_extraction
+from services.memory_os import resolve_persona_tenant_id
+from services.rag import is_trivial_utterance
+from services.redis_cache import shared_redis
 from services.tts import TTSRouter, Tier, VoiceModelSnapshot
 from services.ttl_cache import bind_cache_key, public_cache
+from services.turnstile import verify_turnstile_token
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +201,59 @@ async def _log_conversation_message(
     await db.commit()
 
 
+async def _persist_unanswered_chat_flag(
+    session_factory: Any,
+    persona_id: Any,
+    question: str,
+    max_rag_score: float,
+) -> None:
+    clean_q = (question or "").strip()
+    if not clean_q or len(clean_q) < 4 or is_trivial_utterance(clean_q):
+        return
+    try:
+        async with session_factory() as db:
+            tenant_id = await resolve_persona_tenant_id(db, str(persona_id))
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO unanswered_questions (persona_id, tenant_id, question, max_rag_score, status)
+                    VALUES (:pid, :tid, :q, :score, 'open')
+                    ON CONFLICT (persona_id, LOWER(TRIM(question))) WHERE status = 'open'
+                    DO UPDATE SET max_rag_score = LEAST(unanswered_questions.max_rag_score, EXCLUDED.max_rag_score)
+                    """
+                ),
+                {
+                    "pid": persona_id,
+                    "tid": tenant_id,
+                    "q": clean_q[:1000],
+                    "score": float(max_rag_score),
+                },
+            )
+            await db.commit()
+    except Exception:
+        logger.debug("Non-fatal unanswered_questions chat persist skipped", exc_info=True)
+
+
+async def _is_owner_request(
+    request: Request,
+    db: AsyncSession,
+    persona_handle: str,
+) -> bool:
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    auth_header = (headers.get("authorization") or "").strip()
+    if not auth_header.lower().startswith("bearer "):
+        return False
+    try:
+        user = await require_clerk_user(auth_header)
+        await require_persona_owner(db, persona_handle, user)
+        return True
+    except Exception:
+        return False
+
+
+
 @router.post("/chat/stream")
 async def chat_stream(
     req: ChatRequest,
@@ -211,7 +270,17 @@ async def chat_stream(
             detail="Draft overrides are only supported on POST /api/twin/chat.",
         )
 
+    headers = getattr(request, "headers", None)
+    client = getattr(request, "client", None)
+    turnstile_token = headers.get("X-Turnstile-Token") if headers is not None else None
+    remote_ip = client.host if client and getattr(client, "host", None) else None
+    if not await verify_turnstile_token(turnstile_token, remote_ip=remote_ip):
+        raise HTTPException(status_code=403, detail="Bot verification failed. Please retry.")
+
     persona = await _fetch_public_persona(db, req.persona_handle)
+    if await shared_redis.is_kill_switch_active(str(persona.id)):
+        raise HTTPException(status_code=403, detail="PERSONA_FROZEN")
+    is_owner_chat = await _is_owner_request(request, db, req.persona_handle)
     session_id = req.session_id or str(uuid.uuid4())
 
     await _log_conversation_message(
@@ -352,6 +421,13 @@ async def chat_stream(
                             yield _format_sse("sentence", ready_payload)
                     else:
                         yield _format_sse("sentence", payload)
+                elif isinstance(event, UnansweredFlagEvent):
+                    await _persist_unanswered_chat_flag(
+                        session_factory,
+                        persona.id,
+                        event.question,
+                        event.max_rag_score,
+                    )
                 elif isinstance(event, DoneEvent):
                     if pending_tts:
                         for ready_payload in await _drain_completed_tts(wait_all=True):
@@ -366,6 +442,15 @@ async def chat_stream(
                         },
                     )
                     final_reply = "".join(reply_parts).strip()
+                    if is_owner_chat and req.message.strip():
+                        try:
+                            await enqueue_memory_extraction(
+                                str(persona.id),
+                                req.message.strip(),
+                                source_trust="owner",
+                            )
+                        except Exception:
+                            logger.debug("Owner memory extraction enqueue skipped", exc_info=True)
                     if final_reply:
                         async with session_factory() as log_db:
                             try:
@@ -447,6 +532,8 @@ async def chat(
         )
     else:
         persona = await _fetch_public_persona(db, req.persona_handle)
+        if await shared_redis.is_kill_switch_active(str(persona.id)):
+            raise HTTPException(status_code=403, detail="PERSONA_FROZEN")
 
     session_id = req.session_id or str(uuid.uuid4())
 

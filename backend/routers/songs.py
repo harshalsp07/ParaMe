@@ -29,7 +29,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from services import budget
-from services.jobs import JobDispatchError, JobManager
+from services.auth import ClerkUser, require_clerk_user, require_persona_owner
+from services.jobs import JobDispatchError, JobManager, classify_safe_job_error
+from services.redis_cache import shared_redis
+from services.turnstile import verify_turnstile_token
 from services.lyria_api import (
     LYRIA_EST_COST_CENTS,
     LyriaAPIError,
@@ -560,6 +563,22 @@ async def create_song(
     lyria_fn: LyriaGeneratorFn = Depends(get_lyria_generator),
 ):
     """Create (or return cached) original AI song for a public persona."""
+    expected_internal = os.environ.get("INTERNAL_API_SECRET", "").strip()
+    provided_internal = (request.headers.get("X-Internal-Secret") or "").strip()
+    is_internal_caller = bool(
+        expected_internal
+        and provided_internal
+        and hmac.compare_digest(
+            provided_internal.encode("utf-8"),
+            expected_internal.encode("utf-8"),
+        )
+    )
+    if not is_internal_caller:
+        turnstile_token = request.headers.get("X-Turnstile-Token")
+        remote_ip = request.client.host if request.client and request.client.host else None
+        if not await verify_turnstile_token(turnstile_token, remote_ip=remote_ip):
+            raise HTTPException(status_code=403, detail="Bot verification failed. Please retry.")
+
     _check_prompt_safety(req.mood, req.genre, req.topic)
 
     persona_res = await db.execute(
@@ -577,6 +596,8 @@ async def create_song(
     persona = persona_res.fetchone()
     if persona is None:
         raise HTTPException(status_code=404, detail="Persona not found")
+    if await shared_redis.is_kill_switch_active(str(persona.id)):
+        raise HTTPException(status_code=403, detail="PERSONA_FROZEN")
 
     verified_vid = verify_visitor_cookie(request.cookies.get(VISITOR_COOKIE_NAME))
     ip_hash = _hash_client_ip(request)
@@ -936,6 +957,84 @@ async def list_songs(
     if cache_key is not None:
         public_cache.set(cache_key, payload, ttl_s=30.0)
     return payload
+
+
+@router.get("/mine")
+async def list_my_songs(
+    handle: str = Query(..., min_length=1, max_length=50),
+    limit: int = Query(default=50, ge=1, le=100),
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+    storage: R2Storage = Depends(get_storage),
+):
+    """Owner-authenticated list of songs across all statuses (queued/running/ready/failed)."""
+    try:
+        clean_handle = _validate_handle(handle)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    persona = await require_persona_owner(db, clean_handle, user)
+    result = await db.execute(
+        text(
+            """
+            SELECT s.id, s.persona_id, p.handle AS persona_handle, s.prompt, s.title,
+                   s.lyrics, s.lyric_timings, s.mix_key, s.vocals_key,
+                   s.expressions_key, s.cover_key, s.duration_s, s.provider,
+                   s.status, s.plays, s.created_at
+            FROM songs s
+            JOIN personas p ON p.id = s.persona_id
+            WHERE s.persona_id = :persona_id
+            ORDER BY s.created_at DESC
+            LIMIT :limit
+            """
+        ),
+        {"persona_id": persona.id, "limit": limit},
+    )
+    rows = result.fetchall()
+
+    jobs_res = await db.execute(
+        text(
+            """
+            SELECT id, status, stage, progress, error, payload, created_at
+            FROM jobs
+            WHERE persona_id = :persona_id
+              AND type = 'sing'
+            ORDER BY created_at DESC
+            LIMIT 100
+            """
+        ),
+        {"persona_id": persona.id},
+    )
+    latest_job_by_song: dict[str, Any] = {}
+    for jrow in jobs_res.fetchall():
+        raw_payload = getattr(jrow, "payload", None)
+        if isinstance(raw_payload, str):
+            try:
+                raw_payload = json.loads(raw_payload)
+            except ValueError:
+                raw_payload = {}
+        if not isinstance(raw_payload, dict):
+            continue
+        song_key = raw_payload.get("song_id")
+        if isinstance(song_key, str) and song_key and song_key not in latest_job_by_song:
+            latest_job_by_song[song_key] = jrow
+
+    songs_out: list[dict[str, Any]] = []
+    for row in rows:
+        item = _serialize_song(row, storage)
+        job = latest_job_by_song.get(item["id"])
+        if job is not None:
+            item["job_id"] = str(job.id)
+            item["job_stage"] = getattr(job, "stage", None)
+            raw_prog = getattr(job, "progress", None)
+            item["job_progress"] = float(raw_prog) if isinstance(raw_prog, (int, float)) else None
+            if item["status"] == "failed" or getattr(job, "status", None) == "failed":
+                code, hint = classify_safe_job_error(getattr(job, "error", None))
+                item["error_code"] = code
+                item["error_hint"] = hint
+        songs_out.append(item)
+
+    return {"songs": songs_out, "count": len(songs_out)}
 
 
 @router.get("/{song_id}")

@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import AsyncSessionLocal
 from services.brain import TokenEvent, TwinBrain, TwinBrainError
+from services.redis_cache import shared_redis
 from services.takeover import check_and_trigger_vip_takeover
 from services.tts import TTSRouter
 
@@ -350,6 +351,8 @@ async def process_telegram_bg(
             return
 
         persona_id = str(persona.id)
+        if await shared_redis.is_kill_switch_active(persona_id):
+            return
         session_id = format_omnichannel_session_id("telegram", persona_id, chat_id)
         await _log_message(
             db,
@@ -394,15 +397,21 @@ async def process_telegram_bg(
 @router.post("/telegram")
 async def telegram_webhook(request: Request, bg_tasks: BackgroundTasks):
     _verify_telegram_secret(request)
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except ValueError:
+        return {"status": "ignored"}
     message = payload.get("message", {}) if isinstance(payload, dict) else {}
-    chat_id = message.get("chat", {}).get("id")
+    if not isinstance(message, dict):
+        return {"status": "ignored"}
+    chat_id = (message.get("chat") or {}).get("id") if isinstance(message.get("chat"), dict) else None
     user_text = message.get("text", "")
 
     if not chat_id:
         return {"status": "ignored"}
 
-    bot_username = payload.get("bot_username") or message.get("via_bot", {}).get("username")
+    via_bot = message.get("via_bot")
+    bot_username = payload.get("bot_username") or (via_bot.get("username") if isinstance(via_bot, dict) else None)
     voice_obj = message.get("voice") or message.get("voice_note")
     is_voice = isinstance(voice_obj, dict) and bool(voice_obj.get("file_id"))
 
@@ -413,13 +422,19 @@ async def telegram_webhook(request: Request, bg_tasks: BackgroundTasks):
             try:
                 async with httpx.AsyncClient(timeout=15.0) as client:
                     file_info = await client.get(
-                        f"https://api.telegram.org/bot{bot_token}/getFile?file_id={voice_file_id}"
+                        f"https://api.telegram.org/bot{bot_token}/getFile",
+                        params={"file_id": voice_file_id},
                     )
-                    file_path = file_info.json().get("result", {}).get("file_path")
+                    file_path = (
+                        file_info.json().get("result", {}).get("file_path")
+                        if file_info.status_code == 200
+                        else None
+                    )
                     if file_path:
                         audio_url = f"https://api.telegram.org/file/bot{bot_token}/{file_path}"
                         audio_resp = await client.get(audio_url)
-                        user_text = await transcribe_audio_with_groq(audio_resp.content, file_path)
+                        if audio_resp.status_code == 200:
+                            user_text = await transcribe_audio_with_groq(audio_resp.content, file_path)
             except Exception as exc:
                 logger.warning("Telegram voice fetch error: %s", type(exc).__name__)
                 user_text = "Voice message received."
@@ -495,6 +510,8 @@ async def process_whatsapp_bg(
         if persona is None:
             logger.warning("No persona found for WhatsApp phone_number_id=%s", wa_phone_id)
             return
+        if await shared_redis.is_kill_switch_active(str(persona.id)):
+            return
 
         session_id = format_omnichannel_session_id("whatsapp", persona.id, phone_number)
 
@@ -552,6 +569,8 @@ async def _discord_reply_bg(
         persona = await resolve_persona(db, channel="discord", guild_id=guild_id)
         if persona is None:
             logger.warning("No persona found for Discord guild_id=%s", guild_id)
+            return
+        if await shared_redis.is_kill_switch_active(str(persona.id)):
             return
 
         session_id = format_omnichannel_session_id("discord", persona.id, clean_channel_id)

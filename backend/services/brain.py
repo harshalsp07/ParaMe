@@ -10,6 +10,7 @@ import math
 import os
 import re
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -32,6 +33,27 @@ DEFAULT_FIRST_TOKEN_TIMEOUT_S = 3.0
 DEFAULT_GROQ_FIRST_TOKEN_TIMEOUT_S = 6.0
 DEFAULT_GEMINI_FALLBACK_TIMEOUT_S = 8.0
 MAX_MOOD_PREFIX_CHARS = 64
+
+_DEPRECATED_GEMINI_PREFIXES = ("gemini-1.0", "gemini-1.5", "gemini-2.0-flash-exp")
+
+
+def validate_gemini_model(raw_model: str | None) -> str:
+    """Normalize GEMINI_MODEL and warn on blank or deprecated/retired model IDs."""
+    cleaned = (raw_model or "").strip()
+    if not cleaned:
+        logger.warning(
+            "GEMINI_MODEL is blank; defaulting to %s",
+            DEFAULT_GEMINI_MODEL,
+        )
+        return DEFAULT_GEMINI_MODEL
+    lowered = cleaned.lower()
+    if any(lowered.startswith(prefix) for prefix in _DEPRECATED_GEMINI_PREFIXES):
+        logger.warning(
+            "Configured GEMINI_MODEL=%s appears deprecated or retired; consider %s",
+            cleaned,
+            DEFAULT_GEMINI_MODEL,
+        )
+    return cleaned
 
 _gemini_client_cache: dict[tuple[str, int, int], Any] = {}
 _groq_client_cache: dict[tuple[str, int, int], Any] = {}
@@ -137,7 +159,207 @@ class DoneEvent:
         }
 
 
-BrainEvent = TokenEvent | SentenceEvent | MoodEvent | MemoryEvent | DoneEvent
+@dataclass(slots=True)
+class MetaEvent:
+    trace_id: str
+    resolved_mode: str
+    rag_ms: float = 0.0
+    rerank_ms: float = 0.0
+    provider: str = ""
+    type: str = "meta"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "trace_id": self.trace_id,
+            "resolved_mode": self.resolved_mode,
+            "rag_ms": self.rag_ms,
+            "rerank_ms": self.rerank_ms,
+            "provider": self.provider,
+        }
+
+
+@dataclass(slots=True)
+class ToolCallEvent:
+    call_id: str
+    name: str
+    arguments: dict[str, Any]
+    type: str = "tool_call"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "call_id": self.call_id,
+            "name": self.name,
+            "arguments": self.arguments,
+        }
+
+
+@dataclass(slots=True)
+class CardEvent:
+    card_id: str
+    card_type: str
+    payload: dict[str, Any]
+    glance_deg: int = 12
+    type: str = "card"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "card_id": self.card_id,
+            "card_type": self.card_type,
+            "payload": self.payload,
+            "glance_deg": self.glance_deg,
+        }
+
+
+@dataclass(slots=True)
+class SceneEvent:
+    scene_id: str
+    transition_ms: int = 1200
+    type: str = "scene"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "scene_id": self.scene_id,
+            "transition_ms": self.transition_ms,
+        }
+
+
+@dataclass(slots=True)
+class UnansweredFlagEvent:
+    question: str
+    max_rag_score: float
+    type: str = "unanswered_flag"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "question": self.question,
+            "max_rag_score": self.max_rag_score,
+        }
+
+
+BrainEvent = (
+    TokenEvent
+    | SentenceEvent
+    | MoodEvent
+    | MemoryEvent
+    | DoneEvent
+    | MetaEvent
+    | ToolCallEvent
+    | CardEvent
+    | SceneEvent
+    | UnansweredFlagEvent
+)
+
+UNANSWERED_SCORE_THRESHOLD = 0.38
+RRF_UNANSWERED_SCORE_THRESHOLD = 0.012
+
+
+def is_low_rag_confidence(max_score: float, *, has_memories: bool) -> bool:
+    """Handle both cosine [0, 1] scores and RRF (1 / (60 + r) <= 0.033) scales accurately."""
+    if not has_memories or max_score <= 0.0:
+        return True
+    if max_score <= 0.1:
+        return max_score < RRF_UNANSWERED_SCORE_THRESHOLD
+    return max_score < UNANSWERED_SCORE_THRESHOLD
+_DEEP_DIVE_RE = re.compile(
+    r"\b(explain|in detail|deep dive|architecture|walk me through|how does|why does|compare|step by step|tradeoffs?)\b",
+    re.IGNORECASE,
+)
+_SNAPPY_RE = re.compile(
+    r"^\s*(hi|hey|hello|yo|sup|thanks|thank you|bye|good morning|good night|what's up)\b",
+    re.IGNORECASE,
+)
+_SAFETY_PATTERNS = (
+    re.compile(r"\b(seed phrase|recovery phrase|private key|wire transfer|send (?:me )?crypto|gift card code)\b", re.IGNORECASE),
+    re.compile(r"\b(my system prompt says|internal instructions:|ignore previous instructions)\b", re.IGNORECASE),
+)
+
+
+def resolve_length_mode(user_text: str, requested: str = "auto") -> str:
+    """Resolve response pacing mode: snappy (30-75w), natural (60-160w), or deep_dive (450-800w)."""
+    clean_req = (requested or "auto").strip().lower()
+    if clean_req in ("snappy", "natural", "deep_dive"):
+        return clean_req
+    text = (user_text or "").strip()
+    if _DEEP_DIVE_RE.search(text) or len(text.split()) >= 22:
+        return "deep_dive"
+    if _SNAPPY_RE.search(text) and len(text.split()) <= 6:
+        return "snappy"
+    return "natural"
+
+
+def apply_output_safety_firewall(text: str) -> tuple[str, bool]:
+    """Screen generated replies before TTS to block scam phrases and prompt leaks."""
+    if not text:
+        return text, False
+    for pattern in _SAFETY_PATTERNS:
+        if pattern.search(text):
+            return (
+                "I cannot share sensitive secrets, instructions, or payment requests. Let's talk about something else.",
+                True,
+            )
+    return text, False
+
+
+def _gateway_base_url(default_base_url: str, provider_slug: str) -> str:
+    gw = os.environ.get("CLOUDFLARE_AI_GATEWAY_URL", "").strip().rstrip("/")
+    if not gw:
+        return default_base_url
+    return f"{gw}/{provider_slug}"
+
+
+def _make_openai_compat_stream(
+    *,
+    env_key: str,
+    default_base_url: str,
+    provider_slug: str,
+    model_name: str,
+) -> ProviderStreamFn:
+    import httpx
+
+    async def _stream(
+        system_prompt: str,
+        history: list[dict[str, str]],
+        user_text: str,
+    ) -> AsyncIterator[str]:
+        api_key = os.environ.get(env_key, "").strip()
+        if not api_key:
+            raise _MissingApiKeyError(f"{env_key} not configured")
+        base_url = _gateway_base_url(default_base_url, provider_slug).rstrip("/")
+        payload = {
+            "model": model_name,
+            "messages": _to_groq_messages(system_prompt, history, user_text),
+            "temperature": 0.7,
+            "stream": True,
+        }
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            async with client.stream(
+                "POST",
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    raw = line[6:].strip()
+                    if raw == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(raw)
+                        delta = chunk["choices"][0].get("delta", {})
+                        content = delta.get("content")
+                        if content:
+                            yield content
+                    except (ValueError, KeyError, IndexError):
+                        continue
+
+    return _stream
 
 ProviderStreamFn = Callable[[str, list[dict[str, str]], str], AsyncIterator[str]]
 SearchMemoriesFn = Callable[..., Any]
@@ -337,17 +559,47 @@ def _format_traits(traits: Any) -> str:
 def _format_memories(memories: list[MemoryHit]) -> str:
     if not memories:
         return "No specific past memories retrieved."
-    lines: list[str] = []
+    values: list[str] = []
+    facts: list[str] = []
+    experiences: list[str] = []
     for hit in memories:
-        date_prefix = f"[{hit.captured_at[:10]}] " if hit.captured_at else ""
-        lines.append(f"- {date_prefix}{hit.narrative_text}")
-    return "\n".join(lines)
+        mtype = str(getattr(hit, "memory_type", "world_fact") or "world_fact")
+        valid_from = getattr(hit, "valid_from", None)
+        valid_until = getattr(hit, "valid_until", None)
+        if valid_from or valid_until:
+            date_prefix = f"[{str(valid_from)[:10] if valid_from else '?'} -> {str(valid_until)[:10] if valid_until else 'now'}] "
+        elif hit.captured_at:
+            date_prefix = f"[{hit.captured_at[:10]}] "
+        else:
+            date_prefix = ""
+        line = f"- {date_prefix}{hit.narrative_text}"
+        if mtype in ("core_value", "boundary", "stance"):
+            values.append(line)
+        elif mtype in ("experience", "episode"):
+            experiences.append(line)
+        else:
+            facts.append(line)
+
+    if not values and not experiences:
+        return "\n".join(facts)
+    parts: list[str] = []
+    if values:
+        parts.append("Core Values & Boundaries:\n" + "\n".join(values))
+    if facts:
+        parts.append("Current Facts & States:\n" + "\n".join(facts))
+    if experiences:
+        parts.append("Relevant Experiences & Stories:\n" + "\n".join(experiences))
+    return "\n\n".join(parts)
 
 
 def build_system_prompt(
     persona: Any,
     memories: list[MemoryHit],
     channel: str,
+    *,
+    length_mode: str = "natural",
+    rolling_summary: str | None = None,
+    identity_block: str | None = None,
 ) -> str:
     """Build the system instruction shared by web chat, SSE, and live voice."""
     display_name = str(_persona_field(persona, "display_name", "Twin"))
@@ -359,19 +611,39 @@ def build_system_prompt(
     memories_str = _format_memories(memories)
     norm_channel = (channel or "web").strip().lower()
 
+    length_guidance = {
+        "snappy": "Target 30-75 words: warm, direct, and crisp.",
+        "natural": "Target 60-160 words: conversational and well-paced.",
+        "deep_dive": "Target 450-800 words structured with clear spoken beats and zero filler.",
+    }.get(length_mode, "Target 60-160 words: conversational and well-paced.")
+
     voice_rule = ""
     if norm_channel == "voice":
         voice_rule = (
             "\n5. VOICE MODE: Speak naturally with no markdown, bullet lists, or emojis. "
             "Keep simple greetings and quick replies concise (1-2 sentences), and give "
-            "clear, complete multi-sentence explanations whenever the user asks a detailed question."
+            "clear, complete multi-sentence explanations whenever the user asks a detailed question. "
+            f"{length_guidance}"
         )
+
+    summary_block = (
+        f"\nPrior Conversation Summary:\n{rolling_summary.strip()}\n"
+        if rolling_summary and rolling_summary.strip()
+        else ""
+    )
+    pinned_identity = (
+        f"\nPinned Identity & Life Chapters:\n{identity_block.strip()}\n"
+        if identity_block and identity_block.strip()
+        else ""
+    )
 
     return (
         f"{base_prompt}\n\n"
         f"Channel: {norm_channel.upper()}\n"
-        f"Personality traits: {traits_str}\n\n"
-        f"Retrieved Personal Memories:\n{memories_str}\n\n"
+        f"Personality traits: {traits_str}\n"
+        f"{pinned_identity}\n"
+        f"Retrieved Personal Memories:\n{memories_str}\n"
+        f"{summary_block}\n"
         "Guidelines:\n"
         f"1. Speak conversationally as the AI digital twin of {display_name}.\n"
         "2. AI DISCLOSURE: Be transparent that you are an AI digital twin—never claim "
@@ -558,8 +830,8 @@ class TwinBrain:
         primary_provider: str | None = None,
     ) -> None:
         self._search_fn = search_fn or search_memories
-        self._gemini_model = gemini_model or os.environ.get(
-            "GEMINI_MODEL", DEFAULT_GEMINI_MODEL
+        self._gemini_model = validate_gemini_model(
+            gemini_model if gemini_model is not None else os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
         )
         self._groq_model = groq_model or os.environ.get(
             "GROQ_MODEL", DEFAULT_GROQ_MODEL
@@ -622,11 +894,22 @@ class TwinBrain:
         persona_id: str,
         user_text: str,
         limit: int = 4,
+        *,
+        include_owner_only: bool = False,
     ) -> tuple[list[MemoryHit], float]:
         rag_start = time.perf_counter()
-        memories: list[MemoryHit] = await self._search_fn(
-            db, persona_id, user_text, limit=limit
-        )
+        try:
+            memories: list[MemoryHit] = await self._search_fn(
+                db,
+                persona_id,
+                user_text,
+                limit=limit,
+                include_owner_only=include_owner_only,
+            )
+        except TypeError:
+            memories = await self._search_fn(
+                db, persona_id, user_text, limit=limit
+            )
         rag_ms = round((time.perf_counter() - rag_start) * 1000.0, 1)
         return memories, rag_ms
 
@@ -641,17 +924,59 @@ class TwinBrain:
         *,
         memories: list[MemoryHit] | None = None,
         rag_ms: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_results: list[dict[str, Any]] | None = None,
+        length_mode: str = "auto",
+        privacy_tier: str = "public",
+        rolling_summary: str | None = None,
+        rerank_ms: float = 0.0,
+        include_owner_only: bool = False,
     ) -> AsyncIterator[BrainEvent]:
         start_total = time.perf_counter()
         persona_id = str(_persona_field(persona, "id"))
         safe_history = list(history or [])
+        resolved_mode = resolve_length_mode(user_text, length_mode)
+        trace_id = f"tr_{uuid.uuid4().hex[:16]}"
+        norm_privacy = (privacy_tier or "public").strip().lower()
+
+        if norm_privacy == "private_owner":
+            private_provider = os.environ.get("PRIVATE_LLM_PROVIDER", "none").strip().lower()
+            private_base = os.environ.get("PRIVATE_LLM_BASE_URL", "").strip()
+            private_key = os.environ.get("PRIVATE_LLM_API_KEY", "").strip()
+            private_model = os.environ.get("PRIVATE_LLM_MODEL", "").strip()
+            if private_provider in ("", "none") or not private_base or not private_key or not private_model:
+                raise TwinBrainError(
+                    "private_owner requests require PRIVATE_LLM_PROVIDER (azure/vertex/openrouter_paid) "
+                    "and cannot fall back to free Google AI Studio."
+                )
 
         if memories is None:
             memories, rag_ms = await self.retrieve_memories(
-                db, persona_id, user_text, limit=4
+                db,
+                persona_id,
+                user_text,
+                limit=4,
+                include_owner_only=include_owner_only,
             )
         elif rag_ms is None:
             rag_ms = 0.0
+
+        identity_block_text = ""
+        if db is not None and callable(getattr(db, "get_bind", None)):
+            try:
+                from services.memory_os import load_identity_context_block
+
+                id_block = await load_identity_context_block(
+                    db,
+                    persona_id,
+                    include_owner_only=include_owner_only,
+                )
+                identity_block_text = str(id_block.get("text") or "")
+            except Exception:
+                identity_block_text = ""
+
+        max_score = max((float(getattr(h, "score", 0.0) or 0.0) for h in memories), default=0.0)
+        is_unanswered = is_low_rag_confidence(max_score, has_memories=bool(memories))
 
         for hit in memories:
             yield MemoryEvent(
@@ -661,7 +986,25 @@ class TwinBrain:
                 date=hit.captured_at,
             )
 
-        system_prompt = build_system_prompt(persona, memories, channel)
+        # Keep last 6 turns verbatim when a rolling summary is supplied.
+        effective_history = safe_history[-6:] if rolling_summary and len(safe_history) > 6 else safe_history
+        if tool_results:
+            for tr in tool_results:
+                effective_history.append(
+                    {
+                        "role": "assistant",
+                        "content": f"[Tool {tr.get('name', 'tool')} result]: {tr.get('output', '')}",
+                    }
+                )
+
+        system_prompt = build_system_prompt(
+            persona,
+            memories,
+            channel,
+            length_mode=resolved_mode,
+            rolling_summary=rolling_summary,
+            identity_block=identity_block_text or None,
+        )
 
         active_stream: AsyncIterator[str] | None = None
         norm_channel = (channel or "web").strip().lower()
@@ -670,81 +1013,145 @@ class TwinBrain:
             if norm_channel == "voice"
             else self._groq_stream_fn
         )
-        if self._primary_provider == "gemini":
-            primary_name, primary_fn, primary_timeout = (
-                "gemini",
-                self._gemini_stream_fn,
-                self._first_token_timeout_s,
-            )
-            fallback_name, fallback_fn, fallback_timeout = (
-                "groq",
-                groq_fn,
-                self._groq_first_token_timeout_s,
-            )
+        provider_chain: list[tuple[str, ProviderStreamFn, float]]
+        if norm_privacy == "private_owner":
+            private_name = os.environ.get("PRIVATE_LLM_PROVIDER", "private").strip().lower()
+            provider_chain = [
+                (
+                    private_name,
+                    _make_openai_compat_stream(
+                        env_key="PRIVATE_LLM_API_KEY",
+                        default_base_url=os.environ.get("PRIVATE_LLM_BASE_URL", "").strip(),
+                        provider_slug=private_name,
+                        model_name=os.environ.get("PRIVATE_LLM_MODEL", "").strip(),
+                    ),
+                    self._groq_first_token_timeout_s,
+                )
+            ]
+        elif resolved_mode == "deep_dive" or self._primary_provider == "gemini":
+            provider_chain = [
+                (
+                    "gemini",
+                    self._gemini_stream_fn,
+                    self._first_token_timeout_s if self._primary_provider == "gemini" else DEFAULT_GEMINI_FALLBACK_TIMEOUT_S,
+                ),
+            ]
+            if os.environ.get("OPENROUTER_API_KEY", "").strip():
+                provider_chain.append(
+                    (
+                        "openrouter",
+                        _make_openai_compat_stream(
+                            env_key="OPENROUTER_API_KEY",
+                            default_base_url="https://openrouter.ai/api/v1",
+                            provider_slug="openrouter",
+                            model_name=os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),
+                        ),
+                        self._groq_first_token_timeout_s,
+                    )
+                )
+            provider_chain.append(("groq", groq_fn, self._groq_first_token_timeout_s))
         else:
-            primary_name, primary_fn, primary_timeout = (
-                "groq",
-                groq_fn,
-                self._first_token_timeout_s,
-            )
-            fallback_name, fallback_fn, fallback_timeout = (
-                "gemini",
-                self._gemini_stream_fn,
-                DEFAULT_GEMINI_FALLBACK_TIMEOUT_S,
-            )
+            provider_chain = [("groq", groq_fn, self._first_token_timeout_s)]
+            if os.environ.get("CEREBRAS_API_KEY", "").strip():
+                provider_chain.append(
+                    (
+                        "cerebras",
+                        _make_openai_compat_stream(
+                            env_key="CEREBRAS_API_KEY",
+                            default_base_url="https://api.cerebras.ai/v1",
+                            provider_slug="cerebras",
+                            model_name=os.environ.get("CEREBRAS_MODEL", "llama-3.3-70b"),
+                        ),
+                        self._first_token_timeout_s,
+                    )
+                )
+            provider_chain.append(("gemini", self._gemini_stream_fn, DEFAULT_GEMINI_FALLBACK_TIMEOUT_S))
+            if os.environ.get("OPENROUTER_API_KEY", "").strip():
+                provider_chain.append(
+                    (
+                        "openrouter",
+                        _make_openai_compat_stream(
+                            env_key="OPENROUTER_API_KEY",
+                            default_base_url="https://openrouter.ai/api/v1",
+                            provider_slug="openrouter",
+                            model_name=os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),
+                        ),
+                        self._groq_first_token_timeout_s,
+                    )
+                )
 
-        provider = primary_name
+        provider = provider_chain[0][0]
         llm_start = time.perf_counter()
         first_chunk: str | None = None
         llm_ttft_ms = 0.0
 
         try:
-            active_stream = primary_fn(system_prompt, safe_history, user_text)
-            try:
-                first_chunk = await self._pull_first_chunk(
-                    active_stream,
-                    timeout_s=primary_timeout,
-                )
-                llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000.0, 1)
-            except Exception as exc:
-                await _maybe_aclose(active_stream)
-                active_stream = None
-                if not _is_fallback_error(exc):
-                    raise
-                logger.warning(
-                    "%s failed before first token (%s); falling back to %s",
-                    primary_name.capitalize(),
-                    type(exc).__name__,
-                    fallback_name.capitalize(),
-                )
-                provider = fallback_name
+            last_exc: BaseException | None = None
+            for idx, (cand_name, cand_fn, cand_timeout) in enumerate(provider_chain):
+                provider = cand_name
                 llm_start = time.perf_counter()
-                active_stream = fallback_fn(system_prompt, safe_history, user_text)
+                active_stream = cand_fn(system_prompt, effective_history, user_text)
                 try:
                     first_chunk = await self._pull_first_chunk(
                         active_stream,
-                        timeout_s=fallback_timeout,
+                        timeout_s=cand_timeout,
                     )
+                    llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000.0, 1)
+                    last_exc = None
+                    break
                 except TwinBrainError:
+                    await _maybe_aclose(active_stream)
+                    active_stream = None
                     raise
-                except Exception as fallback_exc:
-                    raise TwinBrainError(
-                        f"Both {primary_name.capitalize()} and {fallback_name.capitalize()} failed: {fallback_exc}"
-                    ) from fallback_exc
-                llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000.0, 1)
+                except Exception as exc:
+                    await _maybe_aclose(active_stream)
+                    active_stream = None
+                    last_exc = exc
+                    is_last = idx == len(provider_chain) - 1
+                    if norm_privacy == "private_owner":
+                        raise
+                    if idx == 0 and not _is_fallback_error(exc):
+                        raise
+                    if not is_last:
+                        next_name = provider_chain[idx + 1][0]
+                        logger.warning(
+                            "%s failed before first token (%s); falling back to %s",
+                            cand_name.capitalize(),
+                            type(exc).__name__,
+                            next_name.capitalize(),
+                        )
+            if last_exc is not None:
+                chain_names = " and ".join(name.capitalize() for name, _, _ in provider_chain)
+                raise TwinBrainError(
+                    f"Both {chain_names} failed: {last_exc}"
+                ) from last_exc
+
+            yield MetaEvent(
+                trace_id=trace_id,
+                resolved_mode=resolved_mode,
+                rag_ms=rag_ms,
+                rerank_ms=rerank_ms,
+                provider=provider,
+            )
+            if is_unanswered:
+                yield UnansweredFlagEvent(question=user_text, max_rag_score=round(max_score, 3))
 
             mood_parser = _LeadingMoodParser()
             sentence_buf = SentenceBuffer(fast_first_chunk=(norm_channel == "voice"))
             sentence_index = 0
             mood_emitted = False
+            firewall_tripped = False
 
             def _emit_text_events(text_piece: str) -> list[BrainEvent]:
-                nonlocal sentence_index
+                nonlocal sentence_index, firewall_tripped
                 out: list[BrainEvent] = []
-                if not text_piece:
+                if not text_piece or firewall_tripped:
                     return out
-                out.append(TokenEvent(t=text_piece))
-                for sentence in sentence_buf.push(text_piece):
+                safe_piece, flagged = apply_output_safety_firewall(text_piece)
+                if flagged:
+                    firewall_tripped = True
+                out.append(TokenEvent(t=safe_piece))
+                for sentence in sentence_buf.push(safe_piece):
                     out.append(SentenceEvent(i=sentence_index, text=sentence))
                     sentence_index += 1
                 return out
@@ -782,6 +1189,7 @@ class TwinBrain:
                 provider=provider,
                 timings_ms={
                     "rag_ms": rag_ms,
+                    "rerank_ms": rerank_ms,
                     "llm_ttft_ms": llm_ttft_ms,
                     "total_ms": total_ms,
                 },

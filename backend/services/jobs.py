@@ -20,6 +20,80 @@ logger = logging.getLogger(__name__)
 PUBLIC_JOB_ERROR = "Job failed."
 MAX_SUBSCRIBER_QUEUE_SIZE = 64
 
+SAFE_JOB_ERROR_HINTS: dict[str, str] = {
+    "photo_not_found": "Uploaded portrait was not found in storage. Please re-upload and retry.",
+    "invalid_photo": "Photo could not be validated as a clear frontal face. Use a bright, sharp portrait.",
+    "invalid_preview": "Preview render failed validation on the GPU worker. Please retry with another portrait.",
+    "invalid_iris_occlusion": "Eye occlusion metadata could not be validated. Please retry.",
+    "head_zip_over_budget": "Generated 3D head exceeded the 6 MB browser budget after pruning. Try a cleaner background.",
+    "fbx_sdk_missing": "3D rig exporter is misconfigured on GPU worker. Contact operator to redeploy pure-Blender build_face.",
+    "build_face_failed": "3D Gaussian reconstruction failed on the GPU worker. Retry with a front-lit neutral photo.",
+    "consent_mismatch": "Spoken consent voice did not match the speech recordings (similarity < 0.65).",
+    "dispatch_failed": "GPU worker dispatch failed. Please retry in a moment.",
+    "sing_failed": "Song generation failed on the GPU worker. Please try again.",
+    "sing_compose_failed": "Song composition failed on the GPU worker. Please try a simpler prompt.",
+    "sing_separate_failed": "Stem separation failed on the GPU worker. Please retry.",
+    "sing_convert_failed": "Vocal timbre conversion failed on the GPU worker. Please retry.",
+    "converter_model_missing": "No trained singing voice model found for this persona yet.",
+    "sing_mix_failed": "Audio mixing failed on the GPU worker. Please retry.",
+    "sing_animate_failed": "Lip-sync animation failed on the GPU worker. Please retry.",
+    "sing_align_failed": "Lyric alignment failed on the GPU worker. Please retry.",
+    "sing_upload_failed": "Song output upload to storage failed. Please retry.",
+    "train_voice_failed": "Voice model training failed on the GPU worker. Review your takes and retry.",
+    "unsupported_build_mode": "Requested cloud avatar build mode is not yet enabled on Modal.",
+}
+
+_ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("photo_not_found", "photo_not_found"),
+    ("missing photo", "photo_not_found"),
+    ("head_zip_over_budget", "head_zip_over_budget"),
+    ("invalid_preview", "invalid_preview"),
+    ("invalid_iris_occlusion", "invalid_iris_occlusion"),
+    ("invalid_photo", "invalid_photo"),
+    ("no frontal face", "invalid_photo"),
+    ("no module named 'fbx'", "fbx_sdk_missing"),
+    ("fbx_sdk_wheel_url", "fbx_sdk_missing"),
+    ("fbx sdk", "fbx_sdk_missing"),
+    ("fbx_sdk_missing", "fbx_sdk_missing"),
+    ("unsupported build mode", "unsupported_build_mode"),
+    ("consent_mismatch", "consent_mismatch"),
+    ("modal spawn failed", "dispatch_failed"),
+    ("modal function reference", "dispatch_failed"),
+    ("modal sdk is not installed", "dispatch_failed"),
+    ("failed to dispatch modal job", "dispatch_failed"),
+    ("dispatch_failed", "dispatch_failed"),
+    ("build_face_failed", "build_face_failed"),
+    ("sing_compose_failed", "sing_compose_failed"),
+    ("sing_separate_failed", "sing_separate_failed"),
+    ("sing_convert_failed", "sing_convert_failed"),
+    ("converter_model_missing", "converter_model_missing"),
+    ("sing_mix_failed", "sing_mix_failed"),
+    ("sing_animate_failed", "sing_animate_failed"),
+    ("sing_align_failed", "sing_align_failed"),
+    ("sing_upload_failed", "sing_upload_failed"),
+    ("train_voice_failed", "train_voice_failed"),
+    ("sing_failed", "sing_failed"),
+)
+
+
+def classify_safe_job_error(raw_error: str | None) -> tuple[str | None, str | None]:
+    """Map raw job error text onto an allowlisted `(error_code, error_hint)` pair.
+
+    Never echoes raw exception text, stack traces, secrets, or filesystem paths.
+    """
+    if not isinstance(raw_error, str):
+        return (None, None)
+    clean = raw_error.strip().lower()
+    if not clean:
+        return (None, None)
+    if clean in SAFE_JOB_ERROR_HINTS:
+        return (clean, SAFE_JOB_ERROR_HINTS[clean])
+    for needle, code in _ERROR_PATTERNS:
+        if needle in clean:
+            return (code, SAFE_JOB_ERROR_HINTS[code])
+    return (None, None)
+
+
 ModalSpawnFn = Callable[[str | None, str, dict[str, Any]], Awaitable[str]]
 
 
@@ -64,6 +138,7 @@ def serialize_job(job: dict[str, Any]) -> dict[str, Any]:
     created_at = job.get("created_at")
     updated_at = job.get("updated_at")
     has_error = job.get("status") == "failed" or bool(job.get("error"))
+    error_code, error_hint = classify_safe_job_error(job.get("error")) if has_error else (None, None)
     return {
         "id": str(job["id"]),
         "persona_id": str(job["persona_id"]) if job.get("persona_id") is not None else None,
@@ -73,6 +148,8 @@ def serialize_job(job: dict[str, Any]) -> dict[str, Any]:
         "stage": job.get("stage"),
         "result": job.get("result"),
         "error": PUBLIC_JOB_ERROR if has_error else None,
+        "error_code": error_code,
+        "error_hint": error_hint,
         "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
         "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else updated_at,
     }
@@ -94,6 +171,7 @@ def terminal_event_for_job(job: dict[str, Any]) -> tuple[str, dict[str, Any]] | 
             },
         )
     if status == "failed":
+        error_code, error_hint = classify_safe_job_error(job.get("error"))
         return (
             "error",
             {
@@ -102,6 +180,8 @@ def terminal_event_for_job(job: dict[str, Any]) -> tuple[str, dict[str, Any]] | 
                 "stage": job.get("stage") or "failed",
                 "progress": float(job.get("progress") or 0.0),
                 "error": PUBLIC_JOB_ERROR,
+                "error_code": error_code,
+                "error_hint": error_hint,
             },
         )
     return None
@@ -147,7 +227,15 @@ class JobEventHub:
 
 
 _MODAL_UNPACKED_KWARG_KEYS: dict[str, tuple[str, ...]] = {
-    "build_face": ("handle", "photo_key", "version", "webhook_base_url"),
+    "build_face": (
+        "handle",
+        "photo_key",
+        "version",
+        "webhook_base_url",
+        "mode",
+        "bundle_key",
+        "look_name",
+    ),
     "sing": (
         "song_id",
         "handle",

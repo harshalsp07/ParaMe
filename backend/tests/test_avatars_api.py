@@ -382,6 +382,21 @@ class _FakeDB:
                     return _FakeResult([SimpleNamespace(**job)])
             return _FakeResult([])
 
+        if "FROM jobs" in sql and "type = 'build_face'" in sql:
+            rows = [
+                SimpleNamespace(**job)
+                for job in sorted(
+                    (
+                        j
+                        for j in self.jobs
+                        if j["persona_id"] == p["persona_id"] and j["type"] == "build_face"
+                    ),
+                    key=lambda r: r.get("created_at") or datetime.min.replace(tzinfo=timezone.utc),
+                    reverse=True,
+                )
+            ]
+            return _FakeResult(rows)
+
         raise AssertionError(f"Unexpected SQL in test fake: {sql} params={p}")
 
     async def commit(self) -> None:
@@ -406,6 +421,10 @@ class _FakeStorage:
         if bucket != "private":
             return None
         return self.objects.get(key)
+
+    def put_bytes(self, bucket: str, key: str, data: bytes, content_type: str) -> str:
+        self.objects[key] = {"ContentLength": len(data), "ContentType": content_type, "Body": data}
+        return key
 
     def public_url(self, key: str) -> str:
         return f"{PUBLIC_DOMAIN}/{key}"
@@ -1477,3 +1496,111 @@ async def test_list_avatar_versions_owner_only_and_resolves_unpublished_urls(cle
     assert versions[2]["id"] == str(v1_id)
     assert versions[2]["is_active"] is True
     assert versions[2]["url"] == f"{PUBLIC_DOMAIN}/avatars/alice/v1/head.zip"
+
+
+@pytest.mark.asyncio
+async def test_direct_avatar_upload_validates_auth_magic_bytes_and_size(clerk_auth_env):
+    from services.jobs import JobManager
+
+    persona = _persona_row(handle="alice", clerk_user_id="user_owner_1")
+    db = _FakeDB(personas=[persona])
+    storage = _FakeStorage()
+    app = _build_app(db, storage, JobManager())
+    owner_headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_owner_1')}"}
+    other_headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_intruder_2')}"}
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x01" * 128
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (
+            await client.post(
+                "/api/avatars/uploads/direct",
+                data={"handle": "alice"},
+                files={"file": ("face.png", png_bytes, "image/png")},
+            )
+        ).status_code == 401
+        assert (
+            await client.post(
+                "/api/avatars/uploads/direct",
+                data={"handle": "alice"},
+                files={"file": ("face.png", png_bytes, "image/png")},
+                headers=other_headers,
+            )
+        ).status_code == 403
+        # Reject invalid magic bytes even with image/png header
+        bad_resp = await client.post(
+            "/api/avatars/uploads/direct",
+            data={"handle": "alice"},
+            files={"file": ("fake.png", b"not-an-image-at-all", "image/png")},
+            headers=owner_headers,
+        )
+        assert bad_resp.status_code == 422
+
+        # Reject oversized payload (>10 MB)
+        big_resp = await client.post(
+            "/api/avatars/uploads/direct",
+            data={"handle": "alice"},
+            files={"file": ("big.png", png_bytes[:16] + b"\x00" * (10 * 1024 * 1024), "image/png")},
+            headers=owner_headers,
+        )
+        assert big_resp.status_code == 422
+
+        ok_resp = await client.post(
+            "/api/avatars/uploads/direct",
+            data={"handle": "alice"},
+            files={"file": ("face.png", png_bytes, "image/png")},
+            headers=owner_headers,
+        )
+        assert ok_resp.status_code == 200
+        body = ok_resp.json()
+        assert body["photo_key"].startswith("avatars/alice/uploads/")
+        assert body["photo_key"].endswith(".png")
+        assert body["bytes"] == len(png_bytes)
+        assert body["photo_key"] in storage.objects
+
+
+@pytest.mark.asyncio
+async def test_versions_enriches_failed_job_with_allowlisted_error_hint(clerk_auth_env):
+    from services.jobs import JobManager
+
+    persona = _persona_row(handle="alice", clerk_user_id="user_owner_1")
+    v1_id = uuid.uuid4()
+    job_id = uuid.uuid4()
+    db = _FakeDB(
+        personas=[persona],
+        avatars=[
+            {
+                "id": v1_id,
+                "persona_id": persona["id"],
+                "kind": "splat",
+                "r2_key": "avatars/alice/v1/head.zip",
+                "iris_key": None,
+                "preview_key": None,
+                "version": 1,
+                "status": "failed",
+                "metrics": {},
+                "created_at": datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc),
+            }
+        ],
+        jobs=[
+            {
+                "id": job_id,
+                "persona_id": persona["id"],
+                "type": "build_face",
+                "status": "failed",
+                "progress": 0.56,
+                "stage": "failed",
+                "error": "head_zip_over_budget",
+                "payload": {"avatar_id": str(v1_id), "handle": "alice"},
+                "created_at": datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc),
+            }
+        ],
+    )
+    app = _build_app(db, _FakeStorage(), JobManager())
+    owner_headers = {"Authorization": f"Bearer {_sign_clerk_jwt('user_owner_1')}"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/api/avatars/alice/versions", headers=owner_headers)
+    assert resp.status_code == 200
+    v1 = resp.json()["versions"][0]
+    assert v1["job_id"] == str(job_id)
+    assert v1["error_code"] == "head_zip_over_budget"
+    assert v1["error_hint"] is not None

@@ -254,6 +254,24 @@ class _FakeDB:
             job["updated_at"] = datetime.now(timezone.utc)
             return _FakeResult([SimpleNamespace(**job)])
 
+        # UPDATE songs completion (used by sing webhook)
+        if normalized.startswith("update songs"):
+            return _FakeResult([])
+
+        # SELECT persona by handle (used by require_persona_owner)
+        if "from personas" in normalized and "where handle = :handle" in normalized:
+            match = [p for p in self.personas.values() if p.get("handle") == bound.get("handle")]
+            return _FakeResult([SimpleNamespace(**p) for p in match[:1]])
+
+        # SELECT active jobs for persona
+        if "from jobs" in normalized and "status in ('queued', 'running')" in normalized:
+            rows = [
+                SimpleNamespace(**j)
+                for j in self.jobs.values()
+                if j["persona_id"] == bound.get("persona_id") and j["status"] in ("queued", "running")
+            ]
+            return _FakeResult(rows)
+
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     async def commit(self) -> None:
@@ -1008,3 +1026,172 @@ async def test_default_modal_spawn_offloads_sync_spawn_and_prefers_aio(monkeypat
     aio_call_id = await _default_modal_spawn("parame-voice:train_voice", "job-2", {"k": "v"})
     assert aio_call_id == "fc-aio-job-2"
     assert aio_thread_ids == [loop_thread_id]
+
+
+@pytest.mark.asyncio
+async def test_sse_flushes_initial_progress_and_emits_keepalive_heartbeat(monkeypatch: pytest.MonkeyPatch):
+    from routers import jobs as jobs_router
+    from services.jobs import JobEventHub, JobManager
+
+    monkeypatch.setattr(jobs_router, "SSE_POLL_INTERVAL_SECONDS", 0.02)
+    monkeypatch.setattr(jobs_router, "SSE_HEARTBEAT_INTERVAL_SECONDS", 0.04)
+
+    persona = _make_persona()
+    job = _make_job(persona["id"], job_type="sing", status="running", progress=0.25, stage="composing")
+    request_db = _FakeDB(personas={persona["id"]: persona}, jobs={job["id"]: job})
+    hub = JobEventHub()
+    manager = JobManager(hub=hub)
+
+    class _FakeRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    streaming_resp = await jobs_router.stream_job_events(
+        job["id"],
+        _FakeRequest(),  # type: ignore[arg-type]
+        authorization=None,
+        db=request_db,
+        manager=manager,
+        session_factory=request_db.spawn_session,
+    )
+    await request_db.close()
+
+    async def _finish_later():
+        await asyncio.sleep(0.09)
+        request_db.jobs[job["id"]]["status"] = "completed"
+        request_db.jobs[job["id"]]["progress"] = 1.0
+        request_db.jobs[job["id"]]["stage"] = "completed"
+        request_db.jobs[job["id"]]["result"] = {"mix_key": "songs/test/mix.opus"}
+
+    task = asyncio.create_task(_finish_later())
+    chunks = [
+        chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
+        async for chunk in streaming_resp.body_iterator
+    ]
+    await task
+
+    raw = "".join(chunks)
+    assert ": keepalive\n\n" in raw
+    events = _parse_sse(raw)
+    assert events[0][0] == "progress"
+    assert events[0][1]["stage"] == "composing"
+    assert events[0][1]["progress"] == 0.25
+    assert events[-1][0] == "done"
+
+
+def test_job_error_code_allowlist_redacts_arbitrary_tracebacks():
+    from services.jobs import classify_safe_job_error, serialize_job, terminal_event_for_job
+
+    code, hint = classify_safe_job_error("photo_not_found")
+    assert code == "photo_not_found"
+    assert hint is not None and "portrait" in hint.lower()
+
+    code_fbx, hint_fbx = classify_safe_job_error("ModuleNotFoundError: No module named 'fbx'")
+    assert code_fbx == "fbx_sdk_missing"
+    assert hint_fbx is not None
+
+    code_secret, hint_secret = classify_safe_job_error("RuntimeError: secret sk-12345 at /etc/passwd")
+    assert code_secret is None
+    assert hint_secret is None
+
+    persona_id = uuid.uuid4()
+    job = _make_job(persona_id, status="failed", stage="failed", error="head_zip_over_budget")
+    serialized = serialize_job(job)
+    assert serialized["error"] == "Job failed."
+    assert serialized["error_code"] == "head_zip_over_budget"
+    assert serialized["error_hint"] is not None
+
+    evt_name, evt_data = terminal_event_for_job(job)  # type: ignore[misc]
+    assert evt_name == "error"
+    assert evt_data["error"] == "Job failed."
+    assert evt_data["error_code"] == "head_zip_over_budget"
+    assert evt_data["error_hint"] is not None
+
+    secret_job = _make_job(persona_id, status="failed", stage="failed", error="Traceback SECRET_PATH")
+    secret_ser = serialize_job(secret_job)
+    assert secret_ser["error"] == "Job failed."
+    assert secret_ser["error_code"] is None
+    assert secret_ser["error_hint"] is None
+    assert "SECRET_PATH" not in json.dumps(secret_ser)
+
+
+@pytest.mark.asyncio
+async def test_sing_complete_invalidates_songs_public_cache(monkeypatch: pytest.MonkeyPatch):
+    from services.jobs import JobEventHub, JobManager, sign_payload
+    from services.ttl_cache import public_cache
+
+    secret = "test-modal-cache-secret"
+    monkeypatch.setenv("MODAL_WEBHOOK_SECRET", secret)
+
+    persona = _make_persona()
+    persona["handle"] = "alice"
+    song_id = uuid.uuid4()
+    job = _make_job(
+        persona["id"],
+        job_type="sing",
+        status="running",
+        progress=0.8,
+        stage="animating",
+    )
+    job["payload"] = {"song_id": str(song_id), "handle": "alice"}
+    public_cache.set(("songs_public", "bind1", "alice", 12, "newest"), {"songs": [], "count": 0}, ttl_s=60.0)
+    public_cache.set(("songs_public", "bind1", "*", 4, "newest"), {"songs": [], "count": 0}, ttl_s=60.0)
+    public_cache.set(("avatar_public", "bind1", "alice"), {"active": None}, ttl_s=60.0)
+
+    db = _FakeDB(personas={persona["id"]: persona}, jobs={job["id"]: job})
+    app = _build_app(db, JobManager(hub=JobEventHub()))
+
+    body = json.dumps({"status": "completed", "result": {"mix_key": "songs/alice/x/mix.opus"}}).encode("utf-8")
+    sig = sign_payload(secret, body)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            f"/internal/jobs/{job['id']}/complete",
+            content=body,
+            headers={"Content-Type": "application/json", "X-ParaMe-Signature": sig},
+        )
+    assert resp.status_code == 200
+    assert public_cache.get(("songs_public", "bind1", "alice", 12, "newest"))[0] is False
+    assert public_cache.get(("songs_public", "bind1", "*", 4, "newest"))[0] is False
+    assert public_cache.get(("avatar_public", "bind1", "alice"))[0] is True
+
+
+@pytest.mark.asyncio
+async def test_active_jobs_endpoint_scopes_to_owner(monkeypatch: pytest.MonkeyPatch):
+    from services.jobs import JobEventHub, JobManager
+
+    monkeypatch.setenv("CLERK_JWKS_URL", TEST_JWKS_URL)
+    monkeypatch.setenv("CLERK_ISSUER", TEST_ISSUER)
+
+    import services.auth as auth_svc
+
+    auth_svc.clear_jwks_cache()
+
+    async def _fake_get_jwks(_url: str):
+        return {"keys": [PUBLIC_JWK]}
+
+    monkeypatch.setattr(auth_svc, "_get_jwks", _fake_get_jwks)
+
+    owner_persona = _make_persona(clerk_user_id="user_owner_1")
+    owner_persona["handle"] = "alice"
+    active_job = _make_job(owner_persona["id"], job_type="build_face", status="running", progress=0.4, stage="running_lam")
+    done_job = _make_job(owner_persona["id"], job_type="build_face", status="completed", progress=1.0, stage="completed")
+
+    db = _FakeDB(
+        personas={owner_persona["id"]: owner_persona},
+        jobs={active_job["id"]: active_job, done_job["id"]: done_job},
+    )
+    app = _build_app(db, JobManager(hub=JobEventHub()))
+
+    owner_tok = _sign_clerk_jwt("user_owner_1")
+    other_tok = _sign_clerk_jwt("user_intruder_2")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/api/jobs/active?handle=alice")).status_code == 401
+        assert (
+            await client.get("/api/jobs/active?handle=alice", headers={"Authorization": f"Bearer {other_tok}"})
+        ).status_code == 403
+        res = await client.get("/api/jobs/active?handle=alice", headers={"Authorization": f"Bearer {owner_tok}"})
+        assert res.status_code == 200
+        jobs_list = res.json()["jobs"]
+        assert len(jobs_list) == 1
+        assert jobs_list[0]["id"] == str(active_job["id"])

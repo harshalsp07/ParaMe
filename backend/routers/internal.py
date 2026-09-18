@@ -18,9 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import AsyncSessionLocal, get_db
 from services import budget
+from services.redis_cache import shared_redis
 from services.ttl_cache import bind_cache_key, public_cache
 from services.auth import ClerkUser, require_clerk_user
-from services.brain import TwinBrain
+from services.brain import TwinBrain, UnansweredFlagEvent
+from services.memory_os import recall_memories, resolve_persona_tenant_id
+from services.rag import is_trivial_utterance
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +71,13 @@ class InternalBrainRequest(BaseModel):
     history: list[dict[str, str]] = Field(default_factory=list)
     channel: str = "voice"
     session_id: str | None = None
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    tool_results: list[dict[str, Any]] = Field(default_factory=list)
+    length_mode: Literal["auto", "snappy", "natural", "deep_dive"] = "auto"
+    privacy_tier: Literal["public", "private_owner"] = "public"
+    rolling_summary: str | None = None
+    tenant_id: str | None = None
+    visitor_id: str | None = None
 
 
 class InternalLogRequest(BaseModel):
@@ -89,6 +99,45 @@ class InternalLatencyRequest(BaseModel):
     llm_ttft_ms: float | None = None
     tts_ttfb_ms: float | None = None
     stt_provider: str | None = None
+
+
+class InternalMemoryRecallRequest(BaseModel):
+    persona_id: uuid.UUID
+    query: str = Field(..., min_length=1, max_length=1000)
+    limit: int = Field(default=4, ge=1, le=10)
+
+
+async def _persist_unanswered_flag(
+    session_factory: Any,
+    persona_id: Any,
+    question: str,
+    max_rag_score: float,
+) -> None:
+    clean_q = (question or "").strip()
+    if not clean_q or len(clean_q) < 4 or is_trivial_utterance(clean_q):
+        return
+    try:
+        async with session_factory() as db:
+            tenant_id = await resolve_persona_tenant_id(db, str(persona_id))
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO unanswered_questions (persona_id, tenant_id, question, max_rag_score, status)
+                    VALUES (:pid, :tid, :q, :score, 'open')
+                    ON CONFLICT (persona_id, LOWER(TRIM(question))) WHERE status = 'open'
+                    DO UPDATE SET max_rag_score = LEAST(unanswered_questions.max_rag_score, EXCLUDED.max_rag_score)
+                    """
+                ),
+                {
+                    "pid": persona_id,
+                    "tid": tenant_id,
+                    "q": clean_q[:1000],
+                    "score": float(max_rag_score),
+                },
+            )
+            await db.commit()
+    except Exception:
+        logger.debug("Non-fatal unanswered_questions persist skipped", exc_info=True)
 
 
 @router.post("/brain/stream", dependencies=[Depends(require_internal_secret)])
@@ -126,6 +175,9 @@ async def internal_brain_stream(
         if cache_key is not None:
             public_cache.set(cache_key, persona, ttl_s=30.0)
 
+    if await shared_redis.is_kill_switch_active(str(persona.id)):
+        raise HTTPException(status_code=403, detail="PERSONA_FROZEN")
+
     session_id = req.session_id or str(uuid.uuid4())
 
     async def _ndjson_generator():
@@ -155,12 +207,24 @@ async def internal_brain_stream(
                 session_id,
                 memories=memories,
                 rag_ms=rag_ms,
+                tools=req.tools or None,
+                tool_results=req.tool_results or None,
+                length_mode=req.length_mode,
+                privacy_tier=req.privacy_tier,
+                rolling_summary=req.rolling_summary,
             )
             # Disconnect cancellation during a slow brain_stream.__anext__() relies
             # on ASGI cancellation; we also check explicitly at each yield boundary.
             async for event in brain_stream:
                 if await request.is_disconnected():
                     break
+                if isinstance(event, UnansweredFlagEvent):
+                    await _persist_unanswered_flag(
+                        session_factory,
+                        persona.id,
+                        event.question,
+                        event.max_rag_score,
+                    )
                 yield json.dumps(event.to_dict()) + "\n"
         except Exception:
             logger.exception("NDJSON brain stream error for session %s", session_id)
@@ -177,6 +241,41 @@ async def internal_brain_stream(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post("/memories/recall", dependencies=[Depends(require_internal_secret)])
+async def internal_recall_memories(
+    req: InternalMemoryRecallRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Fast live-voice recall endpoint querying public Memory OS v2 + 1-hop graph edges."""
+    recalled = await recall_memories(
+        db,
+        str(req.persona_id),
+        req.query.strip(),
+        limit=req.limit,
+        include_owner_only=False,
+        expand_graph=True,
+        check_sufficiency=True,
+    )
+    items = [
+        {
+            "id": h.id,
+            "image_url": h.media_url,
+            "caption": h.narrative_text,
+            "narrative_text": h.narrative_text,
+            "memory_type": h.memory_type,
+            "date": h.captured_at,
+            "score": h.score,
+            "is_pinned": h.is_pinned,
+        }
+        for h in recalled["hits"]
+    ]
+    return {
+        "memories": items,
+        "count": len(items),
+        "is_low_confidence": recalled["is_low_confidence"],
+    }
 
 
 @router.post("/logs", dependencies=[Depends(require_internal_secret)])
@@ -322,8 +421,11 @@ async def get_public_metrics(db: AsyncSession = Depends(get_db)):
 
 
 def _can_view_deployment_spend(user_sub: str) -> bool:
-    """Allow deployment-wide Modal spend when ADMIN_CLERK_USER_IDS is unset or includes user_sub."""
-    raw = os.environ.get("ADMIN_CLERK_USER_IDS", "").strip()
+    """Allow deployment-wide Modal spend when ADMIN_USER_IDS / ADMIN_CLERK_USER_IDS is unset or includes user_sub."""
+    raw = (
+        os.environ.get("ADMIN_USER_IDS", "").strip()
+        or os.environ.get("ADMIN_CLERK_USER_IDS", "").strip()
+    )
     if not raw:
         return True
     allowed = {entry.strip() for entry in raw.split(",") if entry.strip()}

@@ -8,10 +8,10 @@ import logging
 import os
 import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import text
@@ -20,8 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from services import budget
-from services.auth import ClerkUser, require_clerk_user, require_persona_owner
-from services.jobs import JobDispatchError, JobManager
+from routers.device_auth import require_clerk_or_device
+from services.auth import ClerkUser, require_persona_owner
+from services.jobs import JobDispatchError, JobManager, classify_safe_job_error
 from services.storage import R2Storage, _validate_key, _validate_segment
 from services.ttl_cache import bind_cache_key, public_cache
 
@@ -31,6 +32,14 @@ router = APIRouter(prefix="/api/avatars", tags=["Avatars"])
 
 PRESIGN_EXPIRES_SECONDS = 900
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_BUNDLE_BYTES = 150 * 1024 * 1024
+MAX_GLB_BYTES = 25 * 1024 * 1024
+MAX_SCENE_SPLAT_BYTES = 25 * 1024 * 1024
+ALLOWED_BUILD_MODES = ("single_lam", "flashavatar_mv", "hravatar_relight", "da3_fast")
+ALLOWED_SCENE_EXTENSIONS: dict[str, str] = {
+    ".sog": "application/octet-stream",
+    ".spz": "application/octet-stream",
+}
 BUILD_FACE_TIMEOUT_SECONDS = 600
 # Conservative Modal L4 estimate (~$0.80/hr); verify against live Modal pricing before billing.
 MODAL_L4_CENTS_PER_HOUR = 80.0
@@ -46,6 +55,16 @@ ALLOWED_IMAGE_CONTENT_TYPES: dict[str, str] = {
     "image/png": "png",
     "image/webp": "webp",
 }
+
+
+def _detect_image_mime(data: bytes) -> tuple[str, str] | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return ("image/jpeg", "jpg")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ("image/png", "png")
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ("image/webp", "webp")
+    return None
 
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
 _default_job_manager = JobManager()
@@ -113,6 +132,9 @@ class AvatarUploadRequest(BaseModel):
 class AvatarBuildRequest(BaseModel):
     handle: str
     photo_key: str
+    mode: Literal["single_lam", "flashavatar_mv", "hravatar_relight", "da3_fast"] = "single_lam"
+    bundle_key: str | None = None
+    look_name: str | None = None
 
     @field_validator("handle", mode="before")
     @classmethod
@@ -124,12 +146,52 @@ class AvatarBuildRequest(BaseModel):
     def _check_photo_key(cls, value: Any) -> str:
         return _validate_key(value)
 
+    @field_validator("bundle_key", mode="before")
+    @classmethod
+    def _check_bundle_key(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return _validate_key(value)
+
+    @field_validator("look_name", mode="before")
+    @classmethod
+    def _check_look_name(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        clean = str(value).strip()
+        return clean[:60] if clean else None
+
     @model_validator(mode="after")
     def _check_photo_prefix(self) -> "AvatarBuildRequest":
         expected_prefix = f"avatars/{self.handle}/"
         if not self.photo_key.startswith(expected_prefix):
             raise ValueError(f"photo_key must reside under {expected_prefix}")
+        if self.bundle_key is not None and not self.bundle_key.startswith(expected_prefix):
+            raise ValueError(f"bundle_key must reside under {expected_prefix}")
+        if self.mode != "single_lam" and not self.bundle_key:
+            raise ValueError(f"mode={self.mode} requires bundle_key")
         return self
+
+
+class AvatarBundleUploadRequest(BaseModel):
+    handle: str
+    content_length: int | None = None
+
+    @field_validator("handle", mode="before")
+    @classmethod
+    def _check_handle(cls, value: Any) -> str:
+        return _validate_handle(value)
+
+    @field_validator("content_length", mode="before")
+    @classmethod
+    def _check_content_length(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("content_length must be an integer")
+        if value <= 0 or value > MAX_BUNDLE_BYTES:
+            raise ValueError(f"content_length must be between 1 and {MAX_BUNDLE_BYTES} bytes")
+        return value
 
 
 async def _mark_avatar_failed(db: AsyncSession, avatar_id: uuid.UUID) -> None:
@@ -147,7 +209,7 @@ async def _mark_avatar_failed(db: AsyncSession, avatar_id: uuid.UUID) -> None:
 @router.post("/uploads")
 async def create_avatar_upload(
     req: AvatarUploadRequest,
-    user: ClerkUser = Depends(require_clerk_user),
+    user: ClerkUser = Depends(require_clerk_or_device),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
 ):
@@ -179,15 +241,226 @@ async def create_avatar_upload(
     }
 
 
+@router.post("/uploads/direct")
+async def upload_avatar_direct(
+    handle: str = Form(...),
+    file: UploadFile = File(...),
+    user: ClerkUser = Depends(require_clerk_or_device),
+    db: AsyncSession = Depends(get_db),
+    storage: R2Storage = Depends(get_storage),
+):
+    """Server-proxied avatar upload fallback when browser-to-R2 presigned PUT is blocked by CORS."""
+    try:
+        clean_handle = _validate_handle(handle)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    await require_persona_owner(db, clean_handle, user)
+
+    data = await file.read(MAX_PHOTO_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=422, detail="Uploaded photo is empty.")
+    if len(data) > MAX_PHOTO_BYTES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Uploaded photo exceeds maximum size of {MAX_PHOTO_BYTES} bytes (10 MB).",
+        )
+
+    detected = _detect_image_mime(data[:16])
+    if detected is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Uploaded photo must be a valid JPEG, PNG, or WebP image.",
+        )
+    content_type, ext = detected
+    photo_key = f"avatars/{clean_handle}/uploads/{uuid.uuid4().hex}.{ext}"
+
+    try:
+        await asyncio.to_thread(
+            storage.put_bytes,
+            "private",
+            photo_key,
+            data,
+            content_type,
+        )
+    except RuntimeError as exc:
+        logger.warning("R2 put_bytes unavailable: %s", exc)
+        raise HTTPException(status_code=503, detail="Storage service unavailable") from exc
+    except ClientError as exc:
+        logger.exception("R2 put_bytes failed for key=%s", photo_key)
+        raise HTTPException(status_code=502, detail="Failed to upload photo to storage") from exc
+
+    return {
+        "photo_key": photo_key,
+        "bytes": len(data),
+        "content_type": content_type,
+    }
+
+
+@router.post("/uploads/bundle")
+async def create_bundle_upload(
+    req: AvatarBundleUploadRequest,
+    user: ClerkUser = Depends(require_clerk_or_device),
+    db: AsyncSession = Depends(get_db),
+    storage: R2Storage = Depends(get_storage),
+):
+    """Presign an ephemeral multi-view capture_bundle.zip PUT in parame-private."""
+    await require_persona_owner(db, req.handle, user)
+    bundle_key = f"avatars/{req.handle}/bundles/{uuid.uuid4().hex}.zip"
+    try:
+        upload_url = await asyncio.to_thread(
+            storage.presign_put,
+            "private",
+            bundle_key,
+            "application/zip",
+            PRESIGN_EXPIRES_SECONDS,
+        )
+    except RuntimeError as exc:
+        logger.warning("R2 presign_put unavailable: %s", exc)
+        raise HTTPException(status_code=503, detail="Storage service unavailable") from exc
+    except ClientError as exc:
+        logger.exception("R2 presign_put failed for bundle_key=%s", bundle_key)
+        raise HTTPException(status_code=502, detail="Failed to presign bundle upload URL") from exc
+
+    return {
+        "bundle_key": bundle_key,
+        "upload_url": upload_url,
+        "expires_s": PRESIGN_EXPIRES_SECONDS,
+        "max_bytes": MAX_BUNDLE_BYTES,
+        "ephemeral_ttl_hours": 24,
+    }
+
+
+@router.post("/upload-glb")
+async def upload_local_glb(
+    handle: str = Form(...),
+    file: UploadFile = File(...),
+    user: ClerkUser = Depends(require_clerk_or_device),
+    db: AsyncSession = Depends(get_db),
+    storage: R2Storage = Depends(get_storage),
+):
+    """Upload a self-hosted ARKit-52 GLB (from browser builder or ParaMe Capture APK)."""
+    try:
+        clean_handle = _validate_handle(handle)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    persona = await require_persona_owner(db, clean_handle, user)
+    data = await file.read(MAX_GLB_BYTES + 1)
+    if not data or len(data) < 20:
+        raise HTTPException(status_code=422, detail="Uploaded GLB is empty or truncated.")
+    if len(data) > MAX_GLB_BYTES:
+        raise HTTPException(status_code=422, detail="Uploaded GLB exceeds 25 MB limit.")
+    # glTF 2.0 binary magic header: 'glTF' (0x46546C67) little-endian + version 2
+    if data[:4] != b"glTF" or int.from_bytes(data[4:8], "little") != 2:
+        raise HTTPException(status_code=422, detail="Uploaded file is not a valid glTF 2.0 binary (.glb).")
+
+    glb_key = f"avatars/{clean_handle}/fallback/{uuid.uuid4().hex}.glb"
+    try:
+        await asyncio.to_thread(
+            storage.put_bytes,
+            "public",
+            glb_key,
+            data,
+            "model/gltf-binary",
+            "public, max-age=31536000, immutable",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Storage service unavailable") from exc
+    except ClientError as exc:
+        raise HTTPException(status_code=502, detail="Failed to upload GLB") from exc
+
+    public_url = _safe_public_url(storage, glb_key)
+    if public_url:
+        await db.execute(
+            text(
+                """
+                UPDATE personas
+                SET avatar_glb_url = :url, avatar_provider = 'parame_local'
+                WHERE id = :persona_id
+                """
+            ),
+            {"url": public_url, "persona_id": persona.id},
+        )
+        await db.commit()
+        public_cache.invalidate_where(
+            lambda k: isinstance(k, tuple) and len(k) >= 3 and k[0] == "avatar_public" and k[2] == clean_handle
+        )
+
+    return {
+        "glb_key": glb_key,
+        "avatar_glb_url": public_url,
+        "bytes": len(data),
+        "avatar_provider": "parame_local",
+    }
+
+
+@router.post("/scenes/upload")
+async def upload_scene_splat(
+    handle: str = Form(...),
+    file: UploadFile = File(...),
+    user: ClerkUser = Depends(require_clerk_or_device),
+    db: AsyncSession = Depends(get_db),
+    storage: R2Storage = Depends(get_storage),
+):
+    """Upload a scanned room backdrop (.sog or .spz) for TwinSceneConfig.splatUrl."""
+    try:
+        clean_handle = _validate_handle(handle)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    await require_persona_owner(db, clean_handle, user)
+    fname = (file.filename or "").lower()
+    ext = next((candidate for candidate in ALLOWED_SCENE_EXTENSIONS if fname.endswith(candidate)), None)
+    if ext is None:
+        raise HTTPException(status_code=422, detail="Scene splat must be a .sog or .spz file.")
+
+    data = await file.read(MAX_SCENE_SPLAT_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=422, detail="Uploaded scene splat is empty.")
+    if len(data) > MAX_SCENE_SPLAT_BYTES:
+        raise HTTPException(status_code=422, detail="Scene splat exceeds 25 MB limit.")
+
+    scene_key = f"scenes/{clean_handle}/{uuid.uuid4().hex}{ext}"
+    try:
+        await asyncio.to_thread(
+            storage.put_bytes,
+            "public",
+            scene_key,
+            data,
+            ALLOWED_SCENE_EXTENSIONS[ext],
+            "public, max-age=31536000, immutable",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Storage service unavailable") from exc
+    except ClientError as exc:
+        raise HTTPException(status_code=502, detail="Failed to upload scene splat") from exc
+
+    return {
+        "scene_key": scene_key,
+        "splat_url": _safe_public_url(storage, scene_key),
+        "bytes": len(data),
+        "format": ext.lstrip("."),
+    }
+
+
 @router.post("/build")
 async def trigger_avatar_build(
     req: AvatarBuildRequest,
-    user: ClerkUser = Depends(require_clerk_user),
+    user: ClerkUser = Depends(require_clerk_or_device),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
     manager: JobManager = Depends(get_job_manager),
 ):
     """Validate uploaded photo, check GPU budget, create versioned avatar row, and spawn build_face."""
+    if req.mode != "single_lam":
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                f"Cloud build mode '{req.mode}' is not yet enabled on Modal. "
+                "Use mode='single_lam' or upload a local GLB via /api/avatars/upload-glb."
+            ),
+        )
     persona = await require_persona_owner(db, req.handle, user)
 
     try:
@@ -296,6 +569,9 @@ async def trigger_avatar_build(
         "avatar_id": str(avatar_id),
         "handle": req.handle,
         "photo_key": req.photo_key,
+        "mode": req.mode,
+        "bundle_key": req.bundle_key,
+        "look_name": req.look_name,
         "version": next_version,
         "webhook_base_url": webhook_base_url,
     }
@@ -320,7 +596,7 @@ async def trigger_avatar_build(
 @router.post("/{avatar_id}/publish")
 async def publish_avatar(
     avatar_id: uuid.UUID,
-    user: ClerkUser = Depends(require_clerk_user),
+    user: ClerkUser = Depends(require_clerk_or_device),
     db: AsyncSession = Depends(get_db),
 ):
     """Publish (or roll back to) any ready avatar version owned by the caller."""
@@ -373,7 +649,7 @@ async def publish_avatar(
 @router.get("/{handle}/versions")
 async def list_avatar_versions(
     handle: str,
-    user: ClerkUser = Depends(require_clerk_user),
+    user: ClerkUser = Depends(require_clerk_or_device),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
 ):
@@ -400,6 +676,33 @@ async def list_avatar_versions(
     )
     rows = result.fetchall()
 
+    jobs_res = await db.execute(
+        text(
+            """
+            SELECT id, status, stage, progress, error, payload, created_at
+            FROM jobs
+            WHERE persona_id = :persona_id
+              AND type = 'build_face'
+            ORDER BY created_at DESC
+            LIMIT 50
+            """
+        ),
+        {"persona_id": persona.id},
+    )
+    latest_job_by_avatar: dict[str, Any] = {}
+    for jrow in jobs_res.fetchall():
+        raw_payload = getattr(jrow, "payload", None)
+        if isinstance(raw_payload, str):
+            try:
+                raw_payload = json.loads(raw_payload)
+            except ValueError:
+                raw_payload = {}
+        if not isinstance(raw_payload, dict):
+            continue
+        av_key = raw_payload.get("avatar_id")
+        if isinstance(av_key, str) and av_key and av_key not in latest_job_by_avatar:
+            latest_job_by_avatar[av_key] = jrow
+
     versions: list[dict[str, Any]] = []
     for row in rows:
         row_id = str(row.id)
@@ -407,6 +710,19 @@ async def list_avatar_versions(
         raw_metrics = getattr(row, "metrics", None)
         metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
         created_at = getattr(row, "created_at", None)
+        job = latest_job_by_avatar.get(row_id)
+        error_code: str | None = None
+        error_hint: str | None = None
+        job_id_str: str | None = None
+        job_stage: str | None = None
+        job_progress: float | None = None
+        if job is not None:
+            job_id_str = str(job.id)
+            job_stage = getattr(job, "stage", None)
+            raw_prog = getattr(job, "progress", None)
+            job_progress = float(raw_prog) if isinstance(raw_prog, (int, float)) else None
+            if row.status == "failed" or getattr(job, "status", None) == "failed":
+                error_code, error_hint = classify_safe_job_error(getattr(job, "error", None))
         versions.append(
             {
                 "id": row_id,
@@ -418,6 +734,11 @@ async def list_avatar_versions(
                 "iris_url": _safe_public_url(storage, row.iris_key) if is_ready else None,
                 "preview_url": _safe_public_url(storage, row.preview_key) if is_ready else None,
                 "metrics": metrics,
+                "job_id": job_id_str,
+                "job_stage": job_stage,
+                "job_progress": job_progress,
+                "error_code": error_code,
+                "error_hint": error_hint,
                 "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else None,
             }
         )

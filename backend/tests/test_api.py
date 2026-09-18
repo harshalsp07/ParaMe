@@ -26,11 +26,11 @@ async def test_root_endpoint():
         assert "ParaMe" in data["service"]
 
 @pytest.mark.anyio
-async def test_livekit_token_missing_persona():
+async def test_livekit_token_missing_config_fails_closed(monkeypatch):
+    monkeypatch.delenv("LIVEKIT_API_KEY", raising=False)
+    monkeypatch.delenv("LIVEKIT_API_SECRET", raising=False)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/api/livekit/token", json={"handle": "nonexistent"})
-        assert response.status_code == 200
-        data = response.json()
-        assert "token" in data
-        assert "room_name" in data
+        assert response.status_code == 503
+        assert "detail" in response.json()

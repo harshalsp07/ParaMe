@@ -73,9 +73,11 @@ def _build_fish_request(
     if not clean_ref_id:
         raise ValueError("ref_id must be non-empty")
 
+    gateway_url = os.environ.get("CLOUDFLARE_AI_GATEWAY_URL", "").strip().rstrip("/")
+    default_base = f"{gateway_url}/fish-audio" if gateway_url else DEFAULT_FISH_BASE_URL
     base_url = (
-        os.environ.get("FISH_AUDIO_BASE_URL", DEFAULT_FISH_BASE_URL).strip()
-        or DEFAULT_FISH_BASE_URL
+        os.environ.get("FISH_AUDIO_BASE_URL", default_base).strip()
+        or default_base
     ).rstrip("/")
     url = f"{base_url}/v1/tts"
     headers = {

@@ -52,6 +52,26 @@ _WARM_TRIGGER_TIMEOUT = httpx.Timeout(connect=1.5, read=2.5, write=1.5, pool=1.5
 _modal_clients: dict[tuple[str, int], httpx.AsyncClient] = {}
 
 
+def resolve_voice_ladder() -> list[str]:
+    """Return the session-locked Apache-2.0-first TTS provider ladder from env."""
+    ladder: list[str] = []
+    if fish_api.is_fish_api_enabled():
+        ladder.append("fish_api")
+    if os.environ.get("ELEVENLABS_API_KEY", "").strip():
+        ladder.append("elevenlabs")
+    if os.environ.get("MODAL_QWEN3TTS_URL", "").strip():
+        ladder.append("modal_qwen3tts")
+    t2_pref = os.environ.get("VOICE_T2_PROVIDER", "kokoro").strip().lower()
+    if t2_pref == "kokoro" and os.environ.get("MODAL_KOKORO_URL", "").strip():
+        ladder.append("kokoro")
+    elif os.environ.get("MODAL_PIPER_URL", "").strip():
+        ladder.append("modal_piper")
+    if os.environ.get("CARTESIA_API_KEY", "").strip():
+        ladder.append("cartesia")
+    ladder.append("edge")
+    return ladder
+
+
 def _get_modal_client(label: str, timeout: httpx.Timeout) -> httpx.AsyncClient:
     loop = asyncio.get_running_loop()
     key = (label, id(loop))
@@ -287,12 +307,16 @@ async def _default_synth_modal(
     clean_text: str,
     timeout: httpx.Timeout,
     tier_label: str,
+    *,
+    extra_payload: dict[str, Any] | None = None,
 ) -> tuple[bytes, str, list[dict[str, Any]] | None]:
     base_url = os.environ.get(env_var, "").strip().rstrip("/")
     if not base_url:
         raise TTSError(f"TTS tier {tier_label} is not configured")
 
-    payload = {"handle": handle, "version": version, "text": clean_text}
+    payload: dict[str, Any] = {"handle": handle, "version": version, "text": clean_text}
+    if extra_payload:
+        payload.update(extra_payload)
     client = _get_modal_client(f"modal:{tier_label}", timeout)
     try:
         resp = await client.post(
@@ -821,8 +845,17 @@ class TTSRouter:
             if tier == "t1":
                 if self._t1_synth_fn is not None:
                     return await self._t1_synth_fn(handle, version, clean_text)
+                t1_env = (
+                    "MODAL_QWEN3TTS_URL"
+                    if os.environ.get("VOICE_T1_PROVIDER", "").strip().lower() == "qwen3tts"
+                    or (
+                        not os.environ.get("MODAL_S1MINI_URL", "").strip()
+                        and os.environ.get("MODAL_QWEN3TTS_URL", "").strip()
+                    )
+                    else "MODAL_S1MINI_URL"
+                )
                 return await _default_synth_modal(
-                    "MODAL_S1MINI_URL",
+                    t1_env,
                     handle,
                     version,
                     clean_text,
@@ -833,13 +866,18 @@ class TTSRouter:
             if tier == "t2":
                 if self._t2_synth_fn is not None:
                     return await self._t2_synth_fn(handle, version, clean_text)
+                use_kokoro = (
+                    os.environ.get("VOICE_T2_PROVIDER", "").strip().lower() == "kokoro"
+                    and bool(os.environ.get("MODAL_KOKORO_URL", "").strip())
+                )
                 return await _default_synth_modal(
-                    "MODAL_PIPER_URL",
+                    "MODAL_KOKORO_URL" if use_kokoro else "MODAL_PIPER_URL",
                     handle,
                     version,
                     clean_text,
                     _MODAL_T2_TIMEOUT,
                     "t2",
+                    extra_payload={"format": "opus_json"} if use_kokoro else None,
                 )
 
             t3_res = await self.synth_t3(clean_text, voice=voice)

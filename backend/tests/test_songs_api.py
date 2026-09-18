@@ -287,6 +287,21 @@ class _FakeDB:
                     )
             return _FakeResult([])
 
+        # Owner songs list across all statuses
+        if "FROM songs s" in sql and "WHERE s.persona_id = :persona_id" in sql and "s.status = 'ready'" not in sql:
+            rows = [
+                SimpleNamespace(**{**row, "persona_handle": self._persona_handle_for(row["persona_id"])})
+                for row in sorted(
+                    (r for r in self.songs if r["persona_id"] == p["persona_id"]),
+                    key=lambda r: r["created_at"],
+                    reverse=True,
+                )
+            ][: p["limit"]]
+            return _FakeResult(rows)
+
+        if "FROM jobs" in sql and "type = 'sing'" in sql:
+            return _FakeResult([])
+
         # Atomic play increment
         if "UPDATE songs s SET plays = COALESCE(s.plays, 0) + 1" in sql:
             require_public = "COALESCE(p.is_public, true) IS TRUE" in sql
@@ -1195,5 +1210,89 @@ def test_main_mounts_songs_router():
     app.include_router(songs_router.router)
     paths = {route.path for route in app.routes}
     assert "/api/songs" in paths
+    assert "/api/songs/mine" in paths
     assert "/api/songs/{song_id}" in paths
     assert "/api/songs/{song_id}/play" in paths
+
+
+@pytest.mark.asyncio
+async def test_list_my_songs_returns_all_statuses_for_owner_only(monkeypatch: pytest.MonkeyPatch):
+    from services import auth as auth_svc
+    from services.auth import ClerkUser
+
+    persona = {
+        "id": uuid.uuid4(),
+        "clerk_user_id": "owner_1",
+        "handle": "harshalsp",
+        "display_name": "Harshal SP",
+        "bio": "",
+        "system_prompt": "",
+        "avatar_glb_url": None,
+        "avatar_provider": None,
+        "voice_provider": None,
+        "voice_config": {},
+        "traits": {},
+        "social_links": {},
+        "is_public": True,
+        "active_avatar_id": None,
+        "active_voice_version": 0,
+        "consent_verified_at": None,
+        "consent_embedding_key": None,
+    }
+    now = datetime.now(timezone.utc)
+    songs_rows = [
+        {
+            "id": uuid.uuid4(),
+            "persona_id": persona["id"],
+            "prompt": {"mood": "warm", "genre": "lo-fi", "topic": "rain"},
+            "title": "Queued Track",
+            "lyrics": "[Verse]\nhi",
+            "lyric_timings": [],
+            "mix_key": None,
+            "vocals_key": None,
+            "expressions_key": None,
+            "cover_key": None,
+            "duration_s": 35.0,
+            "provider": "modal_acestep",
+            "status": "composing",
+            "plays": 0,
+            "created_at": now,
+        },
+        {
+            "id": uuid.uuid4(),
+            "persona_id": persona["id"],
+            "prompt": {"mood": "hopeful", "genre": "indie pop", "topic": "stars"},
+            "title": "Ready Track",
+            "lyrics": "[Chorus]\nshine",
+            "lyric_timings": [{"line": "shine", "start_s": 0.0, "end_s": 2.0}],
+            "mix_key": "songs/harshalsp/r/mix.opus",
+            "vocals_key": None,
+            "expressions_key": None,
+            "cover_key": None,
+            "duration_s": 40.0,
+            "provider": "modal_acestep",
+            "status": "ready",
+            "plays": 3,
+            "created_at": now - timedelta(minutes=5),
+        },
+    ]
+    db = _FakeDB(personas=[persona], songs=songs_rows)
+    app = _build_test_app(db, storage=_FakeStorage(), manager=_FakeJobManager())
+
+    # Unauthenticated -> 401
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/api/songs/mine?handle=harshalsp")).status_code == 401
+
+    # Different user -> 403
+    app.dependency_overrides[auth_svc.require_clerk_user] = lambda: ClerkUser(sub="intruder_2")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/api/songs/mine?handle=harshalsp")).status_code == 403
+
+    # Owner -> 200 with all statuses
+    app.dependency_overrides[auth_svc.require_clerk_user] = lambda: ClerkUser(sub="owner_1")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get("/api/songs/mine?handle=harshalsp")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["count"] == 2
+    assert {s["status"] for s in body["songs"]} == {"composing", "ready"}

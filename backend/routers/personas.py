@@ -15,7 +15,7 @@ from services.ttl_cache import bind_cache_key, public_cache
 
 router = APIRouter(prefix="/api/personas", tags=["Personas"])
 
-DEFAULT_AVATAR_URL = "https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb"
+DEFAULT_AVATAR_URL = "/models/default-avatar.glb"
 PUBLIC_CACHE_CONTROL = "public, s-maxage=60, stale-while-revalidate=300"
 
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
@@ -37,6 +37,8 @@ _PRIVATE_VOICE_CONFIG_KEYS = {"sample_url"}
 def _validate_http_url(value: str | None) -> str | None:
     if value is None:
         return None
+    if value.startswith("/models/") and ".." not in value and "\\" not in value:
+        return value
     parts = urlsplit(value)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError("avatar_glb_url must be a valid http or https URL")
@@ -252,11 +254,30 @@ async def create_persona(
             values.append(f"CAST(:{field} AS jsonb)")
             params[field] = json.dumps(value)
 
-    insert_sql = text(
-        f"INSERT INTO personas ({', '.join(columns)}) "
-        f"VALUES ({', '.join(values)}) RETURNING id"
-    )
     try:
+        tenant_res = await db.execute(
+            text(
+                """
+                INSERT INTO tenants (owner_user_id)
+                VALUES (:owner_user_id)
+                ON CONFLICT (owner_user_id) DO UPDATE
+                SET owner_user_id = EXCLUDED.owner_user_id
+                RETURNING id
+                """
+            ),
+            {"owner_user_id": user.sub},
+        )
+        tenant_row = tenant_res.fetchone()
+        tenant_id = getattr(tenant_row, "id", None) if tenant_row is not None else None
+        if tenant_id is not None:
+            columns.append("tenant_id")
+            values.append(":tenant_id")
+            params["tenant_id"] = tenant_id
+
+        insert_sql = text(
+            f"INSERT INTO personas ({', '.join(columns)}) "
+            f"VALUES ({', '.join(values)}) RETURNING id"
+        )
         insert_res = await db.execute(insert_sql, params)
         new_row = insert_res.fetchone()
         await db.commit()
@@ -301,6 +322,9 @@ async def update_persona(
     updated = result.fetchone()
     await db.commit()
     public_cache.invalidate_where(
-        lambda k: isinstance(k, tuple) and len(k) >= 3 and k[0] in ("persona_public", "chat_persona", "avatar_public") and k[2] == clean_handle
+        lambda k: isinstance(k, tuple)
+        and len(k) >= 3
+        and k[0] in ("persona_public", "chat_persona", "avatar_public", "internal_persona", "tts_persona")
+        and k[2] == clean_handle
     )
     return {"status": "updated", "id": str(updated.id)}

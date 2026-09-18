@@ -1146,8 +1146,9 @@ async def test_streaming_generators_never_reuse_closed_request_db():
     ndjson_lines = [json.loads(line) for line in ndjson_raw.splitlines() if line.strip()]
     assert ndjson_lines[-1]["type"] == "done"
     assert internal_rag_closed_before_llm == [True]
-    assert len(internal_request_db.opened_sessions) == 1
-    assert internal_request_db.opened_sessions[0].closed is True
+    # 1 session for RAG, plus optional 2nd short-lived session for unanswered_questions flywheel persist.
+    assert len(internal_request_db.opened_sessions) in (1, 2)
+    assert all(s.closed for s in internal_request_db.opened_sessions)
 
 
 def test_voice_prompt_adaptive_groq_reasoning_and_fast_first_chunk():

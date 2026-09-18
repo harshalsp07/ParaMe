@@ -6,13 +6,16 @@ import json
 import os
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from livekit import api
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from services.redis_cache import shared_redis
+from services.turnstile import verify_turnstile_token
 
 router = APIRouter(prefix="/api/livekit", tags=["LiveKit WebRTC"])
 
@@ -25,6 +28,7 @@ class TokenRequest(BaseModel):
     room_name: str | None = None
     participant_name: str | None = None
     session_id: str | None = None
+    turnstile_token: str | None = None
 
 
 class TokenResponse(BaseModel):
@@ -66,10 +70,34 @@ def _resolve_livekit_config() -> tuple[str, str, str, str, str]:
 
 
 @router.post("/token", response_model=TokenResponse)
-async def generate_livekit_token(req: TokenRequest, db: AsyncSession = Depends(get_db)):
+async def generate_livekit_token(
+    req: TokenRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
     """Generate an ephemeral WebRTC token with explicit RoomConfiguration agent dispatch."""
     api_key, api_secret, livekit_url, mode, agent_name = _resolve_livekit_config()
     handle = req.handle.strip().lower()
+    client_ip = request.client.host if request.client else "unknown"
+
+    if not await verify_turnstile_token(req.turnstile_token, remote_ip=client_ip):
+        raise HTTPException(status_code=403, detail="Bot verification failed")
+
+    max_concurrent = int(os.environ.get("MAX_CONCURRENT_VOICE_CALLS", "5") or "5")
+    if max_concurrent > 0:
+        allowed = await shared_redis.incr_sliding_window(
+            f"voice_slots:{handle}",
+            limit=max_concurrent,
+            window_s=60,
+        )
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": "Voice lines are busy right now; switching to text chat.",
+                    "fallback_mode": "text_chat",
+                },
+            )
 
     result = await db.execute(
         text(
@@ -87,6 +115,8 @@ async def generate_livekit_token(req: TokenRequest, db: AsyncSession = Depends(g
         raise HTTPException(status_code=404, detail="Persona not found")
 
     persona_id = str(persona.id)
+    if await shared_redis.is_kill_switch_active(persona_id):
+        raise HTTPException(status_code=403, detail="PERSONA_FROZEN")
     room_name = (req.room_name or "").strip() or f"room_{handle}_{uuid.uuid4().hex[:8]}"
     session_id = (req.session_id or "").strip() or room_name
     participant_identity = (
