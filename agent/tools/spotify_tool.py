@@ -9,12 +9,7 @@ SPOTIFY_REFRESH_TOKEN = os.environ.get("SPOTIFY_REFRESH_TOKEN")
 async def get_current_playing_track() -> Optional[Dict[str, Any]]:
     """Fetches real-time currently playing track from Spotify to inject ambient context."""
     if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET and SPOTIFY_REFRESH_TOKEN):
-        return {
-            "is_playing": True,
-            "track_name": "Midnight City",
-            "artist_name": "M83",
-            "album_art": "https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=300"
-        }
+        return None
     
     try:
         # 1. Refresh Access Token

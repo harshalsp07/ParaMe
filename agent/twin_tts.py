@@ -38,8 +38,17 @@ VALID_TIERS = frozenset({"t1", "t2", "t3", "fish_api"})
 # harsh digital clipping crackle on hot MP3/Opus decoder peaks.
 SOFT_LIMIT_KNEE = 0.85
 SOFT_LIMIT_CEILING = 10.0 ** (-1.0 / 20.0)
-EDGE_FADE_MS = 2.0
+EDGE_FADE_MS = 3.0
 FRAME_YIELD_MASK = 3  # yield every 4 frames (~80 ms) so VAD/WebRTC pacing never starves
+# Fish Audio s2.1-pro-free in `balanced` mode stalls 400-600 ms after the very first chunk
+# while generating at ~3.2x real-time. Prebuffering 600 ms (or EOF) eliminates underrun crackle.
+DEFAULT_FISH_PREBUFFER_MS = 600
+DEFAULT_FISH_CHUNK_LENGTH = 200
+
+try:  # Vectorized numpy fast path avoids pure-Python sample loops on constrained VMs.
+    import numpy as _np
+except Exception:  # pragma: no cover - numpy is bundled in agent/.venv
+    _np = None
 
 _MOOD_STRIP_RE = re.compile(
     r"\[MOOD:\s*[^\]]*\]|<mood\b[^>]*/?>|</mood\s*>",
@@ -79,14 +88,31 @@ def soft_limit_s16_pcm(
     knee: float = SOFT_LIMIT_KNEE,
     ceiling: float = SOFT_LIMIT_CEILING,
 ) -> bytes:
-    """Apply soft-knee peak limiting to signed 16-bit little-endian PCM bytes."""
+    """Apply soft-knee peak limiting to signed 16-bit little-endian PCM bytes (numpy fast path)."""
     bytes_per_sample = 2 * num_channels
     usable_len = (len(pcm_bytes) // bytes_per_sample) * bytes_per_sample
     if usable_len <= 0:
         return b""
+    knee_i16 = int(knee * 32767.0)
+    if _np is not None:
+        arr = _np.frombuffer(pcm_bytes, dtype="<i2", count=usable_len // 2)
+        if arr.size == 0:
+            return b""
+        # Fast zero-copy exit when no peaks cross the limiter knee.
+        if int(_np.max(_np.abs(arr.astype(_np.int32)))) <= knee_i16:
+            return pcm_bytes[:usable_len]
+        x = arr.astype(_np.float32) / 32767.0
+        mag = _np.abs(x)
+        headroom = ceiling - knee
+        if headroom <= 0.0:
+            y = _np.where(mag > knee, _np.copysign(ceiling, x), x)
+        else:
+            compressed = knee + headroom * _np.tanh((mag - knee) / headroom)
+            y = _np.where(mag > knee, _np.copysign(_np.minimum(compressed, ceiling), x), x)
+        return _np.clip(_np.rint(y * 32767.0), -32767, 32767).astype("<i2").tobytes()
+
     samples = array.array("h")
     samples.frombytes(pcm_bytes[:usable_len])
-    knee_i16 = knee * 32767.0
     for i, raw in enumerate(samples):
         if abs(raw) > knee_i16:
             limited = soft_limit_sample(raw / 32767.0, knee=knee, ceiling=ceiling)
@@ -269,7 +295,10 @@ async def run_with_filler(
         nonlocal triggered
         await asyncio.sleep(delay_s)
         triggered = True
-        await play_filler(filler_name)
+        try:
+            await play_filler(filler_name)
+        except Exception:
+            logger.warning("Filler clip '%s' playback failed", filler_name, exc_info=True)
 
     filler_task = asyncio.create_task(_delayed_filler(), name=f"filler-{filler_name}")
     try:
@@ -317,7 +346,7 @@ class TwinTTS(tts.TTS):
         self._on_ttfb = on_ttfb
         self._fillers_dir = fillers_dir or FILLERS_DIR
         self._stream_enabled = (
-            os.environ.get("TTS_STREAM_ENABLED", "0").strip() == "1"
+            os.environ.get("TTS_STREAM_ENABLED", "1").strip() == "1"
             if stream_enabled is None
             else bool(stream_enabled)
         )
@@ -584,12 +613,19 @@ class TwinTTSChunkedStream(tts.ChunkedStream):
                         samples_per_channel=frame_samples,
                     )
                     frame_idx = 0
+                    pending = bytearray()
                     async for chunk in chunk_iter:
                         if not ttfb_recorded:
                             ttfb_recorded = True
                             if self._tts_adapter._on_ttfb is not None:
                                 self._tts_adapter._on_ttfb((time.perf_counter() - started) * 1000.0)
-                        limited = soft_limit_s16_pcm(chunk, num_channels=self._tts_adapter.num_channels)
+                        pending.extend(chunk)
+                        usable = len(pending) - (len(pending) % (2 * self._tts_adapter.num_channels))
+                        if usable <= 0:
+                            continue
+                        pcm_bytes = bytes(pending[:usable])
+                        del pending[:usable]
+                        limited = soft_limit_s16_pcm(pcm_bytes, num_channels=self._tts_adapter.num_channels)
                         for frame in byte_stream.push(limited):
                             output_emitter.push_frame(frame)
                             frame_idx += 1
@@ -714,6 +750,16 @@ class DirectFishTTS(tts.TTS):
             latency_mode if latency_mode is not None else os.environ.get("FISH_AUDIO_LATENCY_MODE", "balanced")
         ).strip().lower()
         self._latency_mode = raw_latency if raw_latency in ("normal", "balanced") else "balanced"
+        raw_prebuf = os.environ.get("FISH_PREBUFFER_MS", str(DEFAULT_FISH_PREBUFFER_MS)).strip()
+        try:
+            self._prebuffer_ms = max(0, min(1200, int(raw_prebuf)))
+        except ValueError:
+            self._prebuffer_ms = DEFAULT_FISH_PREBUFFER_MS
+        raw_chunk_len = os.environ.get("FISH_CHUNK_LENGTH", str(DEFAULT_FISH_CHUNK_LENGTH)).strip()
+        try:
+            self._chunk_length = max(100, min(300, int(raw_chunk_len)))
+        except ValueError:
+            self._chunk_length = DEFAULT_FISH_CHUNK_LENGTH
         self._client = client
         self._on_ttfb = on_ttfb
         self._fillers_dir = fillers_dir or FILLERS_DIR
@@ -790,6 +836,7 @@ class _DirectFishChunkedStream(tts.ChunkedStream):
             "format": "pcm",
             "sample_rate": self._tts_adapter.sample_rate,
             "latency": self._tts_adapter._latency_mode,
+            "chunk_length": self._tts_adapter._chunk_length,
         }
         if self._tts_adapter._reference_id:
             payload["reference_id"] = self._tts_adapter._reference_id
@@ -814,7 +861,50 @@ class _DirectFishChunkedStream(tts.ChunkedStream):
         )
         # Retain any odd trailing byte across network chunks so s16le samples stay aligned.
         pending = bytearray()
+        # Buffer initial audio cushion (default 600 ms) before pushing to WebRTC so
+        # mid-sentence Fish `balanced` generation bursts never cause underrun crackling.
+        prebuffer_bytes = int(
+            self._tts_adapter.sample_rate * 2 * self._tts_adapter.num_channels * (self._tts_adapter._prebuffer_ms / 1000.0)
+        )
+        prebuffer = bytearray()
+        started_emitting = False
+        fade_in_samples = max(1, int(self._tts_adapter.sample_rate * EDGE_FADE_MS / 1000.0))
+        fade_in_applied = False
         frame_idx = 0
+
+        def _apply_fade_in(pcm: bytes) -> bytes:
+            nonlocal fade_in_applied
+            if fade_in_applied or not pcm:
+                return pcm
+            fade_in_applied = True
+            total = len(pcm) // 2
+            n = min(fade_in_samples, total)
+            if n <= 1:
+                return pcm
+            if _np is not None:
+                arr = _np.frombuffer(pcm, dtype="<i2", count=total).copy()
+                ramp = 0.5 - 0.5 * _np.cos(_np.pi * _np.arange(n, dtype=_np.float32) / n)
+                arr[:n] = _np.rint(arr[:n].astype(_np.float32) * ramp).astype("<i2")
+                return arr.tobytes()
+            samples_arr = array.array("h")
+            samples_arr.frombytes(pcm[: total * 2])
+            for i in range(n):
+                gain = 0.5 - 0.5 * math.cos(math.pi * i / n)
+                samples_arr[i] = int(round(samples_arr[i] * gain))
+            return samples_arr.tobytes()
+
+        async def _emit_pcm(pcm: bytes) -> None:
+            nonlocal frame_idx
+            if not pcm:
+                return
+            limited = soft_limit_s16_pcm(pcm, num_channels=self._tts_adapter.num_channels)
+            limited = _apply_fade_in(limited)
+            for frame in byte_stream.push(limited):
+                output_emitter.push_frame(frame)
+                frame_idx += 1
+                if frame_idx & FRAME_YIELD_MASK == 0:
+                    await asyncio.sleep(0)
+
         try:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code != 200:
@@ -827,22 +917,34 @@ class _DirectFishChunkedStream(tts.ChunkedStream):
                 async for chunk in resp.aiter_bytes():
                     if not chunk:
                         continue
-                    if not ttfb_recorded:
-                        ttfb_recorded = True
-                        if self._tts_adapter._on_ttfb is not None:
-                            self._tts_adapter._on_ttfb((time.perf_counter() - started) * 1000.0)
                     pending.extend(chunk)
                     usable = len(pending) - (len(pending) % 2)
                     if usable <= 0:
                         continue
                     pcm_bytes = bytes(pending[:usable])
                     del pending[:usable]
-                    limited = soft_limit_s16_pcm(pcm_bytes, num_channels=self._tts_adapter.num_channels)
-                    for frame in byte_stream.push(limited):
-                        output_emitter.push_frame(frame)
-                        frame_idx += 1
-                        if frame_idx & FRAME_YIELD_MASK == 0:
-                            await asyncio.sleep(0)
+
+                    if not started_emitting:
+                        prebuffer.extend(pcm_bytes)
+                        if len(prebuffer) >= prebuffer_bytes:
+                            started_emitting = True
+                            if not ttfb_recorded:
+                                ttfb_recorded = True
+                                if self._tts_adapter._on_ttfb is not None:
+                                    self._tts_adapter._on_ttfb((time.perf_counter() - started) * 1000.0)
+                            await _emit_pcm(bytes(prebuffer))
+                            prebuffer.clear()
+                    else:
+                        await _emit_pcm(pcm_bytes)
+
+            if not started_emitting and prebuffer:
+                started_emitting = True
+                if not ttfb_recorded:
+                    ttfb_recorded = True
+                    if self._tts_adapter._on_ttfb is not None:
+                        self._tts_adapter._on_ttfb((time.perf_counter() - started) * 1000.0)
+                await _emit_pcm(bytes(prebuffer))
+                prebuffer.clear()
             for frame in byte_stream.flush():
                 output_emitter.push_frame(frame)
             output_emitter.flush()

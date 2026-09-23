@@ -501,7 +501,10 @@ async def test_twin_tools_execute_expected_contracts():
         assert set(tools.keys()) == {
             "recall_memory",
             "show_photo",
+            "show_card",
             "now_playing",
+            "set_scene",
+            "book_meeting",
             "sing",
             "request_human",
         }
@@ -733,35 +736,40 @@ async def test_sing_skips_announce_on_errors_cleans_track_and_caps_size(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_twin_llm_warns_once_when_tools_passed(caplog):
+async def test_twin_llm_forwards_tools_without_unsupported_warning(caplog):
     import logging
 
     from agent.twin_llm import TwinBrainLLM
 
+    seen: list[dict[str, Any]] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, content=b"")
+
+    def dummy_tool() -> str:
+        """Dummy tool."""
+        return "ok"
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         brain_llm = TwinBrainLLM(
             api_base_url="http://backend:8000",
             internal_secret="sec",
             persona_handle="harshal",
-            session_id="sess-warn",
+            session_id="sess-tools",
             client=client,
         )
         chat_ctx = llm.ChatContext()
+        chat_ctx.add_message(role="user", content="hello")
         with caplog.at_level(logging.WARNING, logger="agent.twin_llm"):
-            s1 = brain_llm.chat(chat_ctx=chat_ctx, tools=[object()])
+            s1 = brain_llm.chat(chat_ctx=chat_ctx, tools=[dummy_tool])
             async for _ in s1:
                 pass
             await s1.aclose()
-            s2 = brain_llm.chat(chat_ctx=chat_ctx, tools=[object()])
-            async for _ in s2:
-                pass
-            await s2.aclose()
 
     tool_warnings = [r for r in caplog.records if "does not yet forward tool calls" in r.message]
-    assert len(tool_warnings) == 1
+    assert len(tool_warnings) == 0
+    assert seen[0]["tools"][0]["name"] == "dummy_tool"
 
 
 
@@ -978,7 +986,10 @@ async def test_direct_fish_tts_streams_raw_24k_pcm_and_handles_odd_bytes():
     assert sum(f.samples_per_channel for f in frames) >= 960
     assert all(f.sample_rate == 24000 for f in frames)
     all_samples = struct.unpack(f"<{sum(f.samples_per_channel for f in frames)}h", b"".join(bytes(f.data) for f in frames))
-    assert all_samples[:960] == (10000,) * 960
+    # First 72 samples (3 ms @ 24 kHz) apply cosine fade-in to prevent DC start pops.
+    assert all_samples[0] == 0
+    assert all_samples[1] < all_samples[36] < all_samples[72]
+    assert all_samples[72:960] == (10000,) * (960 - 72)
     assert all(s == 0 for s in all_samples[960:])
     assert len(ttfb_seen) == 1 and ttfb_seen[0] >= 0.0
 
@@ -991,3 +1002,147 @@ def test_should_use_local_vad_skips_silero_for_deepgram(monkeypatch):
     assert _should_use_local_vad(False) is True
     monkeypatch.setenv("USE_LOCAL_VAD", "1")
     assert _should_use_local_vad(True) is True
+
+
+@pytest.mark.asyncio
+async def test_twin_tts_stream_pcm_handles_odd_byte_chunks():
+    from agent.twin_tts import TwinTTS
+
+    raw_pcm = struct.pack("<1920h", *([9000] * 1920))
+    # Split mid-sample across HTTP chunks so byte alignment must be preserved.
+    parts = [raw_pcm[:333], raw_pcm[333:1100], raw_pcm[1100:]]
+
+    class _OddPcmStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for p in parts:
+                yield p
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tts/stream":
+            return httpx.Response(
+                200,
+                headers={"content-type": "audio/pcm; rate=48000", "X-TTS-Tier": "t3"},
+                stream=_OddPcmStream(),
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = TwinTTS(
+            api_base_url="http://backend:8000",
+            persona_handle="harshal",
+            locked_tier="t3",
+            client=client,
+            stream_enabled=True,
+        )
+        stream = adapter.synthesize("Odd byte streaming test.")
+        frames = [ev.frame async for ev in stream]
+        await stream.aclose()
+
+    total_samples = sum(f.samples_per_channel for f in frames)
+    assert total_samples >= 1920
+    pcm_out = b"".join(bytes(f.data) for f in frames)
+    samples = struct.unpack(f"<{total_samples}h", pcm_out)
+    assert samples[:1920] == (9000,) * 1920
+
+
+@pytest.mark.asyncio
+async def test_run_with_filler_swallows_filler_playback_errors():
+    from agent.twin_tts import run_with_filler
+
+    async def slow_tool() -> str:
+        await asyncio.sleep(0.08)
+        return "tool-ok"
+
+    async def broken_filler(_name: str) -> None:
+        raise RuntimeError("missing clip")
+
+    res = await run_with_filler(
+        slow_tool(),
+        filler_name="hmm",
+        delay_s=0.01,
+        play_filler=broken_filler,
+    )
+    assert res == "tool-ok"
+
+
+@pytest.mark.asyncio
+async def test_sing_tool_forwards_internal_secret_header():
+    from agent.twin_tools import TwinToolContext, build_twin_tools
+
+    seen_headers: list[httpx.Headers] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/songs" and request.method == "POST":
+            seen_headers.append(request.headers)
+            return httpx.Response(402, json={"detail": "budget reached"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ctx = TwinToolContext(
+            api_base_url="http://backend:8000",
+            persona_handle="harshal",
+            persona_id=str(uuid.uuid4()),
+            session_id="sess-auth",
+            internal_secret="internal-song-sec",
+            http_client=client,
+        )
+        tools = {t.info.name: t for t in build_twin_tools(ctx)}
+        await tools["sing"](topic="rain", genre="lofi")
+
+    assert len(seen_headers) == 1
+    assert seen_headers[0].get("x-internal-secret") == "internal-song-sec"
+
+
+def test_build_stt_supports_flux_mode_in_main(monkeypatch):
+    import types
+
+    import agent.main as main_mod
+
+    captured: dict[str, Any] = {}
+
+    class _FakeSTTv2:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    class _FakeNova:
+        def __init__(self, **kwargs: Any) -> None:
+            raise AssertionError("Nova should not be called when STTv2 succeeds")
+
+    monkeypatch.setattr(main_mod, "deepgram", types.SimpleNamespace(STTv2=_FakeSTTv2, STT=_FakeNova))
+    monkeypatch.setenv("STT_PROVIDER", "deepgram")
+    monkeypatch.setenv("STT_MODE", "flux")
+    monkeypatch.setenv("STT_LANGUAGE", "multi")
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test")
+
+    stt = main_mod.build_stt({"handle": "harshal", "bio": "Harshal builds ParaMe."}, "Harshal")
+    assert getattr(stt, "_parame_provider") == "deepgram"
+    assert captured["model"] == "flux-general-multi"
+    assert captured["language_hint"] == ["en", "hi"]
+
+
+def test_caddyfiles_block_internal_and_metrics_and_flush_tts_stream():
+    for rel in ("infra/Caddyfile", "config/Caddyfile"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "path /internal/* /metrics" in text, rel
+        assert "not path /internal/jobs/*" in text, rel
+        assert "/api/tts/stream" in text, rel
+        assert "respond 404" in text, rel
+
+
+def test_root_compose_has_no_hardcoded_postgres_password():
+    for rel in ("docker-compose.yml", "docker-compose.prod.yml"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "postgres_password_123" not in text, rel
+
+
+def test_compose_scopes_forwarded_allow_ips_to_loopback_and_docker_bridge():
+    for rel in ("infra/docker-compose.yml", "docker-compose.yml"):
+        compose = yaml.safe_load((REPO_ROOT / rel).read_text(encoding="utf-8"))
+        backend_env = compose["services"]["backend"].get("environment", [])
+        val = (
+            next((item.split("=", 1)[1] for item in backend_env if item.startswith("FORWARDED_ALLOW_IPS=")), "")
+            if isinstance(backend_env, list)
+            else str(backend_env.get("FORWARDED_ALLOW_IPS", ""))
+        )
+        assert "127.0.0.1" in val and "172.16.0.0/12" in val, f"{rel}: {val}"
+        assert "*" not in val, f"{rel}: {val}"

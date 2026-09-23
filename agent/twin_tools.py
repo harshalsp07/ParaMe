@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import re
 import tempfile
 import threading
@@ -282,13 +283,46 @@ class TwinToolContext:
 
 
 def build_twin_tools(ctx: TwinToolContext) -> list[Any]:
-    """Create the 5 LiveKit @function_tool handlers bound to a TwinToolContext."""
+    """Create the 8 LiveKit @function_tool handlers bound to a TwinToolContext."""
 
     @function_tool(name="recall_memory")
     async def recall_memory(query: str) -> str:
-        """Recall relevant memories already surfaced during this conversation."""
+        """Recall relevant public memories from Memory OS v2 (with in-call cache fallback)."""
 
         async def _lookup() -> str:
+            remote_items: list[dict[str, Any]] = []
+            if ctx.internal_secret and _is_uuid(ctx.persona_id):
+                try:
+                    resp = await ctx._request(
+                        "POST",
+                        "/internal/memories/recall",
+                        headers={"X-Internal-Secret": ctx.internal_secret},
+                        json={
+                            "persona_id": ctx.persona_id,
+                            "query": query.strip(),
+                            "limit": 4,
+                        },
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        raw_items = data.get("memories") if isinstance(data, dict) else None
+                        if isinstance(raw_items, list):
+                            remote_items = [m for m in raw_items if isinstance(m, dict)]
+                            for m in remote_items:
+                                mem_id = str(m.get("id") or "").strip()
+                                if mem_id:
+                                    ctx.memory_cache[mem_id] = m
+                except Exception:
+                    logger.debug("Remote Memory OS recall failed; falling back to cache", exc_info=True)
+
+            if remote_items:
+                lines = [
+                    f"{m.get('id')}: {m.get('caption') or m.get('narrative_text') or 'memory'}"
+                    + (f" ({m['date']})" if m.get("date") else "")
+                    for m in remote_items[:3]
+                ]
+                return "Recalled memories: " + "; ".join(lines)
+
             query_tokens = set(_TOKEN_RE.findall(query.lower()))
             if not ctx.memory_cache:
                 return f"No recalled memories match '{query}' yet."
@@ -360,9 +394,11 @@ def build_twin_tools(ctx: TwinToolContext) -> list[Any]:
     @function_tool(name="sing")
     async def sing(topic: str, genre: str = "indie pop") -> str:
         """Generate an original song via POST /api/songs and stream mix.opus into the call."""
+        headers = {"X-Internal-Secret": ctx.internal_secret} if ctx.internal_secret else None
         resp = await ctx._request(
             "POST",
             "/api/songs",
+            headers=headers,
             json={
                 "persona_handle": ctx.persona_handle,
                 "mood": "warm",
@@ -449,4 +485,64 @@ def build_twin_tools(ctx: TwinToolContext) -> list[Any]:
         )
         return str(result)
 
-    return [recall_memory, show_photo, now_playing, sing, request_human]
+    @function_tool(name="show_card")
+    async def show_card(card_type: str, title: str, url: str = "", summary: str = "") -> str:
+        """Display a rich context card (photo, repo, code, booking, spotify, link) beside the avatar."""
+        card_id = f"card_{uuid.uuid4().hex[:10]}"
+        await publish_twin_state(
+            ctx.room,
+            {
+                "type": "show_card",
+                "card_id": card_id,
+                "card_type": card_type,
+                "payload": {"title": title, "url": url, "summary": summary},
+                "glance_deg": 12,
+            },
+        )
+        return f"Showing {card_type} card '{title}'."
+
+    @function_tool(name="set_scene")
+    async def set_scene(scene_id: str, transition_ms: int = 1200) -> str:
+        """Switch the visitor's dynamic studio scene (warm_atelier, monsoon_studio, golden_rooftop, live_local_mirror)."""
+        allowed = {"warm_atelier", "monsoon_studio", "golden_rooftop", "live_local_mirror"}
+        clean_id = scene_id.strip().lower()
+        if clean_id not in allowed:
+            return f"Unknown scene '{scene_id}'. Available: {', '.join(sorted(allowed))}."
+        await publish_twin_state(
+            ctx.room,
+            {
+                "type": "scene_switch",
+                "scene_id": clean_id,
+                "transition_ms": max(200, min(4000, int(transition_ms))),
+            },
+        )
+        return f"Switched scene to {clean_id}."
+
+    @function_tool(name="book_meeting")
+    async def book_meeting(topic: str = "Intro chat") -> str:
+        """Share the creator's booking link card so the visitor can schedule time."""
+        booking_url = os.environ.get("CALCOM_BOOKING_URL", "").strip()
+        if not booking_url:
+            return "No booking link is configured yet — ask the creator directly."
+        await publish_twin_state(
+            ctx.room,
+            {
+                "type": "show_card",
+                "card_id": f"book_{uuid.uuid4().hex[:8]}",
+                "card_type": "booking",
+                "payload": {"title": topic, "url": booking_url},
+                "glance_deg": 12,
+            },
+        )
+        return f"Shared booking link for '{topic}'."
+
+    return [
+        recall_memory,
+        show_photo,
+        show_card,
+        now_playing,
+        set_scene,
+        book_meeting,
+        sing,
+        request_human,
+    ]

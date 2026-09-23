@@ -37,6 +37,14 @@ try:  # Optional dependency: keep Groq fallback working when Deepgram isn't inst
 except Exception:  # pragma: no cover - exercised when plugin is absent
     deepgram = None
 
+from agent.acoustic_shield import (
+    SpeakerLockFilter,
+    build_room_input_options as _build_shield_room_input_options,
+    build_stt as _build_shield_stt,
+    build_turn_handling as _build_shield_turn_handling,
+    normalize_noise_mode,
+)
+from agent.tts_chunker import GenerationEpochTracker
 from agent.twin_llm import TwinBrainLLM
 from agent.twin_tools import TwinToolContext, build_twin_tools
 from agent.twin_tts import DEFAULT_EDGE_VOICE, DirectFishTTS, TwinTTS, is_direct_fish_enabled
@@ -58,7 +66,7 @@ DEFAULT_PERSONA_PROMPT = (
     "detailed question."
 )
 
-DEFAULT_STT_LANGUAGE = "en"
+DEFAULT_STT_LANGUAGE = "multi"
 _KEYTERM_RE = re.compile(r"\b[A-Z][A-Za-z0-9&.'-]{2,}\b")
 _STOPWORDS = frozenset(
     {
@@ -117,10 +125,18 @@ def _has_livekit_cloud_creds() -> bool:
     )
 
 
-def build_turn_handling(livekit_mode: str) -> dict[str, Any]:
-    """Use cloud-only TurnDetector v1 in LiveKit Cloud; VAD endpointing otherwise."""
+def build_turn_handling(livekit_mode: str, *, mode: str = "auto", is_streaming_stt: bool = False) -> dict[str, Any]:
+    """Use cloud-only TurnDetector v1 in LiveKit Cloud; preserve VAD fallback contract."""
+    has_creds = _has_livekit_cloud_creds()
+    if mode != "auto" or is_streaming_stt:
+        return _build_shield_turn_handling(
+            mode,
+            livekit_mode=livekit_mode,
+            is_streaming_stt=is_streaming_stt,
+            has_cloud_creds=has_creds,
+        )
     if livekit_mode.strip().lower() == "cloud":
-        if _has_livekit_cloud_creds():
+        if has_creds:
             return {
                 "turn_detection": inference.TurnDetector(
                     version="v1",
@@ -217,8 +233,20 @@ def build_stt(persona: dict[str, Any] | None, display_name: str) -> Any:
     provider = resolve_stt_provider(persona)
     language = _resolve_stt_language(persona)
     keyterms = extract_persona_keyterms(persona, display_name)
+    voice_cfg = (persona or {}).get("voice_config") if isinstance(persona, dict) and isinstance(persona.get("voice_config"), dict) else {}
+    stt_mode = str(voice_cfg.get("stt_mode") or os.environ.get("STT_MODE", "nova3")).strip().lower() or "nova3"
 
     if provider == "deepgram" and deepgram is not None:
+        if stt_mode == "flux" and hasattr(deepgram, "STTv2"):
+            try:
+                return _build_shield_stt(
+                    keyterms,
+                    stt_mode="flux",
+                    language=language,
+                    deepgram_mod=deepgram,
+                )
+            except Exception as exc:
+                logger.warning("Deepgram Flux STT init failed (%s); falling back to Nova-3.", type(exc).__name__)
         dg_kwargs: dict[str, Any] = {
             "model": "nova-3",
             "language": language,
@@ -459,9 +487,21 @@ async def entrypoint(ctx: JobContext) -> None:
         limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
     )
     client_closed = False
+    pending_tasks: set[asyncio.Task[Any]] = set()
 
     async def _close_http_client() -> None:
         nonlocal client_closed
+        if pending_tasks:
+            done_or_pending = list(pending_tasks)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*done_or_pending, return_exceptions=True),
+                    timeout=3.0,
+                )
+            except asyncio.TimeoutError:
+                for task in done_or_pending:
+                    if not task.done():
+                        task.cancel()
         if client_closed:
             return
         client_closed = True
@@ -534,15 +574,18 @@ async def entrypoint(ctx: JobContext) -> None:
         use_local_vad = _should_use_local_vad(is_streaming_stt)
         session_vad = (ctx.proc.userdata.get("vad") or silero.VAD.load(**_vad_kwargs())) if use_local_vad else None
 
-        cloud_turn_detector = _should_use_cloud_turn_detector()
-        if is_streaming_stt and not use_local_vad:
-            turn_kwargs: dict[str, Any] = {"turn_detection": "stt"}
-        elif cloud_turn_detector:
-            turn_kwargs = build_turn_handling(LIVEKIT_MODE)
-        else:
-            turn_kwargs = {"turn_detection": "vad"}
-        min_endpointing = 0.35 if is_streaming_stt else 0.45
-        turn_kwargs["min_endpointing_delay"] = min_endpointing
+        speaker_filter = SpeakerLockFilter(mode=os.environ.get("DEFAULT_NOISE_MODE", "auto"))
+        turn_handling = _build_shield_turn_handling(
+            speaker_filter.mode,
+            livekit_mode=LIVEKIT_MODE,
+            is_streaming_stt=is_streaming_stt and not use_local_vad,
+            has_cloud_creds=_has_livekit_cloud_creds(),
+        )
+        is_telephony = ctx.room.name.startswith("sip_") or ctx.room.name.startswith("tel_")
+        room_input_options = _build_shield_room_input_options(
+            is_telephony=is_telephony,
+            livekit_mode=LIVEKIT_MODE,
+        )
 
         session = AgentSession(
             vad=session_vad,
@@ -550,22 +593,37 @@ async def entrypoint(ctx: JobContext) -> None:
             llm=brain_llm,
             tts=twin_tts,
             preemptive_generation=True,
-            max_endpointing_delay=1.4,
-            allow_interruptions=True,
-            min_interruption_words=2 if is_streaming_stt else 0,
-            min_interruption_duration=0.45 if is_streaming_stt else 0.55,
-            false_interruption_timeout=1.0,
-            resume_false_interruption=True,
+            turn_handling=turn_handling,
             aec_warmup_duration=0.6,
-            **turn_kwargs,
         )
+
+        @ctx.room.on("data_received")
+        def _on_room_data_received(packet: Any) -> None:
+            topic = getattr(packet, "topic", None)
+            if topic and topic != "twin.state":
+                return
+            raw = getattr(packet, "data", b"")
+            try:
+                msg = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+            except Exception:
+                return
+            if not isinstance(msg, dict):
+                return
+            msg_type = msg.get("type")
+            if msg_type == "noise_mode_set":
+                next_mode = normalize_noise_mode(str(msg.get("mode") or "auto"))
+                speaker_filter.set_mode(next_mode)
+            elif msg_type == "ptt_gate":
+                speaker_filter.set_ptt_active(bool(msg.get("active")))
+
         logger.info(
-            "Voice session started handle=%s stt_provider=%s local_vad=%s tts_tier=%s turn_detector=%s",
+            "Voice session started handle=%s stt_provider=%s local_vad=%s tts_tier=%s turn_detector=%s noise_mode=%s",
             persona_handle,
             stt_provider,
             use_local_vad,
             twin_tts.locked_tier,
-            turn_kwargs.get("turn_detection"),
+            turn_handling.get("turn_detection"),
+            speaker_filter.mode,
         )
 
         async def _play_filler(filler_name: str) -> None:
@@ -595,9 +653,41 @@ async def entrypoint(ctx: JobContext) -> None:
             announce_fn=_announce,
         )
         tools = build_twin_tools(tool_ctx)
-        agent = Agent(instructions=instructions, tools=tools)
 
-        pending_tasks: set[asyncio.Task[Any]] = set()
+        class _ParaMeTwinAgent(Agent):
+            async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
+                text = (getattr(new_message, "text_content", None) or "").strip()
+                raw_conf = getattr(new_message, "transcript_confidence", None)
+                confidence = (
+                    float(raw_conf)
+                    if isinstance(raw_conf, (int, float))
+                    and not isinstance(raw_conf, bool)
+                    and 0.0 <= float(raw_conf) <= 1.0
+                    else 1.0
+                )
+                extra = getattr(new_message, "extra", None)
+                extra_dict = extra if isinstance(extra, dict) else {}
+                speaker_id = extra_dict.get("speaker_id")
+                raw_dur = extra_dict.get("duration_s")
+                duration_s = (
+                    float(raw_dur)
+                    if isinstance(raw_dur, (int, float))
+                    and not isinstance(raw_dur, bool)
+                    and float(raw_dur) >= 0.0
+                    else 1.0
+                )
+                if not speaker_filter.allow_utterance(
+                    text=text,
+                    speaker_id=str(speaker_id) if speaker_id else None,
+                    duration_s=duration_s,
+                    confidence=confidence,
+                ):
+                    logger.debug("Acoustic shield dropped utterance len=%d mode=%s", len(text), speaker_filter.mode)
+                    from livekit.agents import StopResponse
+
+                    raise StopResponse()
+
+        agent = _ParaMeTwinAgent(instructions=instructions, tools=tools)
 
         def _spawn(coro: Any) -> None:
             task = asyncio.create_task(coro)
@@ -613,6 +703,7 @@ async def entrypoint(ctx: JobContext) -> None:
             if not text:
                 return
             if item.role == "user":
+                epoch_tracker.start_turn()
                 _spawn(
                     log_turn(
                         BACKEND_API_URL,
@@ -627,6 +718,10 @@ async def entrypoint(ctx: JobContext) -> None:
                     )
                 )
             elif item.role == "assistant":
+                epoch_tracker.record_spoken(epoch_tracker.active_epoch, text)
+                if getattr(item, "interrupted", False) and epoch_tracker.active_epoch > 0:
+                    flush_evt, _interrupted = epoch_tracker.interrupt()
+                    _spawn(brain_llm.publish_state(flush_evt))
                 _spawn(
                     log_turn(
                         BACKEND_API_URL,
@@ -664,9 +759,42 @@ async def entrypoint(ctx: JobContext) -> None:
                     )
                 )
 
-        await session.start(agent=agent, room=ctx.room)
+        epoch_tracker = GenerationEpochTracker()
+
+        @session.on("agent_state_changed")
+        def _on_agent_state_changed(event: Any) -> None:
+            new_state = getattr(event, "new_state", None)
+            speaker_filter.set_agent_speaking(new_state == "speaking")
+
+        @session.on("agent_false_interruption")
+        def _on_agent_false_interruption(event: Any) -> None:
+            logger.debug("Ignored false interruption resumed=%s", getattr(event, "resumed", None))
+
+        await session.start(
+            agent=agent,
+            room=ctx.room,
+            room_input_options=room_input_options,
+        )
+        await brain_llm.publish_state(
+            {
+                "type": "provenance_badge",
+                "ai_generated": True,
+                "watermark_tier": (
+                    "audioseal"
+                    if getattr(twin_tts, "tier_confirmed", False)
+                    and twin_tts.locked_tier in ("t1", "qwen3tts", "kokoro")
+                    else "disclosure_only"
+                ),
+            }
+        )
+        epoch_tracker.start_turn()
+        greeting = (
+            f"Hey there! Just so you know, I'm {display_name}'s AI digital twin. "
+            "What would you like to talk about?"
+        )
+        epoch_tracker.record_spoken(epoch_tracker.active_epoch, greeting)
         await session.say(
-            f"Hey there! I'm {display_name}'s digital twin. What would you like to talk about?",
+            greeting,
             allow_interruptions=True,
             add_to_chat_ctx=True,
         )

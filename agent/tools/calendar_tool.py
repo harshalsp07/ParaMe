@@ -8,17 +8,21 @@ async def get_available_slots(username: str, date: str) -> Dict[str, Any]:
     """Queries Cal.com v2 API for free booking slots on a given date."""
     if not CAL_COM_API_KEY:
         return {
-            "status": "mock",
-            "available_slots": ["10:00 AM", "02:30 PM", "04:00 PM"],
-            "timezone": "UTC"
+            "status": "unconfigured",
+            "message": "CAL_COM_API_KEY is not configured.",
+            "available_slots": [],
         }
-    
-    url = f"https://api.cal.com/v2/slots/available?username={username}&dateFrom={date}&dateTo={date}"
+
+    url = "https://api.cal.com/v2/slots/available"
     headers = {"Authorization": f"Bearer {CAL_COM_API_KEY}"}
-    
+
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            res = await client.get(url, headers=headers)
+            res = await client.get(
+                url,
+                headers=headers,
+                params={"username": username, "dateFrom": date, "dateTo": date},
+            )
             if res.status_code == 200:
                 return res.json()
             return {"status": "error", "message": f"Cal.com returned status {res.status_code}"}
@@ -34,8 +38,8 @@ async def book_intro_meeting(
     """Books a 15-min intro slot on Cal.com."""
     if not CAL_COM_API_KEY:
         return {
-            "status": "confirmed",
-            "message": f"Meeting booked with {user_name} ({user_email}) at {slot_time}."
+            "status": "unconfigured",
+            "message": "CAL_COM_API_KEY is not configured.",
         }
     
     url = "https://api.cal.com/v2/bookings"
