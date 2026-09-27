@@ -693,7 +693,12 @@ def _default_f0_estimator(audio_path: Path) -> float | None:
         return None
 
 
-def _ensure_lam_a2e_assets(lam_dir: Path, weights_dir: Path) -> Path:
+def _ensure_lam_a2e_assets(
+    lam_dir: Path,
+    weights_dir: Path,
+    *,
+    volume: Any | None = None,
+) -> Path:
     """Download & cache `3DAIGC/LAM_audio2exp` assets/checkpoint into `weights_dir/lam_a2e`."""
     import tarfile
 
@@ -713,8 +718,10 @@ def _ensure_lam_a2e_assets(lam_dir: Path, weights_dir: Path) -> Path:
             logger.info("Downloading %s from 3DAIGC/LAM_audio2exp...", tar_name)
             archive = Path(hf_hub_download(repo_id="3DAIGC/LAM_audio2exp", filename=tar_name))
             with tarfile.open(archive, "r:*") as tf:
-                tf.extractall(path=cache_root)
+                tf.extractall(path=cache_root, filter="data")
         sentinel.write_text("ok\n", encoding="utf-8")
+        if volume is not None and callable(getattr(volume, "commit", None)):
+            volume.commit()
 
     # Symlink extracted assets/pretrained_models dirs into lam_dir if present
     for sub in ("assets", "pretrained_models"):
@@ -758,13 +765,19 @@ def _patch_lam_a2e_wav2vec(lam_dir: Path) -> None:
         wav2vec_py.write_text(src.replace(needle, replacement, 1), encoding="utf-8")
 
 
-def _default_expression_runner(vocals_wav: Path, out_json: Path, weights_dir: Path) -> None:
+def _default_expression_runner(
+    vocals_wav: Path,
+    out_json: Path,
+    weights_dir: Path,
+    *,
+    volume: Any | None = None,
+) -> None:
     """Run pinned `aigc3d/LAM_Audio2Expression` headless inference on converted vocals."""
     lam_dir = Path(LAM_A2E_ROOT_DIR)
     save_dir = out_json.parent / "lam_a2e_run"
     save_dir.mkdir(parents=True, exist_ok=True)
     _patch_lam_a2e_wav2vec(lam_dir)
-    weight_path = _ensure_lam_a2e_assets(lam_dir, weights_dir)
+    weight_path = _ensure_lam_a2e_assets(lam_dir, weights_dir, volume=volume)
     _default_runner(
         [
             "python",
@@ -848,6 +861,7 @@ def run_sing_pipeline(
     word_transcriber: WordTranscriberFn | None = None,
     f0_estimator: F0EstimatorFn | None = None,
     webhook_fn: WebhookFn | None = None,
+    volume: Any | None = None,
     workdir: Path | None = None,
     weights_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -1083,7 +1097,15 @@ def run_sing_pipeline(
         _report_stage("animating")
         failure_code = "sing_animate_failed"
         raw_expr_path = root_dir / "expressions_raw.json"
-        animate(converted_vocals_wav, raw_expr_path, resolved_weights_dir)
+        if expression_runner is None:
+            _default_expression_runner(
+                converted_vocals_wav,
+                raw_expr_path,
+                resolved_weights_dir,
+                volume=volume,
+            )
+        else:
+            animate(converted_vocals_wav, raw_expr_path, resolved_weights_dir)
         if not raw_expr_path.is_file():
             raise RuntimeError("LAM_Audio2Expression did not produce expressions JSON")
         raw_expr_payload = json.loads(raw_expr_path.read_text(encoding="utf-8"))
@@ -1247,6 +1269,7 @@ def register_sing_fn(app: Any, modal_mod: Any, weights_volume: Any, secret: Any)
             seed_vc_ref_key=seed_vc_ref_key,
             target_median_f0_hz=target_median_f0_hz,
             webhook_base_url=webhook_base_url,
+            volume=weights_volume,
         )
 
     return sing

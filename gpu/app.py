@@ -22,6 +22,12 @@ from gpu.build_face import (
 )
 from gpu.common import SECRETS_NAME, WEIGHTS_MOUNT_PATH, WEIGHTS_VOLUME_NAME
 from gpu.sing import SING_RESOURCE_CONFIG, run_sing_pipeline, sing_image
+from gpu.speak_kokoro import (
+    KOKORO_RESOURCE_CONFIG,
+    build_kokoro_image,
+    create_kokoro_app,
+    start_kokoro_service,
+)
 from gpu.speak_piper import (
     DEFAULT_CACHE_DIR as PIPER_DEFAULT_CACHE_DIR,
     PIPER_RESOURCE_CONFIG,
@@ -29,6 +35,12 @@ from gpu.speak_piper import (
     PiperService,
     build_piper_image,
     create_piper_app,
+)
+from gpu.speak_qwen3tts import (
+    QWEN3_TTS_RESOURCE_CONFIG,
+    build_qwen3tts_image,
+    create_qwen3tts_app,
+    start_qwen3tts_service,
 )
 from gpu.speak_s1mini import (
     S1MINI_RESOURCE_CONFIG,
@@ -63,30 +75,39 @@ if _modal is not None:
     parame_secrets = _modal.Secret.from_name(SECRETS_NAME)
 
     _fbx_wheel_url = os.environ.get("FBX_SDK_WHEEL_URL", "").strip()
-    if _fbx_wheel_url.startswith("https://"):
-        @app.function(
-            image=build_face_image(_modal, fbx_wheel_url=_fbx_wheel_url),
-            volumes={WEIGHTS_MOUNT_PATH: weights_volume},
-            secrets=[parame_secrets],
-            **BUILD_FACE_RESOURCE_CONFIG,
+    _build_face_image = (
+        build_face_image(_modal, fbx_wheel_url=_fbx_wheel_url)
+        if _fbx_wheel_url.startswith("https://")
+        else build_face_image(_modal, oss_mode=True)
+    )
+
+    @app.function(
+        image=_build_face_image,
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **BUILD_FACE_RESOURCE_CONFIG,
+    )
+    def build_face(
+        job_id: str,
+        handle: str,
+        photo_key: str,
+        version: int,
+        mode: str = "single_lam",
+        bundle_key: str | None = None,
+        look_name: str | None = None,
+        webhook_base_url: str | None = None,
+    ) -> dict[str, Any]:
+        del look_name
+        return run_build_face_pipeline(
+            job_id=job_id,
+            handle=handle,
+            photo_key=photo_key,
+            version=version,
+            mode=mode,
+            bundle_key=bundle_key,
+            webhook_base_url=webhook_base_url,
+            volume=weights_volume,
         )
-        def build_face(
-            job_id: str,
-            handle: str,
-            photo_key: str,
-            version: int,
-            webhook_base_url: str | None = None,
-        ) -> dict[str, Any]:
-            return run_build_face_pipeline(
-                job_id=job_id,
-                handle=handle,
-                photo_key=photo_key,
-                version=version,
-                webhook_base_url=webhook_base_url,
-                volume=weights_volume,
-            )
-    else:
-        build_face = None
 
     @app.cls(
         image=build_piper_image(_modal),
@@ -136,6 +157,36 @@ if _modal is not None:
         def api(self):
             return create_s1mini_app(self._service)
 
+    @app.cls(
+        image=build_kokoro_image(_modal),
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **KOKORO_RESOURCE_CONFIG,
+    )
+    class KokoroCPU:
+        @_modal.enter()
+        def start(self) -> None:
+            self._service = start_kokoro_service(weights_dir=Path(WEIGHTS_MOUNT_PATH))
+
+        @_modal.asgi_app()
+        def api(self):
+            return create_kokoro_app(self._service)
+
+    @app.cls(
+        image=build_qwen3tts_image(_modal),
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **QWEN3_TTS_RESOURCE_CONFIG,
+    )
+    class Qwen3TTSL4:
+        @_modal.enter()
+        def start(self) -> None:
+            self._service = start_qwen3tts_service(volume=weights_volume)
+
+        @_modal.asgi_app()
+        def api(self):
+            return create_qwen3tts_app(self._service)
+
     @app.function(
         image=sing_image(_modal),
         volumes={WEIGHTS_MOUNT_PATH: weights_volume},
@@ -165,6 +216,7 @@ if _modal is not None:
             seed_vc_ref_key=seed_vc_ref_key,
             target_median_f0_hz=target_median_f0_hz,
             webhook_base_url=webhook_base_url,
+            volume=weights_volume,
         )
 
     @app.function(
@@ -185,6 +237,8 @@ else:
     parame_secrets = None
     build_face = None
     PiperCPU = None
+    KokoroCPU = None
+    Qwen3TTSL4 = None
     S1MiniL4 = None
     sing = None
     train_voice = None

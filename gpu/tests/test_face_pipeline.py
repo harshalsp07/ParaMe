@@ -784,8 +784,8 @@ def test_app_registration_and_pinned_upstream_metadata(monkeypatch):
         register_build_face_fn,
     )
 
-    assert gpu_app.BUILD_FACE_CONFIG == {"gpu": "L4", "timeout": 600}
-    assert BUILD_FACE_RESOURCE_CONFIG == {"gpu": "L4", "timeout": 600}
+    assert gpu_app.BUILD_FACE_CONFIG == {"gpu": ["A10G", "L4"], "timeout": 600}
+    assert BUILD_FACE_RESOURCE_CONFIG == {"gpu": ["A10G", "L4"], "timeout": 600}
     assert LAM_REPO_URL == "https://github.com/aigc3d/LAM.git"
     assert HEX40_RE.match(LAM_COMMIT_SHA)
     assert LAM_LICENSE == "Apache-2.0"
@@ -819,6 +819,10 @@ def test_app_registration_and_pinned_upstream_metadata(monkeypatch):
         def apt_install(self, *_args: Any) -> _FakeImage:
             return self
 
+        def env(self, _vars: dict[str, str]) -> _FakeImage:
+            captured_commands.append(f"ENV:{sorted(_vars.items())}")
+            return self
+
         def run_commands(self, *args: str) -> _FakeImage:
             captured_commands.extend(args)
             return self
@@ -830,6 +834,10 @@ def test_app_registration_and_pinned_upstream_metadata(monkeypatch):
         class Image:
             @staticmethod
             def debian_slim(**_kwargs: Any) -> _FakeImage:
+                return _FakeImage()
+
+            @staticmethod
+            def from_registry(*_args: Any, **_kwargs: Any) -> _FakeImage:
                 return _FakeImage()
 
     class _FakeApp:
@@ -862,7 +870,7 @@ def test_app_registration_and_pinned_upstream_metadata(monkeypatch):
     monkeypatch.setenv("FBX_SDK_WHEEL_URL", "https://example.test/fbx-2020.3.4-cp310.whl")
     fn = register_build_face_fn(_FakeApp(), _FakeModal(), fake_vol, fake_sec)
     assert callable(fn)
-    assert captured_decorator["gpu"] == "L4"
+    assert captured_decorator["gpu"] == ["A10G", "L4"]
     assert captured_decorator["timeout"] == 600
     assert captured_decorator["volumes"] == {"/weights": fake_vol}
     assert captured_decorator["secrets"] == [fake_sec]
@@ -877,3 +885,60 @@ def test_app_registration_and_pinned_upstream_metadata(monkeypatch):
     assert "FaceBoxesV2/utils && sh make.sh" in joined_cmds
     assert "/opt/lam_oac_template" in joined_cmds
     assert "https://example.test/fbx-2020.3.4-cp310.whl" in joined_cmds
+
+
+def test_pure_blender_glb_fallback_and_granular_stages():
+    from gpu.build_face import (
+        PIPELINE_STAGES,
+        STAGE_PROGRESS,
+        build_lam_export_script,
+        build_pure_blender_glb_script,
+    )
+
+    blender_src = build_pure_blender_glb_script()
+    compile(blender_src, "_pure_blender_glb.py", "exec")
+    assert "import_scene.fbx" in blender_src
+    assert "export_scene.gltf" in blender_src
+    assert "export_morph=True" in blender_src
+    assert "vertex_order.json" in blender_src
+    assert "KDTree" in blender_src
+
+    lam_src = build_lam_export_script()
+    compile(lam_src, "_export_lam_oac.py", "exec")
+    assert "_pure_blender_glb.py" in lam_src
+    assert "except ImportError:" in lam_src
+    assert "PARAME_STAGE:loading_model" in lam_src
+    assert "PARAME_STAGE:tracking_face" in lam_src
+    assert "PARAME_STAGE:running_lam" in lam_src
+    assert "PARAME_STAGE:exporting_mesh" in lam_src
+
+    expected_order = (
+        "downloading_photo",
+        "validating_photo",
+        "loading_model",
+        "tracking_face",
+        "running_lam",
+        "exporting_mesh",
+        "optimizing_splats",
+        "rendering_preview",
+        "uploading",
+        "done",
+    )
+    assert PIPELINE_STAGES == expected_order
+    progress_vals = [STAGE_PROGRESS[stage] for stage in PIPELINE_STAGES]
+    assert progress_vals == sorted(progress_vals)
+    assert progress_vals[-1] == 1.0
+
+
+def test_build_face_rejects_unimplemented_wp5_modes():
+    from gpu.build_face import run_build_face_pipeline
+
+    for bad_mode in ("flashavatar_mv", "hravatar_relight", "da3_fast"):
+        with pytest.raises(ValueError, match="Unsupported build mode"):
+            run_build_face_pipeline(
+                job_id="job-mode",
+                handle="harshal",
+                photo_key="avatars/harshal/uploads/front.png",
+                version=1,
+                mode=bad_mode,
+            )

@@ -873,3 +873,56 @@ def test_app_registration_import_safety_and_pinned_shas():
     assert LAM_A2E_COMMIT_SHA in joined
     assert FASTER_WHISPER_COMMIT_SHA in joined
     assert "/opt/seed-vc-venv" in joined
+
+
+def test_ensure_lam_a2e_assets_extracts_with_data_filter_and_commits_volume(monkeypatch, tmp_path):
+    import io
+    import tarfile
+    import types
+
+    from gpu.sing import _ensure_lam_a2e_assets
+
+    extract_filters: list[str | None] = []
+    commits: list[str] = []
+    fake_volume = SimpleNamespace(commit=lambda: commits.append("committed"))
+
+    tar_paths: dict[str, Path] = {}
+    for tar_name in ("LAM_audio2exp_assets.tar", "LAM_audio2exp_streaming.tar"):
+        p = tmp_path / tar_name
+        with tarfile.open(p, "w") as tf:
+            member_name = (
+                "assets/readme.txt"
+                if tar_name == "LAM_audio2exp_assets.tar"
+                else "pretrained_models/lam_audio2exp_streaming.tar"
+            )
+            payload = b"ok"
+            info = tarfile.TarInfo(name=member_name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        tar_paths[tar_name] = p
+
+    fake_hf = types.SimpleNamespace(
+        hf_hub_download=lambda repo_id, filename: str(tar_paths[filename])
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    orig_extractall = tarfile.TarFile.extractall
+
+    def _spy_extractall(self, path=".", members=None, *, numeric_owner=False, filter=None):
+        extract_filters.append(filter)
+        return orig_extractall(self, path=path, members=members, numeric_owner=numeric_owner, filter=filter)
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", _spy_extractall)
+
+    lam_dir = tmp_path / "lam_dir"
+    lam_dir.mkdir()
+    weights_dir = tmp_path / "weights"
+
+    weight_path = _ensure_lam_a2e_assets(lam_dir, weights_dir, volume=fake_volume)
+    assert weight_path.is_file()
+    assert extract_filters == ["data", "data"]
+    assert commits == ["committed"]
+
+    # Second call sees sentinel and must not re-commit
+    _ensure_lam_a2e_assets(lam_dir, weights_dir, volume=fake_volume)
+    assert commits == ["committed"]

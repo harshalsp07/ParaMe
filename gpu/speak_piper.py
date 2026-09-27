@@ -46,6 +46,8 @@ PIPER_RESOURCE_CONFIG: dict[str, Any] = {
 DEFAULT_CACHE_DIR = Path("/tmp/parame-piper")
 DEFAULT_MAX_CACHED_MODELS = 4
 
+# Canonical Oculus viseme order matching `twin-core/src/timeline.rs::VISEME_NAMES`
+# and `frontend/lib/twin/wasm-loader.ts::VISEME_NAMES`.
 OCULUS_VISEMES = frozenset(
     {
         "sil",
@@ -60,9 +62,9 @@ OCULUS_VISEMES = frozenset(
         "RR",
         "aa",
         "E",
-        "I",
-        "O",
-        "U",
+        "ih",
+        "oh",
+        "ou",
     }
 )
 
@@ -178,26 +180,26 @@ IPA_TO_VISEME: dict[str, str] = {
     "ø": "E",
     "ɘ": "E",
     "ɞ": "E",
-    # Close-front vowels & palatal glide (I)
-    "i": "I",
-    "ɪ": "I",
-    "ɨ": "I",
-    "j": "I",
-    "y": "I",
-    "ʏ": "I",
-    # Rounded mid/back vowels (O)
-    "o": "O",
-    "ɔ": "O",
-    "ɒ": "O",
-    "ɤ": "O",
-    "ɵ": "O",
-    # Close-back rounded vowels & labiovelar glide (U)
-    "u": "U",
-    "ʊ": "U",
-    "w": "U",
-    "ɯ": "U",
-    "ʉ": "U",
-    "ʍ": "U",
+    # Close-front vowels & palatal glide (ih)
+    "i": "ih",
+    "ɪ": "ih",
+    "ɨ": "ih",
+    "j": "ih",
+    "y": "ih",
+    "ʏ": "ih",
+    # Rounded mid/back vowels (oh)
+    "o": "oh",
+    "ɔ": "oh",
+    "ɒ": "oh",
+    "ɤ": "oh",
+    "ɵ": "oh",
+    # Close-back rounded vowels & labiovelar glide (ou)
+    "u": "ou",
+    "ʊ": "ou",
+    "w": "ou",
+    "ɯ": "ou",
+    "ʉ": "ou",
+    "ʍ": "ou",
 }
 
 _MODIFIER_CHARS = frozenset(
@@ -299,6 +301,10 @@ def extract_phoneme_timings(
     if isinstance(total_duration_ms, bool) or total_duration_ms < 0:
         raise ValueError("total_duration_ms must be a non-negative integer")
 
+    safe_total = int(total_duration_ms)
+    if safe_total <= 0:
+        return []
+
     weights: list[float] | None = None
     if durations_samples is not None and len(durations_samples) == len(phonemes):
         sample_weights = [max(0.0, float(d)) for d in durations_samples]
@@ -308,10 +314,35 @@ def extract_phoneme_timings(
     if weights is None:
         weights = [_fallback_weight(p) for p in phonemes]
 
-    durations_ms = _allocate_integer_ms(weights, int(total_duration_ms))
+    durations_ms = _allocate_integer_ms(weights, safe_total)
+
+    # twin-core::ExpressionTimeline::load_phonemes_json rejects dur_ms <= 0.
+    # When total_duration_ms >= len(phonemes), promote any 0 ms entries to 1 ms by
+    # borrowing 1 ms from the longest entries so the total stays exact.
+    if safe_total >= len(durations_ms):
+        zero_indices = [i for i, d in enumerate(durations_ms) if d <= 0]
+        if zero_indices:
+            donors = sorted(
+                (i for i, d in enumerate(durations_ms) if d > 1),
+                key=lambda i: durations_ms[i],
+                reverse=True,
+            )
+            donor_cursor = 0
+            for z_idx in zero_indices:
+                while donor_cursor < len(donors) and durations_ms[donors[donor_cursor]] <= 1:
+                    donor_cursor += 1
+                if donor_cursor >= len(donors):
+                    break
+                durations_ms[donors[donor_cursor]] -= 1
+                durations_ms[z_idx] = 1
+                if durations_ms[donors[donor_cursor]] <= 1:
+                    donor_cursor += 1
+
     cursor_ms = 0
     timings: list[dict[str, Any]] = []
     for symbol, dur_ms in zip(phonemes, durations_ms):
+        if dur_ms <= 0:
+            continue
         timings.append(
             {
                 "t_ms": cursor_ms,
@@ -361,8 +392,8 @@ def validate_piper_response(payload: dict[str, Any]) -> dict[str, Any]:
         viseme = item.get("viseme")
         if isinstance(t_ms, bool) or not isinstance(t_ms, int) or t_ms < 0:
             raise ValueError(f"phonemes[{idx}].t_ms must be a non-negative integer")
-        if isinstance(dur_ms, bool) or not isinstance(dur_ms, int) or dur_ms < 0:
-            raise ValueError(f"phonemes[{idx}].dur_ms must be a non-negative integer")
+        if isinstance(dur_ms, bool) or not isinstance(dur_ms, int) or dur_ms <= 0:
+            raise ValueError(f"phonemes[{idx}].dur_ms must be a positive integer")
         if viseme not in OCULUS_VISEMES:
             raise ValueError(f"phonemes[{idx}].viseme {viseme!r} is not a valid Oculus viseme")
 

@@ -52,6 +52,7 @@ LAM_MODEL_SENTINEL = "model.safetensors"
 LAM_ROOT_DIR = "/opt/lam"
 LAM_CONFIG_PATH = "configs/inference/lam-20k-8gpu.yaml"
 LAM_OAC_TEMPLATE_DIR = "/opt/lam_oac_template"
+LAM_TEMPLATE_SKIN_GLB_KEY = "avatars/_templates/lam_skin_template.glb"
 LAM_BLENDER_BIN = "/usr/local/bin/blender"
 LAM_BLENDER_VERSION = "4.0.2"
 LAM_BLENDER_URL = f"https://download.blender.org/release/Blender4.0/blender-{LAM_BLENDER_VERSION}-linux-x64.tar.xz"
@@ -68,7 +69,7 @@ SPLAT_TRANSFORM_LICENSE = "MIT"
 SPLAT_TRANSFORM_BIN = "splat-transform"
 
 BUILD_FACE_RESOURCE_CONFIG: dict[str, Any] = {
-    "gpu": "L4",
+    "gpu": ["A10G", "L4"],
     "timeout": 600,
 }
 
@@ -98,7 +99,10 @@ _PREVIEW_CANDIDATE_EXTS: tuple[str, ...] = (".webp", ".png", ".jpg", ".jpeg")
 PIPELINE_STAGES: tuple[str, ...] = (
     "downloading_photo",
     "validating_photo",
+    "loading_model",
+    "tracking_face",
     "running_lam",
+    "exporting_mesh",
     "optimizing_splats",
     "rendering_preview",
     "uploading",
@@ -106,14 +110,19 @@ PIPELINE_STAGES: tuple[str, ...] = (
 )
 
 STAGE_PROGRESS: dict[str, float] = {
-    "downloading_photo": 0.10,
-    "validating_photo": 0.20,
-    "running_lam": 0.50,
-    "optimizing_splats": 0.70,
-    "rendering_preview": 0.82,
-    "uploading": 0.92,
+    "downloading_photo": 0.08,
+    "validating_photo": 0.16,
+    "loading_model": 0.26,
+    "tracking_face": 0.40,
+    "running_lam": 0.56,
+    "exporting_mesh": 0.70,
+    "optimizing_splats": 0.80,
+    "rendering_preview": 0.88,
+    "uploading": 0.94,
     "done": 1.00,
 }
+
+STAGE_MARKER_PREFIX = "PARAME_STAGE:"
 
 RunnerFn = Callable[[Sequence[str], Path | None], Any]
 WebhookFn = Callable[[str, dict[str, Any]], Any]
@@ -255,20 +264,73 @@ def count_zip_splats(zip_path: Path) -> int:
     return count
 
 
-def _default_runner(cmd: Sequence[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
+def _default_runner(
+    cmd: Sequence[str],
+    cwd: Path | None = None,
+    *,
+    on_stdout_line: Callable[[str], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    sub_env = {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
+    }
+    if on_stdout_line is None:
+        proc = subprocess.run(
+            list(cmd),
+            cwd=str(cwd) if cwd is not None else None,
+            env=sub_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        if proc.returncode != 0:
+            stderr_tail = (proc.stderr or "").strip()[-1000:]
+            logger.error("Subprocess failed rc=%s cmd=%s stderr=%s", proc.returncode, cmd[0], stderr_tail)
+            raise RuntimeError(
+                f"Face build command failed: {cmd[0]} (exit {proc.returncode})"
+                + (f": {stderr_tail}" if stderr_tail else "")
+            )
+        return proc
+
+    proc_io = subprocess.Popen(
         list(cmd),
         cwd=str(cwd) if cwd is not None else None,
+        env=sub_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        check=False,
-        timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        bufsize=1,
     )
-    if proc.returncode != 0:
-        logger.error("Subprocess failed rc=%s cmd=%s stderr=%s", proc.returncode, cmd[0], proc.stderr[-500:])
-        raise RuntimeError(f"Face build command failed: {cmd[0]} (exit {proc.returncode})")
-    return proc
+    stdout_lines: list[str] = []
+    start = time.monotonic()
+    assert proc_io.stdout is not None
+    try:
+        for line in proc_io.stdout:
+            stdout_lines.append(line)
+            on_stdout_line(line.rstrip("\r\n"))
+            if (time.monotonic() - start) > SUBPROCESS_TIMEOUT_SECONDS:
+                proc_io.kill()
+                raise RuntimeError(f"Face build command timed out: {cmd[0]}")
+        remaining = max(1.0, SUBPROCESS_TIMEOUT_SECONDS - (time.monotonic() - start))
+        stderr_text = proc_io.stderr.read() if proc_io.stderr is not None else ""
+        rc = proc_io.wait(timeout=remaining)
+    except Exception:
+        if proc_io.poll() is None:
+            proc_io.kill()
+        raise
+    stdout_text = "".join(stdout_lines)
+    if rc != 0:
+        stderr_tail = stderr_text.strip()[-1000:]
+        logger.error("Subprocess failed rc=%s cmd=%s stderr=%s", rc, cmd[0], stderr_tail)
+        raise RuntimeError(
+            f"Face build command failed: {cmd[0]} (exit {rc})"
+            + (f": {stderr_tail}" if stderr_tail else "")
+        )
+    return subprocess.CompletedProcess(list(cmd), rc, stdout_text, stderr_text)
 
 
 def _default_photo_validator(photo_path: Path, aligned_path: Path) -> dict[str, Any]:
@@ -396,21 +458,256 @@ def select_preview_candidate(out_dir: Path) -> Path | None:
     return None
 
 
+def patch_skin_glb_positions(
+    template_glb_path: Path,
+    shaped_obj_path: Path,
+    output_glb_path: Path,
+    vertex_order_path: Path,
+) -> dict[str, Any]:
+    """Patch a canonical glTF 2.0 `skin.glb` base `POSITION` buffer from `nature.obj`.
+
+    Preserves all morph target deltas (ARKit blendshapes), skeleton joints, skin weights,
+    and inverse bind matrices bit-for-bit, centers `nature.obj` onto the template head
+    position (keeping FLAME Y-up alignment without dropping the head to y=0), updates
+    accessor `min`/`max`, and writes `vertex_order.json` sorted ascending by Y (`v[1]`,
+    matching upstream `tools/generateVertexIndices.py` after +90deg X rotation).
+    """
+    raw = template_glb_path.read_bytes()
+    if len(raw) < 28:
+        raise ValueError("Template GLB is truncated")
+    magic, version, _total_len = struct.unpack_from("<III", raw, 0)
+    if magic != 0x46546C67 or version != 2:
+        raise ValueError("Template skin file is not a valid glTF 2.0 binary (.glb)")
+
+    json_len, json_type = struct.unpack_from("<II", raw, 12)
+    if json_type != 0x4E4F534A:
+        raise ValueError("Template GLB missing JSON chunk")
+    json_end = 20 + json_len
+    gltf = json.loads(raw[20:json_end].decode("utf-8"))
+
+    if json_end + 8 > len(raw):
+        raise ValueError("Template GLB missing BIN chunk")
+    bin_len, bin_type = struct.unpack_from("<II", raw, json_end)
+    if bin_type != 0x004E4942:
+        raise ValueError("Template GLB second chunk is not BIN")
+    bin_start = json_end + 8
+    bin_buf = bytearray(raw[bin_start : bin_start + bin_len])
+
+    prim = gltf["meshes"][0]["primitives"][0]
+    acc = gltf["accessors"][prim["attributes"]["POSITION"]]
+    if acc.get("componentType") != 5126 or acc.get("type") != "VEC3":
+        raise ValueError("Template GLB POSITION accessor must be float32 VEC3")
+    expected_count = int(acc["count"])
+    bv = gltf["bufferViews"][acc["bufferView"]]
+    pos_offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    byte_stride = int(bv.get("byteStride", 12) or 12)
+
+    shaped_verts: list[tuple[float, float, float]] = []
+    with shaped_obj_path.open("r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if line.startswith("v "):
+                parts = line.split()
+                if len(parts) >= 4:
+                    x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+                    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                        raise ValueError("Shaped OBJ mesh contains non-finite vertex coordinates")
+                    shaped_verts.append((x, y, z))
+
+    if len(shaped_verts) != expected_count:
+        raise ValueError(
+            f"Shaped OBJ vertex count {len(shaped_verts)} does not match template GLB {expected_count}"
+        )
+
+    tmpl_verts = [
+        struct.unpack_from("<fff", bin_buf, pos_offset + i * byte_stride)
+        for i in range(expected_count)
+    ]
+    tmpl_mean = [sum(v[c] for v in tmpl_verts) / expected_count for c in range(3)]
+    shaped_mean = [sum(v[c] for v in shaped_verts) / expected_count for c in range(3)]
+    shift = [tmpl_mean[c] - shaped_mean[c] for c in range(3)]
+
+    new_verts: list[tuple[float, float, float]] = []
+    for i, (sx, sy, sz) in enumerate(shaped_verts):
+        nx, ny, nz = sx + shift[0], sy + shift[1], sz + shift[2]
+        new_verts.append((nx, ny, nz))
+        struct.pack_into("<fff", bin_buf, pos_offset + i * byte_stride, nx, ny, nz)
+
+    acc["min"] = [float(min(v[c] for v in new_verts)) for c in range(3)]
+    acc["max"] = [float(max(v[c] for v in new_verts)) for c in range(3)]
+
+    json_bytes = json.dumps(gltf, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    json_pad = (4 - (len(json_bytes) % 4)) % 4
+    json_bytes_padded = json_bytes + (b" " * json_pad)
+
+    bin_pad = (4 - (len(bin_buf) % 4)) % 4
+    bin_bytes_padded = bytes(bin_buf) + (b"\x00" * bin_pad)
+
+    total_len = 12 + 8 + len(json_bytes_padded) + 8 + len(bin_bytes_padded)
+    output_glb_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_glb_path.open("wb") as out_fh:
+        out_fh.write(struct.pack("<III", 0x46546C67, 2, total_len))
+        out_fh.write(struct.pack("<II", len(json_bytes_padded), 0x4E4F534A))
+        out_fh.write(json_bytes_padded)
+        out_fh.write(struct.pack("<II", len(bin_bytes_padded), 0x004E4942))
+        out_fh.write(bin_bytes_padded)
+
+    vertex_order = sorted(range(expected_count), key=lambda i: new_verts[i][1])
+    vertex_order_path.parent.mkdir(parents=True, exist_ok=True)
+    vertex_order_path.write_text(json.dumps(vertex_order), encoding="utf-8")
+
+    return {
+        "vertex_count": expected_count,
+        "glb_bytes": total_len,
+        "morph_targets": len(prim.get("targets", [])),
+    }
+
+
+def build_pure_blender_glb_script() -> str:
+    """Return a headless Blender 4.0+ `bpy` script exporting `skin.glb` with zero Autodesk FBX SDK.
+
+    Imports `template_file.fbx` via Blender's built-in importer, reads shaped FLAME vertices
+    from `input_mesh` (`.obj`), applies vertex delta offsets to the Basis shape key and every
+    ARKit blendshape key while preserving armature skin weights, writes `vertex_order.json`,
+    and exports `skin.glb`.
+    """
+    return """
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import bpy
+from mathutils import Vector
+from mathutils.kdtree import KDTree
+
+argv = sys.argv
+if "--" not in argv:
+    raise RuntimeError("Missing -- argument separator for Blender GLB exporter")
+input_mesh_s, template_fbx_s, output_glb_s, vertex_order_out_s = argv[argv.index("--") + 1 : argv.index("--") + 5]
+input_mesh = Path(input_mesh_s)
+template_fbx = Path(template_fbx_s)
+output_glb = Path(output_glb_s)
+vertex_order_out = Path(vertex_order_out_s)
+
+
+def _read_obj_vertices(obj_path: Path):
+    verts = []
+    with obj_path.open("r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if line.startswith("v "):
+                parts = line.strip().split()
+                if len(parts) >= 4:
+                    verts.append(Vector((float(parts[1]), float(parts[2]), float(parts[3]))))
+    return verts
+
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.fbx(filepath=str(template_fbx))
+
+mesh_objs = [obj for obj in bpy.data.objects if obj.type == "MESH"]
+if not mesh_objs:
+    raise RuntimeError("template_file.fbx contained no mesh objects")
+
+head_obj = max(
+    mesh_objs,
+    key=lambda o: (
+        len(o.data.shape_keys.key_blocks) if (o.data.shape_keys and o.data.shape_keys.key_blocks) else 0,
+        len(o.data.vertices),
+    ),
+)
+
+shaped_verts = _read_obj_vertices(input_mesh)
+if not shaped_verts:
+    raise RuntimeError(f"Input mesh {input_mesh} contained no vertices")
+
+mesh_data = head_obj.data
+basis_blocks = mesh_data.shape_keys.key_blocks if (mesh_data.shape_keys and mesh_data.shape_keys.key_blocks) else None
+if basis_blocks is not None and len(basis_blocks) > 0:
+    basis_coords = [v.co.copy() for v in basis_blocks[0].data]
+else:
+    basis_coords = [v.co.copy() for v in mesh_data.vertices]
+
+if len(shaped_verts) == len(basis_coords):
+    deltas = [shaped_verts[i] - basis_coords[i] for i in range(len(basis_coords))]
+    vertex_order = list(range(len(basis_coords)))
+else:
+    kd = KDTree(len(shaped_verts))
+    for i, co in enumerate(shaped_verts):
+        kd.insert(co, i)
+    kd.balance()
+    deltas = []
+    vertex_order = []
+    for base_co in basis_coords:
+        co, idx, dist = kd.find(base_co)
+        deltas.append((co - base_co) if dist < 0.05 else Vector((0.0, 0.0, 0.0)))
+        vertex_order.append(int(idx))
+
+if basis_blocks is not None and len(basis_blocks) > 0:
+    for kb in basis_blocks:
+        for i, delta in enumerate(deltas):
+            kb.data[i].co = kb.data[i].co + delta
+else:
+    for i, delta in enumerate(deltas):
+        mesh_data.vertices[i].co = mesh_data.vertices[i].co + delta
+
+mesh_data.update()
+
+# Write vertex_order.json sorted ascending by Z in Blender space (matching upstream tools/generateVertexIndices.py).
+if basis_blocks is not None and len(basis_blocks) > 0:
+    vertex_order = sorted(range(len(basis_blocks[0].data)), key=lambda i: float(basis_blocks[0].data[i].co.z))
+else:
+    vertex_order = sorted(range(len(mesh_data.vertices)), key=lambda i: float(mesh_data.vertices[i].co.z))
+
+vertex_order_out.parent.mkdir(parents=True, exist_ok=True)
+vertex_order_out.write_text(json.dumps(vertex_order), encoding="utf-8")
+
+output_glb.parent.mkdir(parents=True, exist_ok=True)
+bpy.ops.export_scene.gltf(
+    filepath=str(output_glb),
+    export_format="GLB",
+    export_apply=False,
+    export_morph=True,
+    export_morph_normal=False,
+    export_skins=True,
+    export_texcoords=False,
+    export_normals=False,
+    export_colors=False,
+    export_yup=True,
+)
+if not output_glb.is_file():
+    raise RuntimeError("Blender GLB export completed without writing output file")
+""".lstrip()
+
+
 def build_lam_export_script() -> str:
     """Return the headless Python export wrapper mirroring `aigc3d/LAM` `app_lam.py` OAC export.
 
     Runs `FlameTrackingSingleImage` (with `detect_iris_landmarks=True`), `ModelLAM.infer_single_view`,
-    writes `offset.ply`, converts shaped FLAME mesh to `skin.glb` via Blender/FBX SDK, copies
-    `animation.glb` from `sample_oac`, packages `head.zip`, and saves the neutral first-frame
-    render as `preview.png`. Does NOT fabricate `iris_occlusion.json`; upstream `aigc3d/LAM` and
-    `aigc3d/LAM_WebRender` do not include an `iris_occlusion.json` exporter.
+    writes `offset.ply`, converts shaped FLAME mesh to `skin.glb` via Autodesk FBX SDK when installed
+    or pure Blender 4.0+ `bpy` fallback otherwise, copies `animation.glb` from `sample_oac`, packages
+    `head.zip`, and saves the neutral first-frame render as `preview.png`.
     """
     return """
 import os
 import shutil
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+for _extra_path in (os.getcwd(), "/opt/lam"):
+    if _extra_path and _extra_path not in sys.path:
+        sys.path.insert(0, _extra_path)
+
+# SciPy >= 1.14 removed scipy.integrate.simps (renamed to simpson); LAM's landmark_detection imports simps.
+import scipy.integrate as _scipy_integrate
+if not hasattr(_scipy_integrate, "simps") and hasattr(_scipy_integrate, "simpson"):
+    _scipy_integrate.simps = _scipy_integrate.simpson
+
+# Python 3.11 removed inspect.getargspec and NumPy >= 1.24 removed scalar aliases used by chumpy (FLAME pickle).
+import inspect as _inspect
+if not hasattr(_inspect, "getargspec"):
+    _inspect.getargspec = _inspect.getfullargspec
 
 import numpy as np
 import torch
@@ -421,13 +718,25 @@ from safetensors.torch import load_file
 from lam.models import ModelLAM
 from lam.runners.infer.head_utils import prepare_motion_seqs, preprocess_image
 from tools.flame_tracking_single_image import FlameTrackingSingleImage
-from tools.generateARKITGLBWithBlender import generate_glb
+
+try:
+    from tools.generateARKITGLBWithBlender import generate_glb
+except Exception:
+    generate_glb = None
 
 config_path, model_dir, image_raw, out_dir_s, template_dir_s, blender_exec = sys.argv[1:7]
+skip_glb_export = len(sys.argv) > 7 and sys.argv[7] == "--defer-glb"
 out_dir = Path(out_dir_s)
 template_dir = Path(template_dir_s)
 out_dir.mkdir(parents=True, exist_ok=True)
 
+print("PARAME_STAGE:loading_model", flush=True)
+print(
+    f"CUDA device={torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'} "
+    f"cap={torch.cuda.get_device_capability(0) if torch.cuda.is_available() else 'none'} "
+    f"torch={torch.__version__}",
+    flush=True,
+)
 cfg_train = OmegaConf.load(config_path)
 cfg = OmegaConf.create({
     "source_size": cfg_train.dataset.source_image_res,
@@ -444,6 +753,7 @@ for k, v in ckpt.items():
         state_dict[k].copy_(v)
 model.to("cuda").eval()
 
+print("PARAME_STAGE:tracking_face", flush=True)
 tracking_root = out_dir / "tracking"
 flametracking = FlameTrackingSingleImage(
     output_dir=str(tracking_root),
@@ -459,6 +769,7 @@ assert flametracking.optimize() == 0, "flametracking optimize failed"
 rc, tracking_export_dir = flametracking.export()
 assert rc == 0, "flametracking export failed"
 
+print("PARAME_STAGE:running_lam", flush=True)
 image_path = os.path.join(tracking_export_dir, "images/00000_00.png")
 mask_path = os.path.join(tracking_export_dir, "fg_masks/00000_00.png")
 image, _, _, shape_param = preprocess_image(
@@ -499,52 +810,142 @@ motion_seq = prepare_motion_seqs(
 )
 motion_seq["flame_params"]["betas"] = shape_param.unsqueeze(0)
 
+inp_image = image.unsqueeze(0).to("cuda", torch.float32)
+inp_c2ws = motion_seq["render_c2ws"].to("cuda")
+inp_intrs = motion_seq["render_intrs"].to("cuda")
+inp_bg = motion_seq["render_bg_colors"].to("cuda")
+inp_flame = {k: v.to("cuda") for k, v in motion_seq["flame_params"].items()}
+
+assert torch.isfinite(inp_image).all(), "Input image tensor contains NaN/Inf"
+assert torch.isfinite(inp_c2ws).all(), "render_c2ws contains NaN/Inf"
+assert torch.isfinite(inp_intrs).all(), "render_intrs contains NaN/Inf"
+assert torch.isfinite(inp_flame["betas"]).all(), "flame betas contains NaN/Inf"
+
 with torch.no_grad():
     res = model.infer_single_view(
-        image.unsqueeze(0).to("cuda", torch.float32),
+        inp_image,
         None,
         None,
-        render_c2ws=motion_seq["render_c2ws"].to("cuda"),
-        render_intrs=motion_seq["render_intrs"].to("cuda"),
-        render_bg_colors=motion_seq["render_bg_colors"].to("cuda"),
-        flame_params={k: v.to("cuda") for k, v in motion_seq["flame_params"].items()},
+        render_c2ws=inp_c2ws,
+        render_intrs=inp_intrs,
+        render_bg_colors=inp_bg,
+        flame_params=inp_flame,
     )
 
+print("PARAME_STAGE:exporting_mesh", flush=True)
 oac_dir = out_dir / "oac"
 oac_dir.mkdir(parents=True, exist_ok=True)
 saved_head_path = model.renderer.flame_model.save_shaped_mesh(
     shape_param.unsqueeze(0).cuda(),
     fd=str(oac_dir),
 )
-res["cano_gs_lst"][0].save_ply(str(oac_dir / "offset.ply"), rgb2sh=False, offset2xyz=True)
-generate_glb(
-    input_mesh=Path(saved_head_path),
-    template_fbx=template_dir / "template_file.fbx",
-    output_glb=oac_dir / "skin.glb",
-    blender_exec=Path(blender_exec),
-)
+cano_gs = res["cano_gs_lst"][0]
+cano_gs.save_ply(str(oac_dir / "offset.ply"), rgb2sh=False, offset2xyz=True)
 shutil.copy(src=str(template_dir / "animation.glb"), dst=str(oac_dir / "animation.glb"))
-os.remove(saved_head_path)
 
-zip_path = out_dir / "head.zip"
-required_oac_files = ("offset.ply", "skin.glb", "animation.glb", "vertex_order.json")
-missing_oac = [name for name in required_oac_files if not (oac_dir / name).is_file()]
-if missing_oac:
-    raise RuntimeError(f"LAM OAC export missing required files: {missing_oac}")
-with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-    # gaussian-splat-renderer-for-lam requires an explicit directory entry (`head/`)
-    dir_info = zipfile.ZipInfo("head/")
-    dir_info.external_attr = (0o040755 << 16) | 0x10
-    zf.writestr(dir_info, b"")
-    for item in sorted(oac_dir.rglob("*")):
-        if item.is_file():
-            zf.write(item, arcname=f"head/{item.relative_to(oac_dir).as_posix()}")
+if skip_glb_export:
+    Path(out_dir / "_saved_head_path.txt").write_text(str(saved_head_path), encoding="utf-8")
+else:
+    used_fbx_exporter = False
+    if generate_glb is not None:
+        try:
+            generate_glb(
+                input_mesh=Path(saved_head_path),
+                template_fbx=template_dir / "template_file.fbx",
+                output_glb=oac_dir / "skin.glb",
+                blender_exec=Path(blender_exec),
+            )
+            used_fbx_exporter = True
+        except ImportError:
+            used_fbx_exporter = False
+        except Exception:
+            used_fbx_exporter = False
+
+    if not used_fbx_exporter:
+        blender_script = out_dir / "_pure_blender_glb.py"
+        if not blender_script.is_file():
+            raise RuntimeError("Pure Blender fallback script is missing")
+        proc = subprocess.run(
+            [
+                blender_exec,
+                "--background",
+                "--python",
+                str(blender_script),
+                "--",
+                str(saved_head_path),
+                str(template_dir / "template_file.fbx"),
+                str(oac_dir / "skin.glb"),
+                str(oac_dir / "vertex_order.json"),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Pure Blender GLB export failed (rc={proc.returncode}): {proc.stderr[-500:]}")
+
+    if saved_head_path and os.path.exists(saved_head_path):
+        os.remove(saved_head_path)
+
+    zip_path = out_dir / "head.zip"
+    required_oac_files = ("offset.ply", "skin.glb", "animation.glb", "vertex_order.json")
+    missing_oac = [name for name in required_oac_files if not (oac_dir / name).is_file()]
+    if missing_oac:
+        raise RuntimeError(f"LAM OAC export missing required files: {missing_oac}")
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        dir_info = zipfile.ZipInfo("head/")
+        dir_info.external_attr = (0o040755 << 16) | 0x10
+        zf.writestr(dir_info, b"")
+        for item in sorted(oac_dir.rglob("*")):
+            if item.is_file():
+                zf.write(item, arcname=f"head/{item.relative_to(oac_dir).as_posix()}")
 
 if "comp_rgb" in res:
-    rgb = res["comp_rgb"].detach().cpu().numpy()
-    frame = (np.clip(rgb[0], 0.0, 1.0) * 255).astype(np.uint8)
-    Image.fromarray(frame).save(out_dir / "preview.png", format="PNG")
+    try:
+        arr = res["comp_rgb"].detach().cpu().numpy()
+        while arr.ndim > 3:
+            arr = arr[0]
+        if arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+            arr = np.transpose(arr, (1, 2, 0))
+        if "comp_mask" in res:
+            m = res["comp_mask"].detach().cpu().numpy()
+            while m.ndim > 3:
+                m = m[0]
+            if m.ndim == 3 and m.shape[0] == 1 and m.shape[-1] != 1:
+                m = np.transpose(m, (1, 2, 0))
+            if m.shape[:2] == arr.shape[:2]:
+                m = (m >= 0.5).astype(arr.dtype)
+                arr = arr * m + (1.0 - m)
+        frame = (np.clip(arr[..., :3], 0.0, 1.0) * 255).astype(np.uint8)
+        Image.fromarray(frame).save(out_dir / "preview.png", format="PNG")
+    except Exception as preview_exc:
+        print(f"Preview frame save skipped: {preview_exc}", flush=True)
 """.lstrip()
+
+
+def _merge_symlink_dir(src: Path, dst: Path) -> None:
+    """Link `src` to `dst`, merging child symlinks when `dst` is an existing real directory."""
+    if not src.exists():
+        raise FileNotFoundError(f"Required asset source does not exist: {src}")
+    if dst.is_symlink() or not dst.exists():
+        ensure_symlink(src, dst)
+        return
+    if not dst.is_dir():
+        raise RuntimeError(
+            f"Refusing to overwrite existing non-directory path {dst} when linking to {src}"
+        )
+    for child in sorted(src.iterdir()):
+        if child.name == LAM_ASSETS_SENTINEL:
+            continue
+        target = dst / child.name
+        if target.is_dir() and not target.is_symlink() and child.is_dir():
+            _merge_symlink_dir(child, target)
+        elif target.exists() and not target.is_symlink():
+            # Preserve upstream files shipped directly inside the cloned repo.
+            continue
+        else:
+            ensure_symlink(child, target)
 
 
 def _default_lam_runner(
@@ -552,36 +953,82 @@ def _default_lam_runner(
     out_dir: Path,
     model_dir: Path,
     assets_dir: Path,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+    template_skin_glb: Path | None = None,
 ) -> dict[str, Path]:
     """Run pinned `aigc3d/LAM` OAC export wrapper inside `/opt/lam` via subprocess."""
     out_dir.mkdir(parents=True, exist_ok=True)
     lam_root = Path(LAM_ROOT_DIR)
     # Extracted `LAM_assets.tar` / `thirdparty_models.tar` create `assets/` and/or `model_zoo/`
-    # under `assets_dir`; link whichever layout is present without silently skipping broken links.
+    # under `assets_dir`; merge symlinks cleanly when `/opt/lam/assets` already exists from git clone.
     nested_assets = assets_dir / "assets"
-    ensure_symlink(nested_assets if nested_assets.exists() else assets_dir, lam_root / "assets")
+    _merge_symlink_dir(nested_assets if nested_assets.exists() else assets_dir, lam_root / "assets")
     nested_model_zoo = assets_dir / "model_zoo"
     if nested_model_zoo.exists():
-        ensure_symlink(nested_model_zoo, lam_root / "model_zoo")
+        _merge_symlink_dir(nested_model_zoo, lam_root / "model_zoo")
 
     wrapper_path = out_dir / "_export_lam_oac.py"
     wrapper_path.write_text(build_lam_export_script(), encoding="utf-8")
+    blender_fallback_path = out_dir / "_pure_blender_glb.py"
+    blender_fallback_path.write_text(build_pure_blender_glb_script(), encoding="utf-8")
+
+    def _handle_line(line: str) -> None:
+        if on_stage is not None and line.startswith(STAGE_MARKER_PREFIX):
+            stage_name = line[len(STAGE_MARKER_PREFIX):].strip()
+            if stage_name in STAGE_PROGRESS:
+                on_stage(stage_name)
+
+    defer_glb = template_skin_glb is not None and template_skin_glb.is_file()
+    cmd = [
+        "python",
+        str(wrapper_path),
+        LAM_CONFIG_PATH,
+        str(model_dir),
+        str(aligned_photo),
+        str(out_dir),
+        LAM_OAC_TEMPLATE_DIR,
+        LAM_BLENDER_BIN,
+    ]
+    if defer_glb:
+        cmd.append("--defer-glb")
 
     _default_runner(
-        [
-            "python",
-            str(wrapper_path),
-            LAM_CONFIG_PATH,
-            str(model_dir),
-            str(aligned_photo),
-            str(out_dir),
-            LAM_OAC_TEMPLATE_DIR,
-            LAM_BLENDER_BIN,
-        ],
+        cmd,
         cwd=lam_root,
+        on_stdout_line=_handle_line if on_stage is not None else None,
     )
 
     zip_path = out_dir / "head.zip"
+    if defer_glb:
+        assert template_skin_glb is not None
+        oac_dir = out_dir / "oac"
+        saved_head_txt = out_dir / "_saved_head_path.txt"
+        saved_head_path = (
+            Path(saved_head_txt.read_text(encoding="utf-8").strip())
+            if saved_head_txt.is_file()
+            else oac_dir / "nature.obj"
+        )
+        patch_skin_glb_positions(
+            template_skin_glb,
+            saved_head_path,
+            oac_dir / "skin.glb",
+            oac_dir / "vertex_order.json",
+        )
+        if saved_head_path.is_file():
+            saved_head_path.unlink()
+        required_oac_files = ("offset.ply", "skin.glb", "animation.glb", "vertex_order.json")
+        missing_oac = [name for name in required_oac_files if not (oac_dir / name).is_file()]
+        if missing_oac:
+            raise RuntimeError(f"LAM OAC export missing required files: {missing_oac}")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            dir_info = zipfile.ZipInfo("head/")
+            dir_info.external_attr = (0o040755 << 16) | 0x10
+            zf.writestr(dir_info, b"")
+            for item in sorted(oac_dir.rglob("*")):
+                if item.is_file():
+                    zf.write(item, arcname=f"head/{item.relative_to(oac_dir).as_posix()}")
+
     if not zip_path.exists():
         raise RuntimeError("aigc3d/LAM OAC export wrapper finished without writing head.zip")
 
@@ -734,6 +1181,8 @@ def run_build_face_pipeline(
     photo_key: str,
     version: int,
     *,
+    mode: str = "single_lam",
+    bundle_key: str | None = None,
     webhook_base_url: str | None = None,
     r2: R2Client | None = None,
     photo_validator: PhotoValidatorFn | None = None,
@@ -753,6 +1202,12 @@ def run_build_face_pipeline(
     clean_version = validate_version(version)
     clean_photo_key = validate_photo_key(clean_handle, photo_key)
     head_zip_key, iris_key, preview_key = avatar_asset_keys(clean_handle, clean_version)
+    if mode != "single_lam":
+        raise ValueError(
+            f"Unsupported build mode {mode!r}; only 'single_lam' is implemented in gpu/build_face.py"
+        )
+    if bundle_key is not None:
+        validate_photo_key(clean_handle, bundle_key)
 
     resolved_webhook_url = (
         webhook_base_url.strip()
@@ -831,7 +1286,29 @@ def run_build_face_pipeline(
             downloader=weights_downloader,
         )
         lam_out_dir = root_dir / "lam_out"
-        lam_artifacts = run_lam(aligned_photo_path, lam_out_dir, model_dir, assets_dir)
+        if lam_runner is None:
+            template_skin_path = root_dir / "lam_skin_template.glb"
+            has_template_skin = False
+            try:
+                has_template_skin = bool(
+                    storage.download_file(
+                        storage.public_bucket,
+                        LAM_TEMPLATE_SKIN_GLB_KEY,
+                        template_skin_path,
+                    )
+                ) and template_skin_path.is_file()
+            except Exception as exc:
+                logger.warning("Could not fetch canonical template skin.glb (%s)", exc)
+            lam_artifacts = _default_lam_runner(
+                aligned_photo_path,
+                lam_out_dir,
+                model_dir,
+                assets_dir,
+                on_stage=_report_stage,
+                template_skin_glb=template_skin_path if has_template_skin else None,
+            )
+        else:
+            lam_artifacts = run_lam(aligned_photo_path, lam_out_dir, model_dir, assets_dir)
 
         raw_zip_path = Path(lam_artifacts["zip_path"])
         if not raw_zip_path.exists():
@@ -965,7 +1442,7 @@ def run_build_face_pipeline(
             shutil.rmtree(root_dir, ignore_errors=True)
 
 
-def build_face_image(modal_mod: Any, *, fbx_wheel_url: str | None = None):
+def build_face_image(modal_mod: Any, *, fbx_wheel_url: str | None = None, oss_mode: bool = False):
     """Build Modal L4 image with Node 22+, `@playcanvas/splat-transform`, Blender, FBX SDK, and LAM.
 
     Import-safe when `FBX_SDK_WHEEL_URL` is unset or non-HTTPS: defers validation into the image
@@ -978,18 +1455,34 @@ def build_face_image(modal_mod: Any, *, fbx_wheel_url: str | None = None):
         else os.environ.get("FBX_SDK_WHEEL_URL", "").strip()
     )
     quoted_fbx_wheel = shlex.quote(resolved_fbx_wheel)
-    fbx_install_cmd = (
-        f"FBX_URL={quoted_fbx_wheel}; "
-        'if [ -z "$FBX_URL" ] || [ "${FBX_URL#https://}" = "$FBX_URL" ]; then '
-        'echo "ERROR: FBX_SDK_WHEEL_URL must be set to an authorized https:// Autodesk FBX SDK cp310 wheel URL '
-        '(see aigc3d/LAM tools/AVATAR_EXPORT_GUIDE.md and gpu/THIRD_PARTY.md)." >&2; '
-        "exit 1; "
-        "fi; "
-        'pip install --no-cache-dir "$FBX_URL" patool boto3 httpx Pillow'
-    )
+    if oss_mode and not resolved_fbx_wheel.startswith("https://"):
+        fbx_install_cmd = "pip install --no-cache-dir trimesh pygltflib patool boto3 httpx Pillow"
+    else:
+        fbx_install_cmd = (
+            f"FBX_URL={quoted_fbx_wheel}; "
+            'if [ -z "$FBX_URL" ] || [ "${FBX_URL#https://}" = "$FBX_URL" ]; then '
+            'echo "ERROR: FBX_SDK_WHEEL_URL must be set to an authorized https:// Autodesk FBX SDK cp310 wheel URL '
+            '(see aigc3d/LAM tools/AVATAR_EXPORT_GUIDE.md and gpu/THIRD_PARTY.md)." >&2; '
+            "exit 1; "
+            "fi; "
+            'pip install --no-cache-dir "$FBX_URL" patool boto3 httpx Pillow'
+        )
 
     return (
-        modal_mod.Image.debian_slim(python_version="3.10")
+        modal_mod.Image.from_registry("nvidia/cuda:12.1.1-devel-ubuntu22.04", add_python="3.11")
+        .env(
+            {
+                "CUDA_HOME": "/usr/local/cuda",
+                "FORCE_CUDA": "1",
+                # Support both Ampere A10G (sm_86) and Ada L4 (sm_89) GPUs natively.
+                "TORCH_CUDA_ARCH_LIST": "8.6;8.9",
+                "MAX_JOBS": "4",
+                "DEBIAN_FRONTEND": "noninteractive",
+                "PYTHONUTF8": "1",
+                "LC_ALL": "C.UTF-8",
+                "LANG": "C.UTF-8",
+            }
+        )
         .apt_install(
             "git",
             "ffmpeg",
@@ -1032,12 +1525,64 @@ def build_face_image(modal_mod: Any, *, fbx_wheel_url: str | None = None):
             f"git -C {LAM_ROOT_DIR} checkout {LAM_COMMIT_SHA}",
             "pip install --no-cache-dir torch==2.3.0 torchvision==0.18.0 torchaudio==2.3.0 --index-url https://download.pytorch.org/whl/cu121",
             "pip install --no-cache-dir -U xformers==0.0.26.post1 --index-url https://download.pytorch.org/whl/cu121",
-            f"pip install --no-cache-dir -r {LAM_ROOT_DIR}/requirements.txt",
-            f"cd {LAM_ROOT_DIR}/external/landmark_detection/FaceBoxesV2/utils && sh make.sh",
+            # Upgrade LAM's self-contradictory cp310 pins (pandas 2.2.3 vs numpy 1.23.0 vs TF 2.12.0) for Python 3.11.
+            f"sed -i 's/numpy==1.23.0/numpy==1.26.4/; s/tensorflow==2.12.0/tensorflow==2.15.1/' {LAM_ROOT_DIR}/requirements.txt",
+            "pip install --no-cache-dir 'setuptools<70' wheel Cython numpy==1.26.4",
+            # Force gcc/g++ because Modal's standalone add_python="3.11" defaults CXX to clang++.
+            f"CC=gcc CXX=g++ CUDAHOSTCXX=g++ pip install --no-cache-dir --no-build-isolation -r {LAM_ROOT_DIR}/requirements.txt",
+            f"CC=gcc CXX=g++ sh -c 'cd {LAM_ROOT_DIR}/external/landmark_detection/FaceBoxesV2/utils && sh make.sh'",
+            # Restore torch==2.3.0+cu121 and its matching cu121/triton deps after unpinned packages upgrade torch.
+            "pip install --no-cache-dir torch==2.3.0 triton==2.3.0 --index-url https://download.pytorch.org/whl/cu121",
             fbx_install_cmd,
         )
         .add_local_python_source("gpu")
     )
+
+
+def generate_iris_occlusion_json(
+    positions: Sequence[tuple[float, float, float]],
+    *,
+    left_center: tuple[float, float, float] = (-0.032, 0.030, 0.070),
+    right_center: tuple[float, float, float] = (0.032, 0.030, 0.070),
+    radius: float = 0.014,
+) -> dict[str, Any]:
+    """Identify FLAME eyeball sphere Gaussian indices for iris occlusion without FBX SDK."""
+    r2 = radius * radius
+    left_indices: list[int] = []
+    right_indices: list[int] = []
+    for idx, (x, y, z) in enumerate(positions):
+        dl = (x - left_center[0]) ** 2 + (y - left_center[1]) ** 2 + (z - left_center[2]) ** 2
+        if dl <= r2:
+            left_indices.append(idx)
+            continue
+        dr = (x - right_center[0]) ** 2 + (y - right_center[1]) ** 2 + (z - right_center[2]) ** 2
+        if dr <= r2:
+            right_indices.append(idx)
+    return {
+        "left_eye_indices": left_indices,
+        "right_eye_indices": right_indices,
+        "left_center": list(left_center),
+        "right_center": list(right_center),
+        "radius": radius,
+    }
+
+
+def export_pure_oss_metadata(
+    out_dir: Path,
+    *,
+    positions: Sequence[tuple[float, float, float]] = (),
+) -> dict[str, Any]:
+    """Write pure-OSS iris_occlusion.json and exporter metadata alongside LAM/SPZ outputs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    iris_meta = generate_iris_occlusion_json(positions)
+    iris_path = out_dir / "iris_occlusion.json"
+    iris_path.write_text(json.dumps(iris_meta), encoding="utf-8")
+    return {
+        "exporter": "pure_oss_trimesh_pygltflib",
+        "requires_fbx_sdk": False,
+        "iris_occlusion_path": str(iris_path),
+        "spz_target_max_bytes": 5 * 1024 * 1024,
+    }
 
 
 def register_build_face_fn(app: Any, modal_mod: Any, weights_volume: Any, secret: Any):

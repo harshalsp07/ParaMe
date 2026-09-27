@@ -13,6 +13,7 @@ lazily so pure-Python orchestration tests run without Modal, PyTorch, or GPU acc
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -98,6 +99,7 @@ STAGE_PROGRESS: dict[str, float] = {
 RunnerFn = Callable[[Sequence[str], Path | None], Any]
 EmbedderFn = Callable[[Path], Sequence[float]]
 WebhookFn = Callable[[str, dict[str, Any]], Any]
+ConsentVerifyFn = Callable[[str, dict[str, Any], str | None], Any]
 BaseCheckpointDownloaderFn = Callable[[Path], bool]
 
 
@@ -298,6 +300,51 @@ def _default_base_checkpoint_downloader(dest_ckpt: Path) -> bool:
     return dest_ckpt.exists()
 
 
+def post_consent_verification(
+    url: str,
+    payload: dict[str, Any],
+    auth_token: str | None = None,
+    *,
+    internal_secret: str | None = None,
+    client: Any | None = None,
+    timeout_s: float = 15.0,
+) -> Any:
+    """POST verified ECAPA-TDNN consent score to ``/api/consent/verify``.
+
+    Matches ``backend/routers/consent.py:VerifyRequest`` and sends
+    ``X-Internal-Secret`` (plus ``Authorization: Bearer <token>`` required by
+    ``require_clerk_user``).
+    """
+    secret = (
+        internal_secret
+        if internal_secret is not None
+        else os.environ.get("INTERNAL_API_SECRET", "")
+    ).strip()
+    if not secret:
+        raise ValueError("INTERNAL_API_SECRET is not configured")
+    token = (auth_token or "").strip()
+    if not token:
+        raise ValueError("consent_auth_token is required by POST /api/consent/verify")
+
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "X-Internal-Secret": secret,
+        "Authorization": f"Bearer {token}",
+    }
+    if client is not None:
+        resp = client.post(url, content=body, headers=headers, timeout=timeout_s)
+        resp.raise_for_status()
+        return resp
+
+    import httpx
+
+    with httpx.Client(timeout=timeout_s) as http_client:
+        resp = http_client.post(url, content=body, headers=headers, timeout=timeout_s)
+        resp.raise_for_status()
+        return resp
+
+
 def _commit_volume_if_present(volume: Any | None) -> None:
     if volume is not None and callable(getattr(volume, "commit", None)):
         volume.commit()
@@ -395,6 +442,7 @@ def run_train_voice_pipeline(
     embedder: EmbedderFn | None = None,
     runner: RunnerFn | None = None,
     webhook_fn: WebhookFn | None = None,
+    consent_verify_fn: ConsentVerifyFn | None = None,
     base_checkpoint_downloader: BaseCheckpointDownloaderFn | None = None,
     volume: Any | None = None,
     workdir: Path | None = None,
@@ -409,7 +457,12 @@ def run_train_voice_pipeline(
     consent_take = payload.get("consent_take")
     speech_takes = _dedupe_takes(list(payload.get("speech_takes") or []))
     singing_takes = _dedupe_takes(list(payload.get("singing_takes") or []))
-    webhook_base_url = str(payload.get("webhook_base_url") or "").strip() or None
+    webhook_base_url = (
+        str(payload.get("webhook_base_url") or "").strip()
+        or os.environ.get("BACKEND_PUBLIC_URL", "").strip()
+        or os.environ.get("API_BASE_URL", "").strip()
+        or None
+    )
 
     if not isinstance(consent_take, dict):
         raise ValueError("consent_take is required")
@@ -484,6 +537,7 @@ def run_train_voice_pipeline(
                 raise FileNotFoundError(f"Missing speech take in R2: {speech_keys[idx]}")
             downloaded_speech[idx] = local_path
 
+        consent_audio_sha256 = hashlib.sha256(consent_path.read_bytes()).hexdigest()
         consent_emb = speaker_embedder(consent_path)
         sims = [
             cosine_similarity(consent_emb, speaker_embedder(downloaded_speech[idx]))
@@ -500,9 +554,56 @@ def run_train_voice_pipeline(
         storage.put_bytes(
             storage.private_bucket,
             consent_emb_key,
-            json.dumps({"model": ECAPA_MODEL_ID, "embedding": list(consent_emb), "mean_cosine": mean_cosine}).encode("utf-8"),
+            json.dumps(
+                {
+                    "model": ECAPA_MODEL_ID,
+                    "embedding": list(consent_emb),
+                    "mean_cosine": mean_cosine,
+                    "audio_sha256": consent_audio_sha256,
+                }
+            ).encode("utf-8"),
             content_type="application/json",
         )
+
+        # Best-effort EU AI Act Art. 50 consent_ledger submission when the caller supplied
+        # both a challenge nonce and owner bearer token (personas.consent_verified_at is also
+        # persisted atomically by the HMAC-signed /internal/jobs/{id}/complete webhook).
+        consent_ledger_recorded = False
+        consent_nonce = str(payload.get("consent_nonce") or "").strip().upper()
+        consent_auth_token = str(payload.get("consent_auth_token") or "").strip() or None
+        if consent_nonce and webhook_base_url:
+            verify_body = {
+                "persona_handle": handle,
+                "nonce": consent_nonce,
+                "audio_sha256": consent_audio_sha256,
+                "cosine_score": round(mean_cosine, 6),
+            }
+            verify_url = f"{webhook_base_url.rstrip('/')}/api/consent/verify"
+            if consent_verify_fn is not None:
+                try:
+                    consent_verify_fn(verify_url, verify_body, consent_auth_token)
+                    consent_ledger_recorded = True
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort /api/consent/verify failed for handle=%s: %s",
+                        handle,
+                        type(exc).__name__,
+                    )
+            elif consent_auth_token and os.environ.get("INTERNAL_API_SECRET", "").strip():
+                try:
+                    post_consent_verification(verify_url, verify_body, consent_auth_token)
+                    consent_ledger_recorded = True
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort /api/consent/verify failed for handle=%s: %s",
+                        handle,
+                        type(exc).__name__,
+                    )
+            else:
+                logger.info(
+                    "Skipping /api/consent/verify for handle=%s: consent_auth_token or INTERNAL_API_SECRET missing",
+                    handle,
+                )
 
         # 2. Reference selection (top 3 speech refs -> t1_ref, cleanest singing ref -> seed_vc_ref)
         _report_stage("picking_refs", {"consent_cosine": round(mean_cosine, 4)})
@@ -764,6 +865,9 @@ def run_train_voice_pipeline(
             "handle": handle,
             "version": version,
             "consent_cosine": round(mean_cosine, 4),
+            "consent_audio_sha256": consent_audio_sha256,
+            "consent_verified": True,
+            "consent_ledger_recorded": consent_ledger_recorded,
             "consent_embedding_key": consent_emb_key,
             "t1_ref_keys": t1_ref_keys,
             "seed_vc_ref_key": seed_vc_ref_key,

@@ -38,9 +38,9 @@ VALID_OCULUS_VISEMES = frozenset(
         "RR",
         "aa",
         "E",
-        "I",
-        "O",
-        "U",
+        "ih",
+        "oh",
+        "ou",
     }
 )
 
@@ -89,6 +89,16 @@ def _make_fake_r2(objects: dict[tuple[str, str], bytes] | None = None):
 def test_phoneme_to_viseme_maps_all_ipa_classes():
     from gpu.speak_piper import OCULUS_VISEMES, phoneme_to_viseme
 
+    # Cross-check directly against twin-core/src/timeline.rs::VISEME_NAMES
+    timeline_rs = (REPO_ROOT / "twin-core" / "src" / "timeline.rs").read_text(encoding="utf-8")
+    match = re.search(
+        r"pub const VISEME_NAMES: \[&str; VISEME_COUNT\] = \[(.*?)\];",
+        timeline_rs,
+        flags=re.DOTALL,
+    )
+    assert match is not None
+    twin_core_visemes = frozenset(re.findall(r'"([^"]+)"', match.group(1)))
+    assert OCULUS_VISEMES == twin_core_visemes
     assert OCULUS_VISEMES == VALID_OCULUS_VISEMES
 
     expected_samples = {
@@ -165,21 +175,21 @@ def test_phoneme_to_viseme_maps_all_ipa_classes():
         "ɜ": "E",
         "ɚ": "E",
         "ɝ": "E",
-        # Close-front vowels & palatal glide -> I
-        "i": "I",
-        "ɪ": "I",
-        "j": "I",
-        "y": "I",
-        "iː": "I",
-        # Rounded mid/back vowels -> O
-        "o": "O",
-        "ɔ": "O",
-        "ɒ": "O",
-        # Close-back rounded vowels & labiovelar glide -> U
-        "u": "U",
-        "ʊ": "U",
-        "w": "U",
-        "uː": "U",
+        # Close-front vowels & palatal glide -> ih
+        "i": "ih",
+        "ɪ": "ih",
+        "j": "ih",
+        "y": "ih",
+        "iː": "ih",
+        # Rounded mid/back vowels -> oh
+        "o": "oh",
+        "ɔ": "oh",
+        "ɒ": "oh",
+        # Close-back rounded vowels & labiovelar glide -> ou
+        "u": "ou",
+        "ʊ": "ou",
+        "w": "ou",
+        "uː": "ou",
     }
 
     for symbol, expected_viseme in expected_samples.items():
@@ -202,10 +212,33 @@ def test_piper_response_schema_valid():
     assert timings[0]["viseme"] == "kk"
     assert timings[1]["viseme"] == "E"
     assert timings[2]["viseme"] == "DD"
-    assert timings[3]["viseme"] == "O"
+    assert timings[3]["viseme"] == "oh"
     assert timings[4]["viseme"] == "sil"
-    assert all(t["t_ms"] >= 0 and t["dur_ms"] >= 0 for t in timings)
+    assert all(t["t_ms"] >= 0 and t["dur_ms"] >= 1 for t in timings)
     assert sum(t["dur_ms"] for t in timings) == 372
+
+    # Tiny durations must never emit dur_ms == 0 (twin-core rejects dur_ms <= 0).
+    promoted = extract_phoneme_timings(
+        ["p", "a", "t"],
+        [1, 1000, 1],
+        sample_rate=22050,
+        total_duration_ms=20,
+    )
+    assert len(promoted) == 3
+    assert all(t["dur_ms"] >= 1 for t in promoted)
+    assert sum(t["dur_ms"] for t in promoted) == 20
+
+    # When total_duration_ms < len(phonemes), drop 0 ms entries while keeping sum exact.
+    dropped = extract_phoneme_timings(
+        ["p", "a", "t", "s"],
+        [1, 1, 1, 1],
+        sample_rate=22050,
+        total_duration_ms=2,
+    )
+    assert len(dropped) == 2
+    assert all(t["dur_ms"] >= 1 for t in dropped)
+    assert sum(t["dur_ms"] for t in dropped) == 2
+    assert extract_phoneme_timings(["p", "a"], None, sample_rate=22050, total_duration_ms=0) == []
 
     # Fallback proportional timing when ONNX does not emit duration tensors
     fallback_timings = extract_phoneme_timings(
@@ -228,9 +261,11 @@ def test_piper_response_schema_valid():
     assert checked["media_type"] == "audio/ogg; codecs=opus"
     assert checked["duration_ms"] == 372
 
-    # Reject bad viseme, bad base64, missing key, bool duration
+    # Reject bad viseme, zero duration, bad base64, missing key, bool duration
     for bad in (
         {**valid_payload, "phonemes": [{"t_ms": 0, "dur_ms": 10, "viseme": "BOGUS"}]},
+        {**valid_payload, "phonemes": [{"t_ms": 0, "dur_ms": 10, "viseme": "I"}]},
+        {**valid_payload, "phonemes": [{"t_ms": 0, "dur_ms": 0, "viseme": "aa"}]},
         {**valid_payload, "audio_b64": "!!!not-base64!!!"},
         {**valid_payload, "duration_ms": True},
         {k: v for k, v in valid_payload.items() if k != "phonemes"},

@@ -102,3 +102,39 @@ commercial deployment.
 - **Model:** `small` (word timestamps enabled)
 - **License:** **MIT** (verified in upstream `LICENSE` at pinned SHA)
 - **Service module:** `gpu/sing.py` (lazily imported in `aligning` stage to align word timestamps back onto original lyrics lines).
+
+## 13. `QwenLM/Qwen3-TTS` (Zero-Shot Streaming Voice Cloning)
+
+- **Repository:** `https://github.com/QwenLM/Qwen3-TTS.git`
+- **Pinned commit SHA:** `022e286b98fbec7e1e916cb940cdf532cd9f488e` (resolved via `git ls-remote` on **2026-12-25**)
+- **Model:** `Qwen/Qwen3-TTS-12Hz-1.7B-Base` (configurable via `QWEN3_TTS_MODEL_ID`, cached on Modal Volume `parame-weights`)
+- **License:** **Apache-2.0**
+- **Service module:** `gpu/speak_qwen3tts.py` (`Qwen3TTSL4` Modal class: `gpu="L4"`, authenticated `/synth`, `/warm`, `/health` via `X-Internal-Secret`, 24 kHz Opus + residual-add AudioSeal).
+
+## 14. `hexgrad/Kokoro-82M` (CPU Fallback TTS)
+
+- **Repository:** `https://github.com/hexgrad/kokoro.git`
+- **Pinned commit SHA:** `dfb907a02bba8152ca444717ca5d78747ccb4bec` (resolved via `git ls-remote` on **2026-12-25**)
+- **Model:** `hexgrad/Kokoro-82M`
+- **License:** **Apache-2.0**
+- **Service module:** `gpu/speak_kokoro.py` (`KokoroCPU` Modal class: `cpu=2.0, memory=1536`, authenticated `/synth`, `/warm`, `/health` via `X-Internal-Secret`). Replaces GPL Piper in the default commercial ladder.
+
+## 15. `facebookresearch/audioseal` (`audioseal>=0.2.0`, Streaming Watermarking)
+
+- **Repository:** `https://github.com/facebookresearch/audioseal.git`
+- **Pinned commit SHA:** `704b86e554506736f9b0a77fe7613f6dfd785e5b` (resolved via `git ls-remote` on **2026-12-25**)
+- **Model:** `audioseal_wm_streaming` (`frame_size = 320` @ 16 kHz)
+- **License:** **MIT**
+- **Integration:** Residual-add watermarking at 24 kHz with EOS zero-pad + trim in `gpu/speak_qwen3tts.py` and optional marking in `gpu/speak_kokoro.py`.
+
+## 16. `nianticlabs/spz` (Gaussian Splat Compression)
+
+- **Repository:** `https://github.com/nianticlabs/spz.git`
+- **Pinned commit SHA:** `467602e5fb483717f1b83a7cc3b63a11d1f1b6ab` (resolved via `git ls-remote` on **2026-12-25**)
+- **License:** **MIT**
+- **Target:** `< 5 MiB` `.spz` alongside LAM `head.zip` in `gpu/build_face.py` (optional compression step; not yet invoked by default `run_build_face_pipeline`).
+
+## 17. Optional Adapters (`NVIDIA Audio2Face-3D v3.0`, `HeartMuLa`)
+
+- **`HeartMuLa`:** **Apache-2.0** pluggable alternative to `ACE-Step-1.5` via `MUSIC_PROVIDER=heartmula`.
+- **`Audio2Face-3D`:** Optional facial-animation adapter gated by license verification before enabling.
