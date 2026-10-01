@@ -1,4 +1,5 @@
 use serde::Deserialize;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 /// Number of Oculus visemes matching `@met4citizen/headaudio` and `TalkingHead`.
@@ -76,6 +77,17 @@ pub fn viseme_index(name: &str) -> Option<usize> {
     VISEME_NAMES.iter().position(|&candidate| candidate == name)
 }
 
+/// Resolves canonical Oculus viseme names plus legacy uppercase vowel aliases
+/// (`"I"`, `"O"`, `"U"`) emitted by older Piper backends.
+fn phoneme_viseme_index(name: &str) -> Option<usize> {
+    viseme_index(name).or_else(|| match name {
+        "I" => viseme_index("ih"),
+        "O" => viseme_index("oh"),
+        "U" => viseme_index("ou"),
+        _ => None,
+    })
+}
+
 /// Returns the canonical Apple index of an ARKit blendshape name.
 pub fn arkit_index(name: &str) -> Option<usize> {
     ARKIT_NAMES.binary_search(&name).ok()
@@ -147,7 +159,7 @@ fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
 }
 
 /// Deterministic timeline mixer for Piper phoneme alignments and LAM ARKit-52 frames.
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 #[derive(Debug, Default)]
 pub struct ExpressionTimeline {
     phonemes: Vec<PhonemeEvent>,
@@ -173,7 +185,7 @@ impl ExpressionTimeline {
             if !raw.dur_ms.is_finite() || raw.dur_ms <= 0.0 {
                 return Err(format!("phoneme[{idx}] has invalid dur_ms: {}", raw.dur_ms));
             }
-            let viseme = viseme_index(&raw.viseme)
+            let viseme = phoneme_viseme_index(&raw.viseme)
                 .ok_or_else(|| format!("phoneme[{idx}] has unknown viseme: {}", raw.viseme))?;
             parsed.push(PhonemeEvent {
                 t_ms: raw.t_ms,
@@ -245,18 +257,20 @@ impl ExpressionTimeline {
     }
 }
 
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl ExpressionTimeline {
-    #[wasm_bindgen(constructor)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     pub fn new() -> ExpressionTimeline {
         ExpressionTimeline::default()
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub fn load_phonemes_json(&mut self, json: &str) -> Result<(), JsValue> {
         self.load_phonemes_json_str(json)
             .map_err(|err| JsValue::from_str(&err))
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub fn load_arkit_frames_json(&mut self, json: &str) -> Result<(), JsValue> {
         self.load_arkit_frames_json_str(json)
             .map_err(|err| JsValue::from_str(&err))

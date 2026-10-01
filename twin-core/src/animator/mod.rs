@@ -3,6 +3,7 @@ mod springs;
 
 use std::f32::consts::PI;
 
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 use crate::timeline::{ARKIT_COUNT, VISEME_COUNT};
@@ -34,7 +35,7 @@ const SPRING_OMEGA_HEAD: f32 = 8.0;
 const SPRING_OMEGA_EYE: f32 = 28.0;
 
 /// Behavioral mode governing head posture, blink biasing, prosody, and jaw scaling.
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -46,7 +47,7 @@ pub enum Mode {
 }
 
 /// Deterministic, allocation-free layered 60 Hz ARKit-52 facial animator.
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct Animator {
     shapes: ShapeMap,
     rng: SeededRng,
@@ -62,15 +63,30 @@ pub struct Animator {
     override_weights: [f32; ARKIT_COUNT],
     override_blend: f32,
     prosody_energy: f32,
+    visitor_rms: f32,
+    visitor_pitch_slope: f32,
+    glance_override_rad: f32,
+    jaw_history: [f32; 3],
+    prev_jaw: f32,
 
     prev_ms: Option<f64>,
     elapsed_s: f32,
 
-    // Blink state machine
+    // Blink state machine (with subtle 10 ms eyelid lag asymmetry)
     blink_active: bool,
     blink_phase_s: f32,
     time_since_blink_s: f32,
     next_blink_interval_s: f32,
+
+    // 70/30 mutual eye-contact cadence
+    gaze_avert_active: bool,
+    gaze_avert_yaw: f32,
+    gaze_avert_pitch: f32,
+    next_gaze_shift_s: f32,
+
+    // 550 ms smile decay envelope
+    smile_l_hold: f32,
+    smile_r_hold: f32,
 
     // Micro-saccade state
     saccade_yaw: f32,
@@ -93,10 +109,10 @@ pub struct Animator {
     eye_r_pitch: Spring1D,
 }
 
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl Animator {
     /// Creates a new deterministic animator initialized from `seed`.
-    #[wasm_bindgen(constructor)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     pub fn new(seed: u32) -> Animator {
         let mut rng = SeededRng::new(seed);
         let next_blink_interval_s = rng.range_f32(2.6, 5.4);
@@ -116,12 +132,23 @@ impl Animator {
             override_weights: [0.0; ARKIT_COUNT],
             override_blend: 0.0,
             prosody_energy: 0.0,
+            visitor_rms: 0.0,
+            visitor_pitch_slope: 0.0,
+            glance_override_rad: 0.0,
+            jaw_history: [0.0; 3],
+            prev_jaw: 0.0,
             prev_ms: None,
             elapsed_s: 0.0,
             blink_active: false,
             blink_phase_s: 0.0,
             time_since_blink_s: 0.0,
             next_blink_interval_s,
+            gaze_avert_active: false,
+            gaze_avert_yaw: 0.0,
+            gaze_avert_pitch: 0.0,
+            next_gaze_shift_s: rng.range_f32(2.4, 4.8),
+            smile_l_hold: 0.0,
+            smile_r_hold: 0.0,
             saccade_yaw: 0.0,
             saccade_pitch: 0.0,
             next_saccade_s,
@@ -203,6 +230,18 @@ impl Animator {
         self.prosody_energy = clamp_unit(energy);
     }
 
+    /// Pushes visitor audio features for subtle listening nods and rising-pitch curiosity tilts.
+    pub fn push_visitor_audio_features(&mut self, rms: f32, pitch_slope: f32) {
+        self.visitor_rms = clamp_unit(rms);
+        self.visitor_pitch_slope = clamp_range(pitch_slope, -1.0, 1.0);
+    }
+
+    /// Applies an additive eye/head glance angle (degrees) when displaying a side card.
+    pub fn set_glance_override_deg(&mut self, deg: f32) {
+        let clamped_deg = clamp_range(deg, -35.0, 35.0);
+        self.glance_override_rad = clamped_deg * (PI / 180.0);
+    }
+
     /// Advances the animator to `now_ms` and writes 60 floats into `out_60`:
     /// - `[0..52]`: Apple ARKit blendshapes (canonical alphabetical order), clamped to `[0.0, 1.0]`
     /// - `[52..56]`: normalized head quaternion `(x, y, z, w)`
@@ -219,7 +258,7 @@ impl Animator {
         let speech_energy = self.compute_speech_energy();
 
         // 1. Stochastic blink envelope (active in reduced motion & over ARKit overrides).
-        let blink_val = self.step_blink(dt_s, speech_energy);
+        let (blink_l, blink_r) = self.step_blink_pair(dt_s, speech_energy);
 
         // 2. Eye gaze + micro-saccades + Thinking gaze-aside.
         let (eye_l_yaw, eye_l_pitch, eye_r_yaw, eye_r_pitch) = self.step_eyes(dt_s);
@@ -238,6 +277,9 @@ impl Animator {
             target[self.shapes.brow_inner_up] += self.prosody_energy * 0.24;
             target[self.shapes.brow_outer_up_l] += self.prosody_energy * 0.18;
             target[self.shapes.brow_outer_up_r] += self.prosody_energy * 0.18;
+        }
+        if !self.reduced_motion && self.mode == Mode::Thinking {
+            target[self.shapes.brow_inner_up] += 0.22;
         }
 
         accumulate_eye_look(
@@ -259,6 +301,16 @@ impl Animator {
         for v in &mut target {
             *v = clamp_unit(*v);
         }
+
+        // 4b. 550 ms organic smile decay on the procedural layer (neural overrides stay authoritative).
+        const SMILE_DECAY_TAU_S: f32 = 0.55;
+        let sl = self.shapes.mouth_smile_l;
+        let sr = self.shapes.mouth_smile_r;
+        let decay = (-dt_s / SMILE_DECAY_TAU_S).exp();
+        self.smile_l_hold = (self.smile_l_hold * decay).max(target[sl]);
+        self.smile_r_hold = (self.smile_r_hold * decay).max(target[sr]);
+        target[sl] = clamp_unit(self.smile_l_hold);
+        target[sr] = clamp_unit(self.smile_r_hold);
 
         // 5. Blend neural ARKit override over procedural layers.
         let blend = self.override_blend;
@@ -282,11 +334,21 @@ impl Animator {
             out_60[ch] = clamp_unit(smoothed);
         }
 
-        // 7. Apply blink layer on top of override & spring output so eyes always close cleanly.
+        // 7. Apply 3-frame smoothing + velocity clamp on jawOpen and keep blink layer on top.
+        let jaw_idx = self.shapes.jaw_open;
+        self.jaw_history[0] = self.jaw_history[1];
+        self.jaw_history[1] = self.jaw_history[2];
+        self.jaw_history[2] = out_60[jaw_idx];
+        let sg_jaw = (-0.15 * self.jaw_history[0] + 0.50 * self.jaw_history[1] + 0.65 * self.jaw_history[2]).clamp(0.0, 1.0);
+        let max_delta = (dt_s.max(0.016)) * 6.0;
+        let clamped_jaw = clamp_range(sg_jaw, self.prev_jaw - max_delta, self.prev_jaw + max_delta);
+        self.prev_jaw = clamped_jaw;
+        out_60[jaw_idx] = clamp_unit(clamped_jaw);
+
         let bl = self.shapes.eye_blink_l;
         let br = self.shapes.eye_blink_r;
-        out_60[bl] = clamp_unit(out_60[bl].max(blink_val));
-        out_60[br] = clamp_unit(out_60[br].max(blink_val));
+        out_60[bl] = clamp_unit(out_60[bl].max(blink_l));
+        out_60[br] = clamp_unit(out_60[br].max(blink_r));
 
         // 8. Head quaternion and eye angles.
         out_60[52..56].copy_from_slice(&head_quat);
@@ -343,26 +405,31 @@ impl Animator {
         clamp_unit(self.prosody_energy.max(viseme_active))
     }
 
-    fn step_blink(&mut self, dt_s: f32, speech_energy: f32) -> f32 {
+    fn blink_envelope(phase_s: f32) -> f32 {
+        if phase_s <= 0.0 || phase_s >= BLINK_TOTAL_S {
+            0.0
+        } else if phase_s < BLINK_CLOSE_S {
+            let u = clamp_unit(phase_s / BLINK_CLOSE_S);
+            u * u * (3.0 - 2.0 * u)
+        } else if phase_s < BLINK_CLOSE_S + BLINK_HOLD_S {
+            1.0
+        } else {
+            let u = clamp_unit((phase_s - BLINK_CLOSE_S - BLINK_HOLD_S) / BLINK_OPEN_S);
+            1.0 - (u * u * (3.0 - 2.0 * u))
+        }
+    }
+
+    fn step_blink_pair(&mut self, dt_s: f32, speech_energy: f32) -> (f32, f32) {
         if self.blink_active {
             self.blink_phase_s += dt_s;
-            let val = if self.blink_phase_s < BLINK_CLOSE_S {
-                let u = clamp_unit(self.blink_phase_s / BLINK_CLOSE_S);
-                // Smoothstep close
-                u * u * (3.0 - 2.0 * u)
-            } else if self.blink_phase_s < BLINK_CLOSE_S + BLINK_HOLD_S {
-                1.0
-            } else if self.blink_phase_s < BLINK_TOTAL_S {
-                let u = clamp_unit((self.blink_phase_s - BLINK_CLOSE_S - BLINK_HOLD_S) / BLINK_OPEN_S);
-                1.0 - (u * u * (3.0 - 2.0 * u))
-            } else {
+            let val = Self::blink_envelope(self.blink_phase_s);
+            if self.blink_phase_s >= BLINK_TOTAL_S {
                 self.blink_active = false;
                 self.blink_phase_s = 0.0;
                 self.time_since_blink_s = 0.0;
-                self.next_blink_interval_s = self.rng.range_f32(2.6, 5.4);
-                0.0
-            };
-            return clamp_unit(val);
+                self.next_blink_interval_s = self.rng.range_f32(3.3, 4.3); // ~14-18 blinks/min
+            }
+            return (clamp_unit(val), clamp_unit(val));
         }
 
         self.time_since_blink_s += dt_s;
@@ -373,7 +440,7 @@ impl Animator {
         let trigger = if self.time_since_blink_s >= BLINK_HARD_CEILING_S {
             true
         } else if in_pause && self.time_since_blink_s >= 2.2 {
-            // Bias blinks into natural speech pauses.
+            // Bias blinks into natural phrase/speech pauses.
             self.time_since_blink_s >= self.next_blink_interval_s * 0.72
         } else if active_speech {
             false
@@ -385,7 +452,7 @@ impl Animator {
             self.blink_active = true;
             self.blink_phase_s = 0.0;
         }
-        0.0
+        (0.0, 0.0)
     }
 
     fn step_eyes(&mut self, dt_s: f32) -> (f32, f32, f32, f32) {
@@ -396,17 +463,38 @@ impl Animator {
                 self.saccade_pitch = self.rng.range_f32(-0.045, 0.045);
                 self.next_saccade_s = self.rng.range_f32(0.7, 2.6);
             }
+            // 70/30 mutual eye-contact cadence (soft brief aversion ~30% of the time).
+            self.next_gaze_shift_s -= dt_s;
+            if self.next_gaze_shift_s <= 0.0 {
+                if self.gaze_avert_active {
+                    self.gaze_avert_active = false;
+                    self.gaze_avert_yaw = 0.0;
+                    self.gaze_avert_pitch = 0.0;
+                    self.next_gaze_shift_s = self.rng.range_f32(2.8, 5.2);
+                } else {
+                    self.gaze_avert_active = true;
+                    self.gaze_avert_yaw = self.rng.range_f32(-0.11, 0.11);
+                    self.gaze_avert_pitch = self.rng.range_f32(-0.05, 0.06);
+                    self.next_gaze_shift_s = self.rng.range_f32(0.9, 1.8);
+                }
+            }
         } else {
             self.saccade_yaw = 0.0;
             self.saccade_pitch = 0.0;
+            self.gaze_avert_active = false;
+            self.gaze_avert_yaw = 0.0;
+            self.gaze_avert_pitch = 0.0;
         }
 
-        let mut target_yaw = self.gaze_target_x * MAX_GAZE_YAW_RAD + self.saccade_yaw;
-        let mut target_pitch = self.gaze_target_y * MAX_GAZE_PITCH_RAD + self.saccade_pitch;
+        let mut target_yaw =
+            self.gaze_target_x * MAX_GAZE_YAW_RAD + self.saccade_yaw + self.gaze_avert_yaw + self.glance_override_rad;
+        let mut target_pitch =
+            self.gaze_target_y * MAX_GAZE_PITCH_RAD + self.saccade_pitch + self.gaze_avert_pitch;
 
         if self.mode == Mode::Thinking {
-            target_yaw += 0.22;
-            target_pitch += 0.14;
+            // +9 deg yaw, +6 deg pitch gentle gaze-aside choreography.
+            target_yaw += 0.157;
+            target_pitch += 0.105;
         }
 
         target_yaw = clamp_range(target_yaw, -MAX_EYE_CLAMP_RAD, MAX_EYE_CLAMP_RAD);
@@ -460,7 +548,9 @@ impl Animator {
         match self.mode {
             Mode::Idle => {}
             Mode::Listening => {
-                // Periodic affirmative nods.
+                // Periodic affirmative nods plus subtle listener-audio tilt/nod coupling.
+                pitch_tgt -= self.visitor_rms * 0.03;
+                roll_tgt += self.visitor_pitch_slope * 0.04;
                 if self.nod_active {
                     self.nod_phase_s += dt_s;
                     const NOD_DUR_S: f32 = 0.65;

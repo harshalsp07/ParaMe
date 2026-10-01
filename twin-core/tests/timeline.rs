@@ -245,3 +245,20 @@ fn failed_load_preserves_existing_state() {
     assert!(tl.sample_arkit(0.0, &mut a));
     assert!(approx_eq(a[arkit_index("jawOpen").unwrap()], 0.6, 1e-4));
 }
+
+#[test]
+fn phoneme_timeline_accepts_legacy_uppercase_vowel_aliases() {
+    let mut tl = ExpressionTimeline::new();
+    tl.load_phonemes_json_str(
+        r#"[{"t_ms":0,"dur_ms":50,"viseme":"I"},{"t_ms":50,"dur_ms":50,"viseme":"O"},{"t_ms":100,"dur_ms":50,"viseme":"U"}]"#,
+    )
+    .expect("legacy uppercase vowel aliases should load cleanly");
+
+    let mut out = [0.0f32; VISEME_COUNT];
+    assert!(tl.sample_visemes(25.0, &mut out));
+    assert!(out[viseme_index("ih").unwrap()] > 0.9);
+    assert!(tl.sample_visemes(75.0, &mut out));
+    assert!(out[viseme_index("oh").unwrap()] > 0.9);
+    assert!(tl.sample_visemes(125.0, &mut out));
+    assert!(out[viseme_index("ou").unwrap()] > 0.9);
+}

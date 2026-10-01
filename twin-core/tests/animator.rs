@@ -341,3 +341,25 @@ fn handles_short_slices_non_finite_inputs_backward_time_and_unknown_mood() {
     }
     assert!((quat_norm(&out) - 1.0).abs() <= 1e-4);
 }
+
+#[test]
+fn supports_wp5_thinking_brow_glance_override_and_visitor_audio_features() {
+    let mut anim = Animator::new(9);
+    anim.set_mode(Mode::Thinking);
+    let mut out = [0.0f32; OUT_LEN];
+    for step in 0..30 {
+        anim.tick(step as f64 * 16.667, &mut out);
+    }
+    let brow_inner = out[arkit_index("browInnerUp").unwrap()];
+    assert!(brow_inner > 0.15, "expected THINKING browInnerUp > 0.15, got {brow_inner}");
+
+    anim.set_mode(Mode::Listening);
+    anim.set_glance_override_deg(12.0);
+    anim.push_visitor_audio_features(0.6, 0.5);
+    for step in 30..75 {
+        anim.tick(step as f64 * 16.667, &mut out);
+    }
+    assert!(out[56] > 0.1, "expected eyeL yaw glance override > 0.1 rad, got {}", out[56]);
+    assert!(out.iter().all(|v| v.is_finite()));
+    assert!((quat_norm(&out) - 1.0).abs() <= 1e-4);
+}
