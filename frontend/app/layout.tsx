@@ -37,11 +37,21 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className={`dark ${archivo.variable} ${ibmPlexMono.variable}`}>
+    <html
+      lang="en"
+      suppressHydrationWarning
+      className={`dark ${archivo.variable} ${ibmPlexMono.variable}`}
+    >
       <head>
         <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml" />
         <meta name="color-primary" content="#FF4A1C" />
         <meta name="color-background" content="#131311" />
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              "try{if(localStorage.getItem('parame:theme')==='ceramic'){document.documentElement.setAttribute('data-theme','ceramic');}}catch(e){}",
+          }}
+        />
       </head>
       <body className="bg-void text-ink-primary font-sans antialiased min-h-screen">
         {children}

@@ -4,7 +4,10 @@ import { getSessionCookie } from 'better-auth/cookies';
 // Public routes accessible without a Better Auth session cookie.
 const PUBLIC_PREFIXES = [
   '/about',
+  '/benchmarks',
   '/docs',
+  '/embed/',
+  '/trust',
   '/u/',
   '/lab/bench',
   '/sign-in',
@@ -16,6 +19,9 @@ const PUBLIC_PREFIXES = [
   '/wasm/',
   '/headaudio/',
   '/images/',
+  '/models/',
+  '/audio/',
+  '/worklets/',
 ];
 
 const PUBLIC_EXACT = new Set(['/', '/widget.js', '/favicon.svg', '/icon.svg']);
@@ -77,7 +83,7 @@ export default async function middleware(req) {
 export const config = {
   matcher: [
     // Skip Next.js internals and static assets unless matched in search params.
-    '/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)',
+    '/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|mjs|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|glb|gltf|ply|wasm|ogg|opus|wav|mp3|bin|webmanifest)).*)',
     // Always run for API routes.
     '/(api|trpc)(.*)',
   ],

@@ -1,0 +1,34 @@
+[
+  {
+    "slug": "warm-atelier",
+    "asset_id": "brown_photostudio_02",
+    "name": "Brown Photostudio 02",
+    "license": "CC0 1.0",
+    "source": "https://polyhaven.com/a/brown_photostudio_02",
+    "bytes": 60852
+  },
+  {
+    "slug": "monsoon-studio",
+    "asset_id": "lythwood_lounge",
+    "name": "Lythwood Lounge",
+    "license": "CC0 1.0",
+    "source": "https://polyhaven.com/a/lythwood_lounge",
+    "bytes": 84250
+  },
+  {
+    "slug": "horizon-terrace",
+    "asset_id": "sundowner_deck",
+    "name": "Sundowner Deck",
+    "license": "CC0 1.0",
+    "source": "https://polyhaven.com/a/sundowner_deck",
+    "bytes": 187564
+  },
+  {
+    "slug": "local-daylight",
+    "asset_id": "photo_studio_loft_hall",
+    "name": "Photo Studio Loft Hall",
+    "license": "CC0 1.0",
+    "source": "https://polyhaven.com/a/photo_studio_loft_hall",
+    "bytes": 93364
+  }
+]

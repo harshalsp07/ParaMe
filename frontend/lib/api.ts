@@ -1,4 +1,5 @@
 import type { PhonemeEvent } from '@/lib/twin/voice-bus';
+import { getTurnstileToken } from '@/lib/turnstile';
 
 export const API_BASE =
   typeof window !== 'undefined'
@@ -179,6 +180,25 @@ export interface CreatePersonaResponse {
   handle: string;
 }
 
+export type MemoryType =
+  | 'world_fact'
+  | 'experience'
+  | 'belief'
+  | 'boundary'
+  | 'value'
+  | 'preference'
+  | 'qa_pair'
+  | 'summary';
+
+export interface MemoryExplain {
+  vector_rank: number | null;
+  fts_rank: number | null;
+  rrf_score: number | null;
+  retention_score: number;
+  rerank_score: number | null;
+  via_edge: string | null;
+}
+
 export interface MemoryItem {
   id: string;
   image_url: string | null;
@@ -186,18 +206,235 @@ export interface MemoryItem {
   caption: string;
   narrative_text: string;
   source_type: string;
+  memory_type?: MemoryType | string;
+  episode_summary?: string | null;
+  foresight_note?: string | null;
+  entity_tags?: string[];
+  visibility?: 'public' | 'owner_only' | string;
+  is_pinned?: boolean;
+  salience?: number;
+  confidence?: number;
+  stability_days?: number;
+  recall_count?: number;
+  retention_score?: number;
+  scene_id?: string | null;
+  superseded_by?: string | null;
+  valid_from?: string | null;
+  valid_until?: string | null;
   metadata: Record<string, unknown>;
   date: string | null;
   score?: number;
+  explain?: MemoryExplain;
+}
+
+export interface MemoryListResponse {
+  memories: MemoryItem[];
+  count: number;
+  explain_summary?: {
+    rewritten_query: string;
+    is_low_confidence: boolean;
+    max_score: number;
+    graph_expanded_count: number;
+  };
+}
+
+export interface MemoryListOptions {
+  q?: string;
+  memory_type?: string;
+  tag?: string;
+  scene_id?: string;
+  as_of?: string;
+  include_owner_only?: boolean;
+  include_expired?: boolean;
+  explain?: boolean;
+  limit?: number;
+  token?: string | null;
+}
+
+export interface MemoryScene {
+  id: string;
+  title: string;
+  summary: string;
+  entity_tags: string[];
+  member_count: number;
+  updated_at: string | null;
+}
+
+export interface MemoryGraphNode {
+  id: string;
+  label: string;
+  memory_type: string;
+  is_pinned: boolean;
+  salience: number;
+  entity_tags: string[];
+  visibility: string;
+  expired: boolean;
+}
+
+export interface MemoryGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  relation: string;
+  expired: boolean;
+}
+
+export interface MemoryGraphResponse {
+  nodes: MemoryGraphNode[];
+  edges: MemoryGraphEdge[];
+}
+
+export interface MemCellDraftPayload {
+  narrative_text: string;
+  memory_type?: string;
+  episode_summary?: string | null;
+  foresight_note?: string | null;
+  entity_tags?: string[];
+  visibility?: 'public' | 'owner_only';
+  is_pinned?: boolean;
+  salience?: number;
+  supersedes_tag?: string | null;
+  review_days?: number | null;
+}
+
+export interface ReflectResponse {
+  question: string;
+  synthesis: string;
+  evidence_count: number;
+  citations: Array<{
+    id: string;
+    snippet: string;
+    memory_type?: string;
+    score?: number;
+  }>;
+  uncertain?: boolean;
+}
+
+export interface ConsolidatePreviewResponse {
+  dry_run: boolean;
+  proposed_scenes: Array<{
+    title: string;
+    summary: string;
+    entity_tags: string[];
+    member_count: number;
+    member_ids: string[];
+  }>;
+  duplicate_candidates: Array<{
+    keep_id: string;
+    duplicate_id: string;
+    similarity: number;
+    keep_excerpt: string;
+    duplicate_excerpt: string;
+  }>;
+  decay_candidates: Array<{
+    id: string;
+    memory_type: string;
+    retention_score: number;
+    salience: number;
+    excerpt: string;
+  }>;
+  applied: {
+    scenes_created: number;
+    merged: number;
+    expired: number;
+  };
+}
+
+export interface InterviewChapterMeta {
+  id: string;
+  label: string;
+  goal?: string;
+  description?: string;
+}
+
+export interface InterviewPrompt {
+  id: string;
+  chapter: string;
+  kind: 'open' | 'dilemma' | 'cadence' | 'boundary';
+  question: string;
+  default_type?: string;
+  default_pinned?: boolean;
+  default_visibility?: 'public' | 'owner_only';
+  suggest_review_days?: number | null;
+  option_a?: string | null;
+  option_b?: string | null;
+}
+
+export interface InterviewCoverage {
+  chapters: Record<
+    string,
+    { label: string; answered: number; total: number; percent: number }
+  >;
+  answered_total: number;
+  prompts_total: number;
+  percent_total: number;
+}
+
+export interface InterviewAnswerRecord {
+  id: string;
+  chapter: string;
+  question_id: string;
+  question_kind: string;
+  question_text: string;
+  answer_text: string;
+  visibility: string;
+  created_at: string | null;
+}
+
+export interface InterviewSession {
+  id: string;
+  mode: 'quick' | 'deep' | 'drilldown' | 'pulse';
+  status: string;
+  coverage: InterviewCoverage;
+  answers: InterviewAnswerRecord[];
+  next_prompt: InterviewPrompt | null;
+  synthesized_prompt?: string | null;
+  updated_at?: string | null;
+}
+
+export interface InterviewSynthesizeResponse {
+  current_prompt: string;
+  proposed_prompt: string;
+  current_traits: Record<string, number>;
+  proposed_traits: Record<string, number>;
+  pinned_core_values: string[];
+  boundaries: string[];
+  changes_summary: string[];
+  sanity_test?: {
+    question: string;
+    before: string;
+    after: string;
+  };
+}
+
+export interface FlywheelQuestion {
+  id: string;
+  question: string;
+  max_rag_score: number;
+  status: 'open' | 'answered' | 'dismissed';
+  answer_text: string | null;
+  created_at: string | null;
+}
+
+export interface FlywheelListResponse {
+  questions: FlywheelQuestion[];
+  counts: {
+    open: number;
+    answered: number;
+    dismissed: number;
+  };
 }
 
 export interface LyricWordTiming {
   word?: string;
   text?: string;
+  line?: string;
   start_ms?: number;
   end_ms?: number;
   start?: number;
   end?: number;
+  start_s?: number;
+  end_s?: number;
 }
 
 export interface SongRecord {
@@ -217,6 +454,11 @@ export interface SongRecord {
   status: string;
   plays: number;
   created_at?: string | null;
+  job_id?: string | null;
+  job_stage?: string | null;
+  job_progress?: number | null;
+  error_code?: string | null;
+  error_hint?: string | null;
 }
 
 export interface CreateSongRequest {
@@ -232,6 +474,29 @@ export interface CreateSongResult {
   code?: string;
   data: { song: SongRecord; job_id?: string; cached: boolean } | null;
   error: string | null;
+}
+
+export interface JobStatusRecord {
+  id: string;
+  persona_id: string | null;
+  type: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | string;
+  progress: number;
+  stage: string | null;
+  result: Record<string, unknown> | null;
+  error: string | null;
+  error_code?: string | null;
+  error_hint?: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface JobTrackOptions {
+  token?: string | null;
+  getToken?: () => Promise<string | null>;
+  maxSseRetries?: number;
+  pollIntervalMs?: number;
+  maxPollDurationMs?: number;
 }
 
 export type JobStreamEvent =
@@ -258,6 +523,8 @@ export type JobStreamEvent =
       status?: string;
       stage?: string;
       error: string;
+      error_code?: string | null;
+      error_hint?: string | null;
     };
 
 function parseSseFrame(
@@ -458,7 +725,11 @@ function toJobStreamEvent(eventName: string, rawJson: string): JobStreamEvent | 
             ? payload.error
             : typeof payload.detail === 'string'
               ? payload.detail
-              : 'Song generation failed.',
+              : 'Job failed.',
+        error_code:
+          typeof payload.error_code === 'string' ? payload.error_code : null,
+        error_hint:
+          typeof payload.error_hint === 'string' ? payload.error_hint : null,
       };
     default:
       return null;
@@ -607,7 +878,18 @@ export interface AvatarVersionItem {
   iris_url: string | null;
   preview_url: string | null;
   metrics: Record<string, unknown>;
+  job_id?: string | null;
+  job_stage?: string | null;
+  job_progress?: number | null;
+  error_code?: string | null;
+  error_hint?: string | null;
   created_at: string | null;
+}
+
+export interface AvatarDirectUploadResponse {
+  photo_key: string;
+  bytes: number;
+  content_type: string;
 }
 
 export interface AvatarVersionsResponse {
@@ -698,6 +980,77 @@ export function uploadBlobWithProgress(
   });
 }
 
+function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+export async function uploadAvatarPhotoWithFallback(
+  handle: string,
+  blob: Blob,
+  contentType: 'image/jpeg' | 'image/png' | 'image/webp',
+  token: string,
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal
+): Promise<{ photo_key: string; via: 'presigned' | 'direct' }> {
+  const uploadReq = await api.avatars.createUpload(
+    {
+      handle,
+      content_type: contentType,
+      content_length: blob.size,
+    },
+    token
+  );
+
+  if (uploadReq.data && !uploadReq.error) {
+    try {
+      await uploadBlobWithProgress(
+        uploadReq.data.upload_url,
+        blob,
+        contentType,
+        onProgress,
+        signal
+      );
+      return { photo_key: uploadReq.data.photo_key, via: 'presigned' };
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        throw err;
+      }
+      // Fall back to FastAPI-proxied upload when direct R2 PUT hits CORS/network blocks.
+    }
+  }
+
+  onProgress?.(25);
+  const directRes = await api.avatars.uploadDirect(
+    handle,
+    blob,
+    contentType,
+    token,
+    signal
+  );
+  if (directRes.error || !directRes.data) {
+    throw new Error(directRes.error || uploadReq.error || 'Failed to upload portrait.');
+  }
+  onProgress?.(100);
+  return { photo_key: directRes.data.photo_key, via: 'direct' };
+}
+
 export const api = {
   getPersona: (handle: string) =>
     request<Persona>(`/api/personas/${encodeURIComponent(handle)}`),
@@ -749,14 +1102,27 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  listMemories: (handle: string, q?: string, limit = 50) => {
-    const params = new URLSearchParams({ handle, limit: String(limit) });
-    if (q && q.trim()) {
-      params.set('q', q.trim());
-    }
-    return request<{ memories: MemoryItem[]; count: number }>(
-      `/api/memories?${params.toString()}`
-    );
+  listMemories: (
+    handle: string,
+    qOrOptions?: string | MemoryListOptions,
+    limit = 50
+  ) => {
+    const opts: MemoryListOptions =
+      typeof qOrOptions === 'string'
+        ? { q: qOrOptions, limit }
+        : { limit, ...(qOrOptions ?? {}) };
+    const params = new URLSearchParams({ handle, limit: String(opts.limit ?? 50) });
+    if (opts.q && opts.q.trim()) params.set('q', opts.q.trim());
+    if (opts.memory_type) params.set('memory_type', opts.memory_type);
+    if (opts.tag) params.set('tag', opts.tag);
+    if (opts.scene_id) params.set('scene_id', opts.scene_id);
+    if (opts.as_of) params.set('as_of', opts.as_of);
+    if (opts.include_owner_only) params.set('include_owner_only', 'true');
+    if (opts.include_expired) params.set('include_expired', 'true');
+    if (opts.explain) params.set('explain', 'true');
+    return request<MemoryListResponse>(`/api/memories?${params.toString()}`, {
+      headers: authHeaders(opts.token),
+    });
   },
 
   async createMemory(
@@ -766,7 +1132,16 @@ export const api = {
           handle: string;
           narrative_text: string;
           source_type?: string;
+          memory_type?: string;
+          episode_summary?: string | null;
+          foresight_note?: string | null;
+          entity_tags?: string[];
+          visibility?: 'public' | 'owner_only';
+          is_pinned?: boolean;
+          salience?: number;
+          supersedes_tag?: string | null;
           captured_at?: string;
+          valid_until?: string;
           media_url?: string;
         },
     token: string
@@ -795,8 +1170,30 @@ export const api = {
     }
   },
 
+  updateMemory: (
+    memoryId: string,
+    updates: {
+      narrative_text?: string;
+      memory_type?: string;
+      episode_summary?: string | null;
+      foresight_note?: string | null;
+      entity_tags?: string[];
+      visibility?: 'public' | 'owner_only';
+      is_pinned?: boolean;
+      salience?: number;
+      expire?: boolean;
+      restore?: boolean;
+    },
+    token: string
+  ) =>
+    request<MemoryItem>(`/api/memories/${encodeURIComponent(memoryId)}`, {
+      method: 'PATCH',
+      headers: authHeaders(token),
+      body: JSON.stringify(updates),
+    }),
+
   deleteMemory: (memoryId: string, token: string) =>
-    request<{ status: string; id: string }>(
+    request<{ status: string; id: string; snapshot?: MemoryItem }>(
       `/api/memories/${encodeURIComponent(memoryId)}`,
       {
         method: 'DELETE',
@@ -804,17 +1201,272 @@ export const api = {
       }
     ),
 
+  listMemoryScenes: (handle: string) =>
+    request<{ scenes: MemoryScene[]; count: number }>(
+      `/api/memories/scenes?handle=${encodeURIComponent(handle)}`
+    ),
+
+  getMemoryGraph: (handle: string, token: string) =>
+    request<MemoryGraphResponse>(
+      `/api/memories/graph?handle=${encodeURIComponent(handle)}`,
+      { headers: authHeaders(token) }
+    ),
+
+  extractMemoryPreview: (text: string, token: string, contextLabel = 'note') =>
+    request<{ memcells: MemCellDraftPayload[] }>(`/api/memories/extract-preview`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify({ text, context_label: contextLabel }),
+    }),
+
+  explainMemoryRecall: (
+    payload: {
+      handle: string;
+      query: string;
+      limit?: number;
+      as_of?: string;
+      include_owner_only?: boolean;
+    },
+    token: string
+  ) =>
+    request<{
+      query: string;
+      rewritten_query: string;
+      is_low_confidence: boolean;
+      max_score: number;
+      graph_expanded_count: number;
+      hits: MemoryItem[];
+    }>(`/api/memories/explain-recall`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    }),
+
+  reflectMemories: (
+    payload: { handle: string; question: string; include_owner_only?: boolean },
+    token: string
+  ) =>
+    request<ReflectResponse>(`/api/memories/reflect`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    }),
+
+  consolidateMemories: (
+    payload: {
+      handle: string;
+      dry_run: boolean;
+      apply_clusters?: boolean;
+      merge_pairs?: Array<[string, string]>;
+      expire_ids?: string[];
+    },
+    token: string
+  ) =>
+    request<ConsolidatePreviewResponse>(`/api/memories/consolidate`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    }),
+
+  async exportMemoryPack(
+    handle: string,
+    format: 'markdown' | 'json',
+    token: string,
+    includeOwnerOnly = true
+  ): Promise<{ content: string | null; filename: string; error: string | null }> {
+    try {
+      const params = new URLSearchParams({
+        handle,
+        format,
+        include_owner_only: String(includeOwnerOnly),
+      });
+      const res = await fetch(`${API_BASE}/api/memories/export?${params.toString()}`, {
+        headers: authHeaders(token),
+      });
+      if (!res.ok) {
+        return {
+          content: null,
+          filename: '',
+          error: (await res.text().catch(() => '')) || `HTTP ${res.status}`,
+        };
+      }
+      const content = await res.text();
+      return {
+        content,
+        filename: `${handle}-memory-pack.${format === 'markdown' ? 'md' : 'json'}`,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        content: null,
+        filename: '',
+        error: err instanceof Error ? err.message : 'Network error',
+      };
+    }
+  },
+
+  interview: {
+    getPulse: (personaHandle: string, token: string) =>
+      request<{ prompt: InterviewPrompt; coverage: InterviewCoverage }>(
+        `/api/interview/pulse?persona_handle=${encodeURIComponent(personaHandle)}`,
+        { headers: authHeaders(token) }
+      ),
+
+    getCurrent: (personaHandle: string, token: string) =>
+      request<{ session: InterviewSession | null; chapters: InterviewChapterMeta[] }>(
+        `/api/interview/sessions/current?persona_handle=${encodeURIComponent(personaHandle)}`,
+        { headers: authHeaders(token) }
+      ),
+
+    start: (
+      payload: {
+        persona_handle: string;
+        mode: 'quick' | 'deep' | 'drilldown' | 'pulse';
+        chapter?: string;
+      },
+      token: string
+    ) =>
+      request<{ session: InterviewSession; chapters: InterviewChapterMeta[] }>(
+        `/api/interview/sessions`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: JSON.stringify(payload),
+        }
+      ),
+
+    submitAnswer: (
+      sessionId: string,
+      payload: {
+        persona_handle: string;
+        chapter: string;
+        question_id: string;
+        question_kind: 'open' | 'dilemma' | 'cadence' | 'boundary';
+        question_text: string;
+        answer_text: string;
+        visibility: 'public' | 'owner_only';
+        is_pinned: boolean;
+        review_days?: number | null;
+      },
+      token: string
+    ) =>
+      request<{
+        answer_id: string;
+        memcells_preview: MemCellDraftPayload[];
+        coverage: InterviewCoverage;
+        followup_prompt: InterviewPrompt | null;
+        next_prompt: InterviewPrompt | null;
+      }>(`/api/interview/sessions/${encodeURIComponent(sessionId)}/answer`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(payload),
+      }),
+
+    nextPrompt: (
+      sessionId: string,
+      payload: {
+        persona_handle: string;
+        chapter?: string;
+        skip_id?: string;
+        prefer_dilemma?: boolean;
+      },
+      token: string
+    ) =>
+      request<{ next_prompt: InterviewPrompt | null }>(
+        `/api/interview/sessions/${encodeURIComponent(sessionId)}/next`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: JSON.stringify(payload),
+        }
+      ),
+
+    synthesize: (
+      sessionId: string,
+      payload: { persona_handle: string; sample_question?: string },
+      token: string
+    ) =>
+      request<InterviewSynthesizeResponse>(
+        `/api/interview/sessions/${encodeURIComponent(sessionId)}/synthesize`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: JSON.stringify(payload),
+        }
+      ),
+
+    apply: (
+      sessionId: string,
+      payload: {
+        persona_handle: string;
+        proposed_prompt: string;
+        proposed_traits: Record<string, number>;
+        memcells: MemCellDraftPayload[];
+      },
+      token: string
+    ) =>
+      request<{ status: string; saved_memory_ids: string[]; count: number }>(
+        `/api/interview/sessions/${encodeURIComponent(sessionId)}/apply`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: JSON.stringify(payload),
+        }
+      ),
+  },
+
+  flywheel: {
+    list: (
+      personaHandle: string,
+      token: string,
+      status: 'open' | 'answered' | 'dismissed' | 'all' = 'all'
+    ) =>
+      request<FlywheelListResponse>(
+        `/api/flywheel/questions?persona_handle=${encodeURIComponent(personaHandle)}&status=${encodeURIComponent(status)}`,
+        { headers: authHeaders(token) }
+      ),
+
+    answer: (
+      questionId: string,
+      payload: { persona_handle: string; answer_text: string },
+      token: string
+    ) =>
+      request<{ status: string; question_id: string; memory_id: string }>(
+        `/api/flywheel/questions/${encodeURIComponent(questionId)}/answer`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: JSON.stringify(payload),
+        }
+      ),
+
+    dismiss: (questionId: string, personaHandle: string, token: string) =>
+      request<{ status: string; question_id: string }>(
+        `/api/flywheel/questions/${encodeURIComponent(questionId)}/dismiss`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: JSON.stringify({ persona_handle: personaHandle }),
+        }
+      ),
+  },
+
   async chatStream(
     req: ChatStreamRequest,
     onEvent: (ev: StreamEvent) => void,
     signal: AbortSignal
   ): Promise<void> {
+    const turnstileToken = await getTurnstileToken('chat_stream');
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    };
+    if (turnstileToken) {
+      headers['X-Turnstile-Token'] = turnstileToken;
+    }
     const res = await fetch(`${API_BASE}/api/twin/chat/stream`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-      },
+      headers,
       credentials: 'include',
       body: JSON.stringify(req),
       signal,
@@ -852,6 +1504,41 @@ export const api = {
         headers: authHeaders(token),
         body: JSON.stringify(req),
       }),
+
+    async uploadDirect(
+      handle: string,
+      blob: Blob,
+      contentType: string,
+      token: string,
+      signal?: AbortSignal
+    ): Promise<{ data: AvatarDirectUploadResponse | null; error: string | null }> {
+      try {
+        const form = new FormData();
+        const ext =
+          contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg';
+        form.append('handle', handle);
+        form.append('file', blob, `portrait.${ext}`);
+        const res = await fetch(`${API_BASE}/api/avatars/uploads/direct`, {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: form,
+          signal,
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          return { data: null, error: text || `HTTP ${res.status}` };
+        }
+        return { data: (await res.json()) as AvatarDirectUploadResponse, error: null };
+      } catch (err) {
+        if (isAbortError(err)) {
+          throw err;
+        }
+        return {
+          data: null,
+          error: err instanceof Error ? err.message : 'Direct upload failed',
+        };
+      }
+    },
 
     build: (req: AvatarBuildRequest, token: string) =>
       request<AvatarBuildResponse>(`/api/avatars/build`, {
@@ -915,6 +1602,21 @@ export const api = {
   },
 
   jobs: {
+    get: (jobId: string, token?: string | null) =>
+      request<JobStatusRecord>(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+
+    listActive: (handle: string, token: string) =>
+      request<{ jobs: JobStatusRecord[] }>(
+        `/api/jobs/active?handle=${encodeURIComponent(handle)}`,
+        {
+          method: 'GET',
+          headers: authHeaders(token),
+        }
+      ),
+
     async streamEvents(
       jobId: string,
       onEvent: (ev: JobStreamEvent) => void,
@@ -948,14 +1650,149 @@ export const api = {
         }
       });
     },
+
+    async track(
+      jobId: string,
+      onEvent: (ev: JobStreamEvent) => void,
+      signal: AbortSignal,
+      options: JobTrackOptions = {}
+    ): Promise<JobStatusRecord | null> {
+      const maxSseRetries = options.maxSseRetries ?? 2;
+      const pollIntervalMs = options.pollIntervalMs ?? 3000;
+      const maxPollDurationMs = options.maxPollDurationMs ?? 15 * 60 * 1000;
+      const startedAt = Date.now();
+      let terminalReached = false;
+      let latestRecord: JobStatusRecord | null = null;
+
+      const resolveToken = async (): Promise<string | null> => {
+        if (options.getToken) {
+          return await options.getToken();
+        }
+        return options.token ?? null;
+      };
+
+      const checkStatus = async (): Promise<boolean> => {
+        const tok = await resolveToken();
+        if (signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const statusRes = await api.jobs.get(jobId, tok);
+        if (!statusRes.data) {
+          return false;
+        }
+        const job = statusRes.data;
+        latestRecord = job;
+        if (job.status === 'completed') {
+          terminalReached = true;
+          onEvent({
+            type: 'done',
+            job_id: job.id,
+            status: 'completed',
+            stage: job.stage ?? 'completed',
+            progress: 1,
+            result: job.result,
+          });
+          return true;
+        }
+        if (job.status === 'failed') {
+          terminalReached = true;
+          onEvent({
+            type: 'error',
+            job_id: job.id,
+            status: 'failed',
+            stage: job.stage ?? 'failed',
+            error: job.error_hint || job.error || 'Job failed.',
+            error_code: job.error_code ?? null,
+            error_hint: job.error_hint ?? null,
+          });
+          return true;
+        }
+        onEvent({
+          type: 'progress',
+          job_id: job.id,
+          status: job.status,
+          stage: job.stage ?? 'running',
+          progress: typeof job.progress === 'number' ? job.progress : 0,
+          result: job.result,
+        });
+        return false;
+      };
+
+      for (let attempt = 0; attempt <= maxSseRetries; attempt += 1) {
+        if (signal.aborted) {
+          return latestRecord;
+        }
+        try {
+          const tok = await resolveToken();
+          await api.jobs.streamEvents(
+            jobId,
+            (ev) => {
+              if (ev.type === 'done' || ev.type === 'error') {
+                terminalReached = true;
+              }
+              onEvent(ev);
+            },
+            signal,
+            tok
+          );
+          if (terminalReached) {
+            return latestRecord;
+          }
+          // Stream closed cleanly before a terminal event (e.g. proxy idle EOF): check DB immediately.
+          if (await checkStatus()) {
+            return latestRecord;
+          }
+        } catch (err) {
+          if (isAbortError(err) || signal.aborted) {
+            throw err;
+          }
+          // Check job status right away after an SSE drop so finished jobs resolve without waiting.
+          try {
+            if (await checkStatus()) {
+              return latestRecord;
+            }
+          } catch (pollErr) {
+            if (isAbortError(pollErr)) throw pollErr;
+          }
+        }
+        if (attempt < maxSseRetries) {
+          const backoffMs = Math.min(3000, 1000 * Math.pow(2, attempt));
+          await waitWithAbort(backoffMs, signal);
+        }
+      }
+
+      // Seamless polling fallback when SSE cannot remain open (e.g. Cloudflare / corporate proxy timeout).
+      while (!signal.aborted && Date.now() - startedAt < maxPollDurationMs) {
+        if (await checkStatus()) {
+          return latestRecord;
+        }
+        await waitWithAbort(pollIntervalMs, signal);
+      }
+
+      if (!terminalReached && !signal.aborted) {
+        onEvent({
+          type: 'error',
+          job_id: jobId,
+          error: 'Still waiting on the GPU worker. Check back in a moment — your job continues in the background.',
+          error_code: null,
+          error_hint: null,
+        });
+      }
+      return latestRecord;
+    },
   },
 
   songs: {
     async create(req: CreateSongRequest): Promise<CreateSongResult> {
       try {
+        const turnstileToken = await getTurnstileToken('song_create');
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (turnstileToken) {
+          headers['X-Turnstile-Token'] = turnstileToken;
+        }
         const res = await fetch(`${API_BASE}/api/songs`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           credentials: 'include',
           body: JSON.stringify(req),
         });
@@ -1010,6 +1847,15 @@ export const api = {
         `/api/songs?${params.toString()}`
       );
     },
+
+    listMine: (handle: string, token: string, limit = 50) =>
+      request<{ songs: SongRecord[]; count: number }>(
+        `/api/songs/mine?handle=${encodeURIComponent(handle)}&limit=${limit}`,
+        {
+          method: 'GET',
+          headers: authHeaders(token),
+        }
+      ),
 
     get: (songId: string) =>
       request<SongRecord>(`/api/songs/${encodeURIComponent(songId)}`),
@@ -1116,11 +1962,17 @@ export const api = {
     }
   },
 
-  getLivekitToken: (handle: string, roomName?: string) =>
-    request<LivekitTokenResponse>(`/api/livekit/token`, {
+  getLivekitToken: async (handle: string, roomName?: string) => {
+    const turnstileToken = await getTurnstileToken('livekit_token');
+    return request<LivekitTokenResponse>(`/api/livekit/token`, {
       method: 'POST',
-      body: JSON.stringify({ handle, room_name: roomName }),
-    }),
+      body: JSON.stringify({
+        handle,
+        room_name: roomName,
+        ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
+      }),
+    });
+  },
 
   getSpotifyNowPlaying: () =>
     request<{ track: string; artist: string; isPlaying: boolean }>(
@@ -1131,4 +1983,68 @@ export const api = {
     request<{ downloaded: boolean; duration: number }>(
       `/api/voice/status?handle=${encodeURIComponent(handle)}`
     ),
+
+  safety: {
+    freeze: (personaId: string, token: string) =>
+      request<{ frozen: boolean; persona_id: string; rooms_terminated: number }>(
+        `/api/personas/${encodeURIComponent(personaId)}/freeze`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+        }
+      ),
+    unfreeze: (personaId: string, token: string) =>
+      request<{ frozen: boolean; persona_id: string }>(
+        `/api/personas/${encodeURIComponent(personaId)}/unfreeze`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+        }
+      ),
+  },
+
+  consent: {
+    status: (handle: string, token: string) =>
+      request<{
+        verified: boolean;
+        consent_verified_at: string | null;
+        latest_ledger: {
+          ledger_hash: string;
+          cosine_score: number;
+          created_at: string | null;
+        } | null;
+      }>(`/api/consent/status?handle=${encodeURIComponent(handle)}`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+  },
+
+  billing: {
+    startCheckout: (token: string, returnUrl?: string) =>
+      request<{ checkout_url?: string; url?: string; session_id?: string }>(
+        `/api/billing/checkout`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: JSON.stringify(returnUrl ? { return_url: returnUrl } : {}),
+        }
+      ),
+  },
+
+  analytics: {
+    insights: (handle: string, token: string, days = 30) =>
+      request<{
+        handle: string;
+        window_days: number;
+        sessions_total: number;
+        messages_total: number;
+        channels: Array<{ channel: string; count: number }>;
+        song_plays_total: number;
+        open_question_gaps: number;
+        daily_sessions: Array<{ date: string; count: number }>;
+      }>(`/api/metrics/insights?handle=${encodeURIComponent(handle)}&days=${days}`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+  },
 };

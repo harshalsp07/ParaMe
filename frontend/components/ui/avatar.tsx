@@ -9,6 +9,7 @@ function Avatar({ className, alt = "", ...props }: React.ImgHTMLAttributes<HTMLI
         className
       )}
     >
+      {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
         alt={alt}
         className="aspect-square h-full w-full object-cover"

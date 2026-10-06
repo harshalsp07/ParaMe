@@ -1,16 +1,19 @@
 'use client';
 
 import * as React from 'react';
-import { Play, Pause, Share2, Check } from 'lucide-react';
+import Link from 'next/link';
+import { Play, Pause, Share2, Check, Download, ExternalLink } from 'lucide-react';
 import type { SongRecord, LyricWordTiming } from '@/lib/api';
 import type { SongHandle, VoiceBus } from '@/lib/twin/voice-bus';
 import { cn } from '@/lib/utils';
+import { WaveformScrubber } from './WaveformScrubber';
 
 export interface SongPlayerProps {
   song: SongRecord;
   voiceBus: VoiceBus | null;
   onPlayStarted?: (songId: string) => void;
   onModeChange?: (playing: boolean) => void;
+  hideHeader?: boolean;
   className?: string;
 }
 
@@ -21,34 +24,51 @@ function formatTime(ms: number): string {
   return `${min}:${String(sec).padStart(2, '0')}`;
 }
 
-interface NormalizedWord {
+interface NormalizedLyricEntry {
   text: string;
   startMs: number;
   endMs: number;
+  kind: 'line' | 'word';
 }
 
-function normalizeTimings(timings: LyricWordTiming[] | undefined): NormalizedWord[] {
+function normalizeTimings(timings: LyricWordTiming[] | undefined): {
+  mode: 'line' | 'word' | 'none';
+  entries: NormalizedLyricEntry[];
+} {
   if (!Array.isArray(timings) || timings.length === 0) {
-    return [];
+    return { mode: 'none', entries: [] };
   }
-  return timings
-    .map((item, idx) => {
-      const text = (item.word ?? item.text ?? '').trim();
+  const hasLine = timings.some(
+    (item) => typeof item.line === 'string' && item.line.trim().length > 0
+  );
+  const mode: 'line' | 'word' = hasLine ? 'line' : 'word';
+  const entries = timings
+    .map((item, idx): NormalizedLyricEntry => {
+      const text = (
+        hasLine
+          ? item.line ?? item.word ?? item.text ?? ''
+          : item.word ?? item.text ?? item.line ?? ''
+      ).trim();
       const startMs =
         typeof item.start_ms === 'number'
           ? item.start_ms
-          : typeof item.start === 'number'
-            ? item.start * 1000
-            : idx * 450;
+          : typeof item.start_s === 'number'
+            ? item.start_s * 1000
+            : typeof item.start === 'number'
+              ? item.start * 1000
+              : idx * (hasLine ? 2500 : 450);
       const endMs =
         typeof item.end_ms === 'number'
           ? item.end_ms
-          : typeof item.end === 'number'
-            ? item.end * 1000
-            : startMs + 420;
-      return { text, startMs, endMs };
+          : typeof item.end_s === 'number'
+            ? item.end_s * 1000
+            : typeof item.end === 'number'
+              ? item.end * 1000
+              : startMs + (hasLine ? 2400 : 420);
+      return { text, startMs, endMs, kind: mode };
     })
-    .filter((w) => w.text.length > 0);
+    .filter((entry) => entry.text.length > 0);
+  return { mode: entries.length > 0 ? mode : 'none', entries };
 }
 
 export function SongPlayer({
@@ -56,6 +76,7 @@ export function SongPlayer({
   voiceBus,
   onPlayStarted,
   onModeChange,
+  hideHeader = false,
   className,
 }: SongPlayerProps) {
   const handleRef = React.useRef<SongHandle | null>(null);
@@ -71,10 +92,29 @@ export function SongPlayer({
   const [copied, setCopied] = React.useState(false);
   const reportedPlayRef = React.useRef(false);
 
-  const words = React.useMemo(
+  const { mode: timingMode, entries: lyricEntries } = React.useMemo(
     () => normalizeTimings(song.lyric_timings),
     [song.lyric_timings]
   );
+  const lyricsContainerRef = React.useRef<HTMLDivElement | null>(null);
+  const activeLyricRef = React.useRef<HTMLDivElement | null>(null);
+  const activeLyricIndex = React.useMemo(() => {
+    if (lyricEntries.length === 0) return -1;
+    return lyricEntries.findIndex(
+      (entry) => currentMs >= entry.startMs && currentMs < entry.endMs
+    );
+  }, [lyricEntries, currentMs]);
+
+  React.useEffect(() => {
+    // Only scroll internally inside the lyrics box while actively playing —
+    // calling scrollIntoView on initial mount yanks the whole window down to the song card.
+    if (!isPlaying || activeLyricIndex < 0) return;
+    const container = lyricsContainerRef.current;
+    const activeEl = activeLyricRef.current;
+    if (!container || !activeEl) return;
+    const targetTop = activeEl.offsetTop - container.clientHeight / 2 + activeEl.clientHeight / 2;
+    container.scrollTop = Math.max(0, targetTop);
+  }, [isPlaying, activeLyricIndex]);
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -113,12 +153,11 @@ export function SongPlayer({
     return () => {
       loadEpochRef.current += 1;
       if (handleRef.current?.isDisposed?.()) {
-      handleRef.current = null;
-      setCurrentMs(0);
-      reportedPlayRef.current = false;
-    }
-
-    if (handleRef.current) {
+        handleRef.current = null;
+        setCurrentMs(0);
+        reportedPlayRef.current = false;
+      }
+      if (handleRef.current) {
         handleRef.current.dispose();
         handleRef.current = null;
       }
@@ -213,8 +252,7 @@ export function SongPlayer({
     }
   };
 
-  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const nextMs = Number(e.target.value);
+  const handleSeek = (nextMs: number) => {
     setCurrentMs(nextMs);
     handleRef.current?.seek(nextMs);
   };
@@ -237,37 +275,66 @@ export function SongPlayer({
   return (
     <div
       className={cn(
-        'space-y-3 rounded-[var(--radius-control)] border border-strong bg-well p-3.5',
+        'min-w-0 space-y-3 rounded-[var(--radius-control)] border border-strong bg-well p-3.5',
         className
       )}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-oxide">
-            {song.status === 'ready' ? 'READY TO PLAY' : song.status.toUpperCase()}
-          </div>
-          <h4 className="truncate text-[14px] font-semibold text-ink-primary">
-            {song.title || 'Untitled track'}
-          </h4>
-        </div>
-        <button
-          type="button"
-          onClick={handleCopyShareLink}
-          aria-label="Copy share link"
-          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-badge)] border border-hairline bg-chassis px-2 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-secondary hover:border-strong hover:text-ink-primary"
-        >
-          {copied ? (
-            <>
-              <Check className="h-3 w-3 text-state-live" aria-hidden="true" />
-              <span>Copied</span>
-            </>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          {hideHeader ? (
+            <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-oxide">
+              {song.status === 'ready' ? 'READY TO PLAY' : song.status.toUpperCase()}
+            </div>
           ) : (
             <>
-              <Share2 className="h-3 w-3" aria-hidden="true" />
-              <span>Share</span>
+              <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-oxide">
+                {song.status === 'ready' ? 'READY TO PLAY' : song.status.toUpperCase()}
+              </div>
+              <h4 className="truncate text-[14px] font-semibold text-ink-primary">
+                {song.title || 'Untitled track'}
+              </h4>
             </>
           )}
-        </button>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {song.persona_handle && song.status === 'ready' && (
+            <Link
+              href={`/u/${encodeURIComponent(song.persona_handle)}/songs/${encodeURIComponent(song.id)}`}
+              aria-label="Open track page"
+              className="inline-flex h-7 items-center justify-center rounded-[var(--radius-badge)] border border-hairline bg-chassis px-1.5 text-ink-secondary hover:border-strong hover:text-ink-primary"
+            >
+              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            </Link>
+          )}
+          {song.mix_url && (
+            <a
+              href={song.mix_url}
+              download={`${song.title || 'parame-track'}.opus`}
+              aria-label="Download audio"
+              className="inline-flex h-7 items-center justify-center rounded-[var(--radius-badge)] border border-hairline bg-chassis px-1.5 text-ink-secondary hover:border-strong hover:text-ink-primary"
+            >
+              <Download className="h-3 w-3" aria-hidden="true" />
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={handleCopyShareLink}
+            aria-label="Copy share link"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-badge)] border border-hairline bg-chassis px-2 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-secondary hover:border-strong hover:text-ink-primary"
+          >
+            {copied ? (
+              <>
+                <Check className="h-3 w-3 text-state-live" aria-hidden="true" />
+                <span>Copied</span>
+              </>
+            ) : (
+              <>
+                <Share2 className="h-3 w-3" aria-hidden="true" />
+                <span>Share</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       <div className="flex items-center gap-3">
@@ -286,15 +353,11 @@ export function SongPlayer({
         </button>
 
         <div className="flex-1 space-y-1">
-          <input
-            type="range"
-            min={0}
-            max={Math.max(1000, durationMs)}
-            step={100}
-            value={Math.min(currentMs, Math.max(1000, durationMs))}
-            onChange={handleSeek}
-            aria-label="Seek song playback"
-            className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-raised accent-[var(--accent-signal)]"
+          <WaveformScrubber
+            seed={song.id}
+            currentMs={currentMs}
+            durationMs={durationMs}
+            onSeek={handleSeek}
           />
           <div className="flex justify-between font-mono text-[10px] tabular-nums text-ink-muted">
             <span>{formatTime(currentMs)}</span>
@@ -303,13 +366,41 @@ export function SongPlayer({
         </div>
       </div>
 
-      {words.length > 0 ? (
+      {timingMode === 'line' ? (
+        <div
+          ref={lyricsContainerRef}
+          aria-label="Synchronized lyrics"
+          className="relative max-h-32 space-y-1 overflow-y-auto rounded-[var(--radius-badge)] border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_60%,transparent)] p-2.5 text-[12px] leading-relaxed"
+        >
+          {lyricEntries.map((entry, idx) => {
+            const active = idx === activeLyricIndex;
+            const past = currentMs >= entry.endMs;
+            return (
+              <div
+                key={`${entry.text}-${idx}`}
+                ref={active ? activeLyricRef : undefined}
+                data-active-lyric={active ? 'true' : undefined}
+                className={cn(
+                  'transition-colors duration-100 ease-detent',
+                  active
+                    ? 'font-semibold text-signal'
+                    : past
+                      ? 'text-ink-primary'
+                      : 'text-ink-muted'
+                )}
+              >
+                {entry.text}
+              </div>
+            );
+          })}
+        </div>
+      ) : timingMode === 'word' ? (
         <div
           aria-label="Synchronized lyrics"
           className="max-h-28 overflow-y-auto rounded-[var(--radius-badge)] border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_60%,transparent)] p-2.5 text-[12px] leading-relaxed"
         >
-          {words.map((w, idx) => {
-            const active = currentMs >= w.startMs && currentMs < w.endMs;
+          {lyricEntries.map((w, idx) => {
+            const active = idx === activeLyricIndex;
             const past = currentMs >= w.endMs;
             return (
               <span

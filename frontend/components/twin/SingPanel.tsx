@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { X, Loader2, Music2 } from 'lucide-react';
+import { X, Loader2, Music2, RefreshCw } from 'lucide-react';
 import { api, type SongRecord } from '@/lib/api';
 import type { VoiceBus } from '@/lib/twin/voice-bus';
 import { cn } from '@/lib/utils';
@@ -23,10 +23,41 @@ const STAGE_STEPS: Array<{ key: string; label: string }> = [
   { key: 'writing_lyrics', label: 'writing lyrics' },
   { key: 'composing', label: 'composing' },
   { key: 'separating', label: 'splitting stems' },
-  { key: 'converting', label: 'finding my voice' },
-  { key: 'animating', label: 'animating' },
+  { key: 'converting', label: 'converting voice' },
   { key: 'mixing', label: 'mixing' },
+  { key: 'animating', label: 'animating face' },
+  { key: 'aligning', label: 'aligning lyrics' },
+  { key: 'uploading', label: 'publishing' },
 ];
+
+function singJobStorageKey(username: string): string {
+  return `parame:active-job:sing:${username.toLowerCase()}`;
+}
+
+function readStoredSingJob(username: string): { jobId: string; songId: string } | null {
+  if (typeof window === 'undefined' || !username) return null;
+  try {
+    const raw = window.sessionStorage.getItem(singJobStorageKey(username));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { jobId?: unknown; songId?: unknown };
+    if (typeof parsed.jobId === 'string' && typeof parsed.songId === 'string' && parsed.jobId && parsed.songId) {
+      return { jobId: parsed.jobId, songId: parsed.songId };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSingJob(username: string, value: { jobId: string; songId: string } | null): void {
+  if (typeof window === 'undefined' || !username) return;
+  try {
+    if (!value) window.sessionStorage.removeItem(singJobStorageKey(username));
+    else window.sessionStorage.setItem(singJobStorageKey(username), JSON.stringify(value));
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 export function SingPanel({
   username,
@@ -49,8 +80,10 @@ export function SingPanel({
 
   const [activeSong, setActiveSong] = React.useState<SongRecord | null>(null);
   const [gallery, setGallery] = React.useState<SongRecord[]>([]);
+  const [refreshingGallery, setRefreshingGallery] = React.useState(false);
   const abortRef = React.useRef<AbortController | null>(null);
   const mountedRef = React.useRef(true);
+  const trackingJobIdRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -60,15 +93,101 @@ export function SingPanel({
     };
   }, []);
 
+  const refreshGallery = React.useCallback(async () => {
+    setRefreshingGallery(true);
+    const { data } = await api.songs.list(username, 12, 'newest');
+    if (!mountedRef.current) return [];
+    setRefreshingGallery(false);
+    const list = data?.songs ?? [];
+    setGallery(list);
+    return list;
+  }, [username]);
+
+  const trackSingJob = React.useCallback(
+    async (jobId: string, songId: string) => {
+      if (trackingJobIdRef.current === jobId) return;
+      trackingJobIdRef.current = jobId;
+      writeStoredSingJob(username, { jobId, songId });
+      setSubmitting(true);
+      setError(null);
+      setActiveStage((prev) => prev || 'composing');
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        await api.jobs.track(
+          jobId,
+          (ev) => {
+            if (!mountedRef.current || controller.signal.aborted) return;
+            if (ev.type === 'stage') {
+              setActiveStage(ev.stage);
+            } else if (ev.type === 'progress') {
+              setActiveStage(ev.stage);
+              setProgress(ev.progress);
+            } else if (ev.type === 'done') {
+              writeStoredSingJob(username, null);
+              setProgress(1);
+              setActiveStage('uploading');
+              void Promise.all([
+                api.songs.get(songId),
+                api.songs.list(username, 12, 'newest'),
+              ]).then(([songRes, listRes]) => {
+                if (!mountedRef.current || controller.signal.aborted) return;
+                const freshList = listRes.data?.songs ?? [];
+                if (songRes.data) {
+                  setActiveSong(songRes.data);
+                  setGallery(
+                    freshList.some((item) => item.id === songRes.data!.id)
+                      ? freshList
+                      : [songRes.data, ...freshList]
+                  );
+                } else if (freshList.length > 0) {
+                  setGallery(freshList);
+                }
+                setSubmitting(false);
+                setActiveStage(null);
+              });
+            } else if (ev.type === 'error') {
+              writeStoredSingJob(username, null);
+              setError(ev.error_hint || ev.error || 'Song generation failed.');
+              setSubmitting(false);
+              setActiveStage(null);
+              void refreshGallery();
+            }
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if (!(err instanceof Error && err.name === 'AbortError')) {
+          setError(err instanceof Error ? err.message : 'Song tracking interrupted.');
+          void refreshGallery();
+        }
+        setSubmitting(false);
+        setActiveStage(null);
+      } finally {
+        if (trackingJobIdRef.current === jobId) {
+          trackingJobIdRef.current = null;
+        }
+      }
+    },
+    [username, refreshGallery]
+  );
+
   React.useEffect(() => {
     let active = true;
-    void api.songs.list(username, 8, 'newest').then(async ({ data }) => {
+    void api.songs.list(username, 12, 'newest').then(async ({ data }) => {
       if (!active || !mountedRef.current) {
         return;
       }
       const list = data?.songs ?? [];
       if (list.length > 0) {
         setGallery(list);
+      }
+      const stored = readStoredSingJob(username);
+      if (stored && !trackingJobIdRef.current) {
+        void trackSingJob(stored.jobId, stored.songId);
       }
       if (!initialSongId) {
         return;
@@ -78,7 +197,7 @@ export function SingPanel({
         setActiveSong(matched);
         return;
       }
-      // Fallback for shared links pointing to songs outside the newest 8
+      // Fallback for shared links pointing to songs outside the newest 12
       const { data: fetchedSong } = await api.songs.get(initialSongId);
       if (!active || !mountedRef.current || !fetchedSong) {
         return;
@@ -93,7 +212,7 @@ export function SingPanel({
     return () => {
       active = false;
     };
-  }, [username, initialSongId]);
+  }, [username, initialSongId, trackSingJob]);
 
   const handleCompose = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -158,51 +277,7 @@ export function SingPanel({
     }
 
     setActiveStage('composing');
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    try {
-      await api.songs.streamJobEvents(
-        jobId,
-        (ev) => {
-          if (ev.type === 'stage') {
-            setActiveStage(ev.stage);
-          } else if (ev.type === 'progress') {
-            setActiveStage(ev.stage);
-            setProgress(ev.progress);
-          } else if (ev.type === 'done') {
-            setProgress(1);
-            setActiveStage('mixing');
-            void api.songs.get(song.id).then(({ data: readySong }) => {
-              if (!mountedRef.current || controller.signal.aborted) {
-                return;
-              }
-              if (readySong) {
-                setActiveSong(readySong);
-                setGallery((prev) =>
-                  prev.some((item) => item.id === readySong.id)
-                    ? prev
-                    : [readySong, ...prev]
-                );
-              }
-              setSubmitting(false);
-              setActiveStage(null);
-            });
-          } else if (ev.type === 'error') {
-            setError(ev.error || 'Song generation failed.');
-            setSubmitting(false);
-            setActiveStage(null);
-          }
-        },
-        controller.signal
-      );
-    } catch (err) {
-      if (!(err instanceof Error && err.name === 'AbortError')) {
-        setError(err instanceof Error ? err.message : 'Job stream interrupted.');
-      }
-      setSubmitting(false);
-      setActiveStage(null);
-    }
+    await trackSingJob(jobId, song.id);
   };
 
   const activeStepIdx = activeStage
@@ -399,9 +474,24 @@ export function SingPanel({
           />
         )}
 
-        {gallery.length > 0 && (
-          <div className="space-y-2 border-t border-hairline pt-3">
+        <div className="space-y-2 border-t border-hairline pt-3">
+          <div className="flex items-center justify-between">
             <span className="caliper-label block">GALLERY</span>
+            <button
+              type="button"
+              onClick={() => void refreshGallery()}
+              disabled={refreshingGallery}
+              aria-label="Refresh gallery"
+              className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted hover:text-ink-primary disabled:opacity-50"
+            >
+              <RefreshCw
+                className={cn('h-3 w-3', refreshingGallery && 'animate-spin')}
+                aria-hidden="true"
+              />
+              <span>Refresh</span>
+            </button>
+          </div>
+          {gallery.length > 0 ? (
             <ul className="space-y-1.5">
               {gallery.map((item) => (
                 <li key={item.id}>
@@ -425,8 +515,10 @@ export function SingPanel({
                 </li>
               ))}
             </ul>
-          </div>
-        )}
+          ) : (
+            <p className="text-[11px] text-ink-muted">No published tracks yet for @{username}.</p>
+          )}
+        </div>
       </div>
     </section>
   );

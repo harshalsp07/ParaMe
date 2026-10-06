@@ -123,8 +123,23 @@ describe('middleware Better Auth session guard', () => {
     expect(res.headers.get('x-middleware-next')).toBe('1');
   });
 
-  it('passes through public /, /about, /docs, /sign-in, /sign-up, and /lab/bench', async () => {
-    for (const p of ['/', '/about', '/docs', '/sign-in', '/sign-up', '/lab/bench?renderer=mesh']) {
+  it('passes through public /, /about, /docs, /benchmarks, /trust, /embed/harshal, /sign-in, /sign-up, /lab/bench, and public twin assets', async () => {
+    for (const p of [
+      '/',
+      '/about',
+      '/docs',
+      '/benchmarks',
+      '/trust',
+      '/embed/harshal',
+      '/sign-in',
+      '/sign-up',
+      '/lab/bench?renderer=mesh',
+      '/models/default-avatar.glb',
+      '/audio/scenes/rain-soft.ogg',
+      '/wasm/twin_core_bg.wasm',
+      '/headaudio/model-en-mixed.bin',
+      '/worklets/pcm-capture-worklet.js',
+    ]) {
       const req = new NextRequest(`https://app.example.com${p}`);
       const res = unwrapRes(await middleware(req));
       expect(res.status).toBe(200);

@@ -124,7 +124,9 @@ export interface TwinAnimator {
   push_arkit_override(tMs: number, weights52: Float32Array | number[], blend: number): void;
   push_prosody(tMs: number, energy: number): void;
   push_visemes(tMs: number, weights15: Float32Array | number[]): void;
+  push_visitor_audio_features?(rms: number, pitchSlope: number): void;
   set_gaze_target(x: number, y: number): void;
+  set_glance_override_deg?(deg: number): void;
   set_mode(mode: number): void;
   set_mood(mood: string, intensity: number): void;
   set_reduced_motion(enabled: boolean): void;

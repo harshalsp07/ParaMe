@@ -12,6 +12,9 @@ import {
 import type { AvatarAsset, FaceFrame, FaceRenderer, FaceRendererStats } from '@/lib/twin/renderer';
 import { TelemetryStrip } from './TelemetryStrip';
 import { VuRibbon } from './VuRibbon';
+import { SceneBackdrop } from './SceneBackdrop';
+import type { RimLightingUniforms } from '@/lib/twin/relight-sampler';
+import type { SceneId } from '@/lib/twin/scenes';
 
 const FRAME_BUFFER_LENGTH = 60;
 const GAZE_THROTTLE_MS = 33;
@@ -39,6 +42,8 @@ export interface AnimatorHandle {
   set_gaze_target(x: number, y: number): void;
   set_reduced_motion(enabled: boolean): void;
   set_mood?: (mood: string, intensity: number) => void;
+  set_glance_override_deg?: (deg: number) => void;
+  push_visitor_audio_features?: (rms: number, pitchSlope: number) => void;
 }
 
 export interface RendererStats extends FaceRendererStats {
@@ -65,10 +70,12 @@ export interface TwinStageProps {
   showTelemetry?: boolean;
   onRendererStats?: (stats: RendererStats) => void;
   onRendererFallback?: (event: RendererFallbackEvent) => void;
+  onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
   rendererOverride?: RendererKind;
   alt?: string;
   /** `'framed'` keeps the 4:5 portrait frame with VU bar; `'call'` fills the full call viewport. */
   variant?: 'framed' | 'call';
+  sceneId?: SceneId | string;
   className?: string;
 }
 
@@ -104,17 +111,22 @@ export function TwinStage({
   showTelemetry = false,
   onRendererStats,
   onRendererFallback,
+  onCanvasReady,
   rendererOverride,
   alt,
   variant = 'framed',
+  sceneId = 'warm_atelier',
   className,
 }: TwinStageProps) {
+  const [pointerOffset, setPointerOffset] = React.useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [rimLight, setRimLight] = React.useState<RimLightingUniforms | null>(null);
   const stageRef = React.useRef<HTMLDivElement | null>(null);
   const canvasHostRef = React.useRef<HTMLDivElement | null>(null);
 
   const animatorRef = React.useRef<AnimatorHandle>(animator);
   const onStatsRef = React.useRef(onRendererStats);
   const onFallbackRef = React.useRef(onRendererFallback);
+  const onCanvasReadyRef = React.useRef(onCanvasReady);
   const showTelemetryRef = React.useRef(showTelemetry);
   const fallbackTriggeredRef = React.useRef(false);
   const reducedMotionRef = React.useRef(false);
@@ -123,6 +135,7 @@ export function TwinStage({
   animatorRef.current = animator;
   onStatsRef.current = onRendererStats;
   onFallbackRef.current = onRendererFallback;
+  onCanvasReadyRef.current = onCanvasReady;
   showTelemetryRef.current = showTelemetry;
 
   const assetKind = asset.kind;
@@ -261,6 +274,8 @@ export function TwinStage({
       if (sceneReady && !reportedFirstFrame) {
         reportedFirstFrame = true;
         setFirstFrameReady(true);
+        const canvasEl = host.querySelector('canvas');
+        onCanvasReadyRef.current?.(canvasEl instanceof HTMLCanvasElement ? canvasEl : null);
       }
 
       if (sceneReady) {
@@ -388,6 +403,7 @@ export function TwinStage({
         renderer.dispose();
         renderer = null;
       }
+      onCanvasReadyRef.current?.(null);
     };
   }, [probeResolved, activeKind, assetKind, assetUrl, assetIrisUrl, assetPreviewUrl, fallbackGlbUrl]);
 
@@ -422,14 +438,49 @@ export function TwinStage({
       <div className={cn('relative h-full w-full overflow-hidden bg-void', className)}>
         <div
           ref={stageRef}
-          onPointerMove={handlePointerMove}
-          onPointerLeave={handlePointerLeave}
-          className="relative h-full w-full overflow-hidden"
-          style={{
-            background:
-              'radial-gradient(ellipse 68% 72% at 50% 42%, #23211d 0%, #121210 52%, #0b0b0a 100%)',
+          onPointerMove={(e) => {
+            handlePointerMove(e);
+            if (!reducedMotionRef.current && stageRef.current) {
+              const rect = stageRef.current.getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) {
+                setPointerOffset({
+                  x: clampNdc(((e.clientX - rect.left) / rect.width) * 2 - 1),
+                  y: clampNdc(((e.clientY - rect.top) / rect.height) * 2 - 1),
+                });
+              }
+            }
           }}
+          onPointerLeave={() => {
+            handlePointerLeave();
+            setPointerOffset({ x: 0, y: 0 });
+          }}
+          className="relative h-full w-full overflow-hidden bg-void"
+          style={
+            rimLight
+              ? ({
+                  '--scene-rim-left': rimLight.uRimLeftColor,
+                  '--scene-rim-right': rimLight.uRimRightColor,
+                } as React.CSSProperties)
+              : undefined
+          }
         >
+          {/* Real layered studio backdrop (Poly Haven CC0 + atmosphere + solar mirror) */}
+          <SceneBackdrop
+            sceneId={sceneId}
+            pointerOffset={pointerOffset}
+            onRimLightingChange={setRimLight}
+          />
+
+          {/* Subtle warm edge rim light tint derived from sampled backdrop edges */}
+          {rimLight && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-[1]"
+              style={{
+                background: `radial-gradient(ellipse 40% 60% at 14% 48%, color-mix(in srgb, ${rimLight.uRimLeftColor} ${Math.round(rimLight.uRimLeftIntensity * 100)}%, transparent) 0%, transparent 70%), radial-gradient(ellipse 40% 60% at 86% 48%, color-mix(in srgb, ${rimLight.uRimRightColor} ${Math.round(rimLight.uRimRightIntensity * 100)}%, transparent) 0%, transparent 70%)`,
+              }}
+            />
+          )}
           {/* Subtle cinema portrait reticle corners inset from viewport edges */}
           <span
             aria-hidden="true"
@@ -463,7 +514,7 @@ export function TwinStage({
           {/* Persistent full-bleed WebGL mounting node */}
           <div
             ref={canvasHostRef}
-            className="absolute inset-0 h-full w-full transition-opacity duration-[220ms] ease-detent"
+            className="absolute inset-0 z-[2] h-full w-full transition-opacity duration-[220ms] ease-detent"
             style={{ opacity: firstFrameReady ? 1 : 0 }}
           />
 
@@ -476,13 +527,13 @@ export function TwinStage({
               fetchPriority="high"
               loading="eager"
               decoding="sync"
-              className="pointer-events-none absolute inset-0 h-full w-full object-contain object-center transition-opacity duration-[220ms] ease-detent"
+              className="pointer-events-none absolute inset-0 z-[2] h-full w-full object-contain object-center transition-opacity duration-[220ms] ease-detent"
               style={{ opacity: firstFrameReady ? 0 : 1 }}
             />
           ) : (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 flex items-center justify-center caliper-dot-grid transition-opacity duration-[220ms] ease-detent"
+              className="pointer-events-none absolute inset-0 z-[2] flex items-center justify-center caliper-dot-grid transition-opacity duration-[220ms] ease-detent"
               style={{ opacity: firstFrameReady ? 0 : 1 }}
             >
               <span className="caliper-label">STAGE READY</span>
@@ -492,12 +543,12 @@ export function TwinStage({
           {/* Soft bottom legibility scrim so live captions and call dock sit effortlessly */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 bottom-0 h-48 bg-gradient-to-t from-void via-[color-mix(in_srgb,var(--bg-void)_72%,transparent)] to-transparent"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] h-48 bg-gradient-to-t from-void via-[color-mix(in_srgb,var(--bg-void)_72%,transparent)] to-transparent"
           />
           {/* Subtle top legibility scrim */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 h-24 bg-gradient-to-b from-[color-mix(in_srgb,var(--bg-void)_80%,transparent)] to-transparent"
+            className="pointer-events-none absolute inset-x-0 top-0 z-[3] h-24 bg-gradient-to-b from-[color-mix(in_srgb,var(--bg-void)_80%,transparent)] to-transparent"
           />
 
           {showTelemetry && (

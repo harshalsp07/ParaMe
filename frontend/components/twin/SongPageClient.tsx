@@ -16,8 +16,7 @@ import { ErrorBoundary } from '@/components/error-boundary';
 import { SongPlayer } from '@/components/twin/SongPlayer';
 import { TwinStage, type AnimatorHandle } from '@/components/twin/TwinStage';
 
-const DEFAULT_FALLBACK_GLB_URL =
-  'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
+const DEFAULT_FALLBACK_GLB_URL = '/models/default-avatar.glb';
 
 export interface SongPageClientProps {
   song: SongRecord;

@@ -178,7 +178,18 @@ export class SplatFaceRenderer implements FaceRenderer {
   private irisOcclusion: unknown = null;
   private activeLoadController: AbortController | null = null;
   private sceneReady = false;
+  private contextLost = false;
   private disposed = false;
+  private boundCanvas: HTMLCanvasElement | null = null;
+  private readonly onContextLost = (event: Event) => {
+    event.preventDefault?.();
+    this.contextLost = true;
+    this.sceneReady = false;
+  };
+  private readonly onContextRestored = () => {
+    this.contextLost = false;
+    this.sceneReady = this.instance !== null && !this.disposed;
+  };
 
   constructor(container: HTMLElement, options: SplatFaceRendererOptions = {}) {
     this.container = container;
@@ -273,6 +284,7 @@ export class SplatFaceRenderer implements FaceRenderer {
         }
 
         this.instance = nextInstance;
+        this.bindContextListeners();
         const initAspect =
           this.container.clientWidth > 0 && this.container.clientHeight > 0
             ? this.container.clientWidth / this.container.clientHeight
@@ -413,7 +425,25 @@ export class SplatFaceRenderer implements FaceRenderer {
   }
 
   isReady(): boolean {
-    return !this.disposed && this.instance !== null && this.sceneReady;
+    return !this.disposed && !this.contextLost && this.instance !== null && this.sceneReady;
+  }
+
+  private bindContextListeners(): void {
+    const canvas = this.container.querySelector?.('canvas');
+    if (canvas && canvas !== this.boundCanvas) {
+      this.unbindContextListeners();
+      canvas.addEventListener('webglcontextlost', this.onContextLost);
+      canvas.addEventListener('webglcontextrestored', this.onContextRestored);
+      this.boundCanvas = canvas;
+    }
+  }
+
+  private unbindContextListeners(): void {
+    if (this.boundCanvas) {
+      this.boundCanvas.removeEventListener('webglcontextlost', this.onContextLost);
+      this.boundCanvas.removeEventListener('webglcontextrestored', this.onContextRestored);
+      this.boundCanvas = null;
+    }
   }
 
   dispose(): void {
@@ -422,6 +452,7 @@ export class SplatFaceRenderer implements FaceRenderer {
     }
     this.disposed = true;
     this.sceneReady = false;
+    this.unbindContextListeners();
     this.activeLoadController?.abort();
     this.activeLoadController = null;
     if (this.instance) {

@@ -162,6 +162,7 @@ export class VoiceBus {
   private activeSentenceUsesHeadAudio = false;
   private nextSentenceStartTime = 0;
   private interruptEpoch = 0;
+  private activeGenerationEpoch = 0;
 
   // Remote WebRTC track state
   private remoteSource: MediaStreamAudioSourceNode | null = null;
@@ -261,14 +262,38 @@ export class VoiceBus {
    * and audio routes solely through the 40 ms speaker DelayNode.
    * Otherwise, audio feeds both `HeadAudio` and the 40 ms DelayNode.
    */
+  getActiveEpoch(): number {
+    return this.activeGenerationEpoch;
+  }
+
+  handleEpochFlush(epoch: number): void {
+    if (!Number.isFinite(epoch)) {
+      return;
+    }
+    const next = Math.max(this.activeGenerationEpoch, Math.floor(epoch));
+    this.activeGenerationEpoch = next;
+    this.interrupt();
+  }
+
   async playSentence(
     audio: ArrayBuffer,
     mimeType: string,
-    phonemes?: PhonemeEvent[]
+    phonemes?: PhonemeEvent[],
+    generationEpoch?: number
   ): Promise<void> {
+    if (
+      typeof generationEpoch === 'number' &&
+      generationEpoch < this.activeGenerationEpoch
+    ) {
+      return;
+    }
     const epoch = this.interruptEpoch;
     await this.unlock();
-    if (epoch !== this.interruptEpoch) {
+    if (
+      epoch !== this.interruptEpoch ||
+      (typeof generationEpoch === 'number' &&
+        generationEpoch < this.activeGenerationEpoch)
+    ) {
       return;
     }
 

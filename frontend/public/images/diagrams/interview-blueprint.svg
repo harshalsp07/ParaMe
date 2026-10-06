@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 360" width="760" height="360" role="img" aria-label="Six parts of your story: values, origin, today, boundaries, voice, and opinions">
+  <defs>
+    <radialGradient id="bp-glow" cx="50%" cy="54%" r="40%">
+      <stop offset="0%" stop-color="#FF4A1C" stop-opacity="0.22" />
+      <stop offset="60%" stop-color="#C8A27A" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FF4A1C" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="bp-poly" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF4A1C" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#C8A27A" stop-opacity="0.14" />
+    </linearGradient>
+    <pattern id="bp-dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" fill="#F2EFE6" fill-opacity="0.055" />
+    </pattern>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="759" height="359" rx="20" fill="#11110F" stroke="#F2EFE6" stroke-opacity="0.10" />
+  <rect x="1" y="1" width="758" height="358" rx="19.5" fill="url(#bp-dots)" />
+  <rect x="1" y="1" width="758" height="358" rx="19.5" fill="url(#bp-glow)" />
+
+  <text x="36" y="38" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#F2EFE6">Your six-part story</text>
+  <text x="724" y="38" text-anchor="end" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" fill="#8A877D">Guided interview</text>
+  <line x1="36" y1="54" x2="724" y2="54" stroke="#F2EFE6" stroke-opacity="0.08" />
+
+  <!-- Concentric hex rings -->
+  <g fill="none" stroke="#F2EFE6" stroke-opacity="0.09" stroke-width="1">
+    <polygon points="380,96 476,151 476,261 380,316 284,261 284,151" />
+    <polygon points="380,126 450,166 450,246 380,286 310,246 310,166" />
+    <polygon points="380,156 424,181 424,231 380,256 336,231 336,181" />
+    <line x1="380" y1="96" x2="380" y2="316" />
+    <line x1="284" y1="151" x2="476" y2="261" />
+    <line x1="476" y1="151" x2="284" y2="261" />
+  </g>
+
+  <!-- Balanced organic identity polygon -->
+  <polygon points="380,110 462,158 446,244 380,298 308,247 298,159" fill="url(#bp-poly)" stroke="#FF4A1C" stroke-width="2" stroke-linejoin="round" />
+
+  <!-- Center anchor -->
+  <circle cx="380" cy="206" r="8" fill="#181815" stroke="#F2EFE6" stroke-opacity="0.35" stroke-width="1.4" />
+  <circle cx="380" cy="206" r="3" fill="#F2EFE6" />
+
+  <!-- 6 vertex nodes -->
+  <circle cx="380" cy="110" r="6" fill="#11110F" stroke="#FF4A1C" stroke-width="2.2" />
+  <circle cx="462" cy="158" r="5.5" fill="#11110F" stroke="#C8A27A" stroke-width="2" />
+  <circle cx="446" cy="244" r="5.5" fill="#11110F" stroke="#C8A27A" stroke-width="2" />
+  <circle cx="380" cy="298" r="6" fill="#11110F" stroke="#FF4A1C" stroke-width="2.2" />
+  <circle cx="308" cy="247" r="5.5" fill="#11110F" stroke="#F2EFE6" stroke-width="2" />
+  <circle cx="298" cy="159" r="5.5" fill="#11110F" stroke="#F2EFE6" stroke-width="2" />
+
+  <!-- Spacious plain-language pillar labels -->
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+    <text x="380" y="80" text-anchor="middle" font-size="14" font-weight="600" fill="#F2EFE6">Values</text>
+    <text x="380" y="96" text-anchor="middle" font-size="11.5" fill="#9A978E">What matters most</text>
+
+    <text x="498" y="148" font-size="14" font-weight="600" fill="#F2EFE6">Origin</text>
+    <text x="498" y="165" font-size="11.5" fill="#9A978E">Where you come from</text>
+
+    <text x="498" y="254" font-size="14" font-weight="600" fill="#F2EFE6">Today</text>
+    <text x="498" y="271" font-size="11.5" fill="#9A978E">What you build &amp; love now</text>
+
+    <text x="380" y="330" text-anchor="middle" font-size="14" font-weight="600" fill="#F2EFE6">Boundaries</text>
+    <text x="380" y="346" text-anchor="middle" font-size="11.5" fill="#9A978E">What your twin won&apos;t say</text>
+
+    <text x="262" y="254" text-anchor="end" font-size="14" font-weight="600" fill="#F2EFE6">Voice</text>
+    <text x="262" y="271" text-anchor="end" font-size="11.5" fill="#9A978E">Your tone &amp; pacing</text>
+
+    <text x="262" y="148" text-anchor="end" font-size="14" font-weight="600" fill="#F2EFE6">Opinions</text>
+    <text x="262" y="165" text-anchor="end" font-size="11.5" fill="#9A978E">Your honest views</text>
+  </g>
+</svg>
