@@ -8,8 +8,12 @@ export default function AvaturnCreator({ onAvatarExported }) {
   const [glbUrl, setGlbUrl] = useState('');
   const iframeRef = useRef(null);
 
-  const avaturnSubdomain = process.env.NEXT_PUBLIC_AVATURN_SUBDOMAIN || 'demo';
-  const iframeUrl = `https://${avaturnSubdomain}.avaturn.me/iframe`;
+  const avaturnHubUrl =
+    process.env.NEXT_PUBLIC_AVATURN_HUB_URL ||
+    (process.env.NEXT_PUBLIC_AVATURN_SUBDOMAIN
+      ? `https://${process.env.NEXT_PUBLIC_AVATURN_SUBDOMAIN}.avaturn.me/iframe`
+      : 'https://hub.avaturn.me');
+  const iframeUrl = avaturnHubUrl;
 
   useEffect(() => {
     let expectedOrigin;
@@ -61,14 +65,14 @@ export default function AvaturnCreator({ onAvatarExported }) {
         <div className="caliper-panel p-6 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="space-y-1.5 max-w-xl">
-              <div className="caliper-label">FALLBACK MESH BUILDER</div>
+              <div className="caliper-label">OPTIONAL THIRD-PARTY MESH BUILDER</div>
               <h4 className="text-sm font-semibold text-ink-primary flex items-center gap-2">
                 <Camera className="w-4 h-4 text-signal" />
                 <span>Avaturn GLB Avatar (52 ARKit Blendshapes)</span>
               </h4>
               <p className="text-xs text-ink-secondary leading-relaxed">
-                Generates a standard rigged GLB mesh used as automatic fallback when Gaussian splat
-                rendering is unavailable or disabled on low-end GPUs.
+                Uses Avaturn&apos;s current hub (demo.avaturn.me was retired). Prefer the self-hosted
+                Local ARKit-52 GLB Builder above or the ParaMe Capture Android app for offline control.
               </p>
             </div>
             <button

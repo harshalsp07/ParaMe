@@ -74,7 +74,7 @@ export function LandingSongGallery({ songs, handle }: LandingSongGalleryProps) {
   }
 
   return (
-    <div className="grid gap-4 md:grid-cols-2">
+    <div className="grid min-w-0 gap-4 md:grid-cols-2">
       {songs.map((song) => {
         const songHandle = song.persona_handle || handle;
         const playCount = playsById[song.id] ?? song.plays ?? 0;
@@ -82,17 +82,17 @@ export function LandingSongGallery({ songs, handle }: LandingSongGalleryProps) {
         return (
           <article
             key={song.id}
-            className="caliper-panel flex flex-col justify-between gap-4 p-4"
+            className="caliper-panel flex min-w-0 flex-col justify-between gap-4 p-4"
           >
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
+            <div className="flex min-w-0 items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
                 <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted tabular-nums">
                   {formatDuration(song.duration_s)} · {playCount}{' '}
                   {playCount === 1 ? 'PLAY' : 'PLAYS'}
                 </div>
                 <Link
                   href={`/u/${encodeURIComponent(songHandle)}/songs/${encodeURIComponent(song.id)}`}
-                  className="mt-1 inline-flex items-center gap-1 text-sm font-semibold text-ink-primary hover:text-signal transition-colors duration-150 ease-detent"
+                  className="mt-1 flex min-w-0 items-center gap-1 text-sm font-semibold text-ink-primary hover:text-signal transition-colors duration-150 ease-detent"
                 >
                   <span className="truncate">{song.title || 'Untitled track'}</span>
                   <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -107,6 +107,7 @@ export function LandingSongGallery({ songs, handle }: LandingSongGalleryProps) {
             <SongPlayer
               song={song}
               voiceBus={voiceBus}
+              hideHeader
               onPlayStarted={handlePlayStarted}
             />
           </article>

@@ -2,8 +2,8 @@
 
 import * as React from 'react';
 import Link from 'next/link';
-import { Room, RoomEvent, Track, type RemoteTrack, type TranscriptionSegment } from 'livekit-client';
-import { X } from 'lucide-react';
+import type { Room, RemoteTrack, TranscriptionSegment } from 'livekit-client';
+import { Check, Info, Share2, Sparkles, X } from 'lucide-react';
 import {
   api,
   type AvatarMetadataResponse,
@@ -27,10 +27,22 @@ import { ChatPanel, type ChatMessageItem } from '@/components/twin/ChatPanel';
 import { SingPanel } from '@/components/twin/SingPanel';
 import { MemoryCard } from '@/components/twin/MemoryCard';
 import { MemoryDrawer } from '@/components/twin/MemoryDrawer';
+import { NoiseModePill } from '@/components/twin/NoiseModePill';
+import { ScenePicker } from '@/components/twin/ScenePicker';
+import { ClipRecorder } from '@/components/twin/ClipRecorder';
+import { getSceneById, type SceneId } from '@/lib/twin/scenes';
+import { SpatialRoomAudio } from '@/lib/audio/spatial-room-audio';
+import { applyCaliperTheme } from '@/components/ThemeToggle';
+import { parseTwinStateMessage } from '@/lib/twin/protocol';
+import {
+  buildMicConstraints,
+  probeAmbientNoiseFloor,
+  subscribeAudioDeviceChanges,
+  type NoiseMode,
+} from '@/lib/audio/room-calibration';
 import { cn } from '@/lib/utils';
 
-const DEFAULT_FALLBACK_GLB_URL =
-  'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
+const DEFAULT_FALLBACK_GLB_URL = '/models/default-avatar.glb';
 const IDLE_NUDGE_MS = 20_000;
 const GAZE_COMPOSER_X = 0.55;
 const GAZE_COMPOSER_Y = -0.5;
@@ -41,6 +53,12 @@ export interface PublicTwinClientProps {
   initialAvatar?: AvatarMetadataResponse | null;
   initialSongId?: string | null;
   initialAction?: string | null;
+  initialScene?: string | null;
+  initialTheme?: string | null;
+  initialGreeting?: string | null;
+  initialPrompt?: string | null;
+  compact?: boolean;
+  isEmbed?: boolean;
 }
 
 function createNoopAnimator(): AnimatorHandle {
@@ -120,6 +138,12 @@ export default function PublicTwinClient({
   initialAvatar = null,
   initialSongId = null,
   initialAction = null,
+  initialScene = null,
+  initialTheme = null,
+  initialGreeting = null,
+  initialPrompt = null,
+  compact = false,
+  isEmbed = false,
 }: PublicTwinClientProps) {
   const handle = username.trim().toLowerCase();
   const initialDisplayName =
@@ -139,7 +163,7 @@ export default function PublicTwinClient({
   const callEpochRef = React.useRef(0);
 
   const [activePanel, setActivePanel] = React.useState<ActivePanel>(
-    initialSongId ? 'sing' : 'none'
+    initialSongId ? 'sing' : initialPrompt ? 'chat' : 'none'
   );
   const [mode, setMode] = React.useState<ModeName>('idle');
   const [mood, setMood] = React.useState<string>('neutral');
@@ -149,7 +173,33 @@ export default function PublicTwinClient({
   // LiveKit call state
   const [callState, setCallState] = React.useState<'idle' | 'connecting' | 'connected'>('idle');
   const [muted, setMuted] = React.useState(false);
+  const [noiseMode, setNoiseMode] = React.useState<NoiseMode>('auto');
+  const [ambientDb, setAmbientDb] = React.useState<number | null>(null);
+  const [pttActive, setPttActive] = React.useState(false);
+  const [echoWarning, setEchoWarning] = React.useState(false);
+  const [sceneId, setSceneId] = React.useState<SceneId>(() =>
+    initialScene ? getSceneById(initialScene).id : 'warm_atelier'
+  );
+  const [ambienceEnabled, setAmbienceEnabled] = React.useState(false);
+  const spatialAudioRef = React.useRef<SpatialRoomAudio | null>(null);
+  const audioCtxRef = React.useRef<AudioContext | null>(null);
+  const [watermarkTier, setWatermarkTier] = React.useState<string>('disclosure_only');
   const [callError, setCallError] = React.useState<string | null>(null);
+  const [shareCopied, setShareCopied] = React.useState(false);
+  const [showAboutPopover, setShowAboutPopover] = React.useState(false);
+  const [showScenePopover, setShowScenePopover] = React.useState(false);
+  const stageCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const getStageCanvas = React.useCallback(() => stageCanvasRef.current, []);
+  const handleShareTwin = React.useCallback(async () => {
+    if (typeof window === 'undefined') return;
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setShareCopied(true);
+      window.setTimeout(() => setShareCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable in restricted contexts.
+    }
+  }, []);
   const roomRef = React.useRef<Room | null>(null);
   const activeRemoteTrackIdRef = React.useRef<string | null>(null);
 
@@ -158,10 +208,12 @@ export default function PublicTwinClient({
     {
       id: 'welcome',
       sender: 'twin',
-      text: `Hey, I'm ${initialDisplayName}'s AI twin. Tap Talk for a live voice call, or type a message below.`,
+      text:
+        initialGreeting?.trim() ||
+        `Hey, I'm ${initialDisplayName}'s AI twin. Tap Talk for a live voice call, or type a message below.`,
     },
   ]);
-  const [chatInput, setChatInput] = React.useState('');
+  const [chatInput, setChatInput] = React.useState(() => initialPrompt?.trim() || '');
   const [isStreaming, setIsStreaming] = React.useState(false);
   const [chatError, setChatError] = React.useState<string | null>(null);
   const [sessionId, setSessionId] = React.useState<string | null>(null);
@@ -213,6 +265,14 @@ export default function PublicTwinClient({
       set_mood: (nextMood, intensity) => {
         const target = wasmAnimatorRef.current ?? noop;
         target.set_mood?.(nextMood, intensity);
+      },
+      set_glance_override_deg: (deg) => {
+        const target = wasmAnimatorRef.current ?? noop;
+        target.set_glance_override_deg?.(deg);
+      },
+      push_visitor_audio_features: (rms, pitchSlope) => {
+        const target = wasmAnimatorRef.current ?? noop;
+        target.push_visitor_audio_features?.(rms, pitchSlope);
       },
     };
   }
@@ -298,6 +358,106 @@ export default function PublicTwinClient({
       setShowTalkReadyPrompt(false);
     }
   }, [callState]);
+
+  // Persist scene choice & honor ?scene= / ?theme= URL parameters
+  React.useEffect(() => {
+    if (initialTheme === 'ceramic' || initialTheme === 'obsidian') {
+      applyCaliperTheme(initialTheme);
+    }
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const paramScene = params.get('scene') || initialScene;
+    if (paramScene) {
+      setSceneId(getSceneById(paramScene).id);
+      return;
+    }
+    try {
+      const saved = window.localStorage.getItem(`parame:scene:${handle}`);
+      if (saved) {
+        setSceneId(getSceneById(saved).id);
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [handle, initialScene, initialTheme]);
+
+  const handleSelectScene = React.useCallback(
+    (next: SceneId) => {
+      setSceneId(next);
+      try {
+        window.localStorage.setItem(`parame:scene:${handle}`, next);
+      } catch {
+        // Ignore storage errors.
+      }
+    },
+    [handle]
+  );
+
+  // Opt-in SpatialRoomAudio: loads IR & ambient loop lazily only when toggled on
+  React.useEffect(() => {
+    if (!ambienceEnabled) {
+      spatialAudioRef.current?.stopAmbient();
+      return;
+    }
+    let cancelled = false;
+    try {
+      const AudioCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtor) {
+        return;
+      }
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new AudioCtor();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      if (!spatialAudioRef.current) {
+        spatialAudioRef.current = new SpatialRoomAudio(ctx);
+      }
+      const cfg = getSceneById(sceneId);
+      const bus = spatialAudioRef.current;
+      if (cfg.irUrl) {
+        void bus.loadImpulseResponse(cfg.irUrl).catch(() => {});
+      }
+      if (cfg.ambientLoopUrl) {
+        void bus.loadAmbientLoop(cfg.ambientLoopUrl).catch(() => {
+          if (!cancelled) {
+            setAmbienceEnabled(false);
+          }
+        });
+      }
+    } catch {
+      setAmbienceEnabled(false);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [ambienceEnabled, sceneId]);
+
+  React.useEffect(() => {
+    if (!ambienceEnabled || !spatialAudioRef.current) {
+      return;
+    }
+    spatialAudioRef.current.setSpeaking(
+      playbackState === 'speaking' || playbackState === 'singing'
+    );
+  }, [ambienceEnabled, playbackState]);
+
+  React.useEffect(() => {
+    return () => {
+      spatialAudioRef.current?.dispose();
+      spatialAudioRef.current = null;
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        void audioCtxRef.current.close().catch(() => {});
+      }
+      audioCtxRef.current = null;
+    };
+  }, []);
 
   // Returning-visitor greeting (shown once per session via localStorage/sessionStorage)
   React.useEffect(() => {
@@ -535,6 +695,22 @@ export default function PublicTwinClient({
         }
       }
 
+      if (type === 'echo_warning') {
+        setEchoWarning(Boolean(payload.active ?? true));
+      }
+
+      const parsed = parseTwinStateMessage(payload);
+      if (parsed?.type === 'audio_epoch_flush') {
+        voiceBusRef.current?.handleEpochFlush(parsed.epoch);
+      } else if (parsed?.type === 'scene_switch') {
+        handleSelectScene(getSceneById(parsed.scene_id).id);
+      } else if (parsed?.type === 'provenance_badge') {
+        setWatermarkTier(parsed.watermark_tier);
+      } else if (parsed?.type === 'show_card') {
+        animatorProxyRef.current?.set_glance_override_deg?.(parsed.glance_deg ?? 12);
+        window.setTimeout(() => animatorProxyRef.current?.set_glance_override_deg?.(0), 2200);
+      }
+
       if (typeof payload.mode === 'string') {
         const candidate = payload.mode.toLowerCase();
         if (
@@ -550,7 +726,7 @@ export default function PublicTwinClient({
     } catch {
       // Ignore malformed data channel messages.
     }
-  }, []);
+  }, [handleSelectScene]);
 
   const handleToggleTalk = React.useCallback(async () => {
     hasInteractedRef.current = true;
@@ -582,6 +758,11 @@ export default function PublicTwinClient({
       if (!tokenRes.data?.token || !tokenRes.data?.livekit_url) {
         setCallError(tokenRes.error || 'Voice call is currently unavailable.');
         setCallState('idle');
+        return;
+      }
+
+      const { Room, RoomEvent, Track } = await import('livekit-client');
+      if (!mountedRef.current || epoch !== callEpochRef.current) {
         return;
       }
 
@@ -736,11 +917,10 @@ export default function PublicTwinClient({
         return;
       }
 
-      await room.localParticipant.setMicrophoneEnabled(true, {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
+      const micConstraints = buildMicConstraints({
+        cloudBvcActive: true,
       });
+      await room.localParticipant.setMicrophoneEnabled(true, micConstraints);
       if (!mountedRef.current || epoch !== callEpochRef.current) {
         if (roomRef.current === room) {
           roomRef.current = null;
@@ -751,7 +931,33 @@ export default function PublicTwinClient({
       }
 
       setMuted(false);
+      setEchoWarning(false);
       setCallState('connected');
+
+      // Probe ambient noise floor once after connecting to suggest noisy_room automatically.
+      const micTrack = room.localParticipant
+        .getTrackPublication?.(Track.Source.Microphone)
+        ?.track?.mediaStreamTrack;
+      if (micTrack && typeof MediaStream !== 'undefined') {
+        void probeAmbientNoiseFloor(new MediaStream([micTrack]), 1500)
+          .then(({ dbfs, recommendedMode }) => {
+            if (!mountedRef.current || epoch !== callEpochRef.current) {
+              return;
+            }
+            setAmbientDb(dbfs);
+            if (recommendedMode === 'noisy_room') {
+              setNoiseMode('noisy_room');
+              const encoded = new TextEncoder().encode(
+                JSON.stringify({ type: 'noise_mode_set', mode: 'noisy_room' })
+              );
+              void room.localParticipant.publishData(encoded, {
+                reliable: true,
+                topic: 'twin.state',
+              });
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       const isCurrentAttempt = mountedRef.current && epoch === callEpochRef.current;
       if (localRoom && roomRef.current === localRoom) {
@@ -931,7 +1137,108 @@ export default function PublicTwinClient({
     [handle, messages, resetIdleTimer, sessionId, speakReplies]
   );
 
-  // Global keyboard shortcuts: T talk, M mute, Space stop/interrupt, Esc close panel
+  const publishTwinState = React.useCallback((payload: Record<string, unknown>) => {
+    const room = roomRef.current;
+    if (!room || !room.localParticipant?.publishData) {
+      return;
+    }
+    try {
+      const encoded = new TextEncoder().encode(JSON.stringify(payload));
+      void room.localParticipant.publishData(encoded, {
+        reliable: true,
+        topic: 'twin.state',
+      });
+    } catch {
+      // Ignore transient data-channel failures.
+    }
+  }, []);
+
+  const handleNoiseModeChange = React.useCallback(
+    (nextMode: NoiseMode) => {
+      setNoiseMode(nextMode);
+      if (nextMode !== 'push_to_talk') {
+        setPttActive(false);
+      }
+      publishTwinState({ type: 'noise_mode_set', mode: nextMode });
+    },
+    [publishTwinState]
+  );
+
+  // Rebind mic constraints cleanly on Bluetooth/AirPods device change & auto-mute on hidden tab.
+  React.useEffect(() => {
+    if (callState !== 'connected') {
+      return;
+    }
+    const unsubDevices = subscribeAudioDeviceChanges(() => {
+      const room = roomRef.current;
+      if (room && !muted) {
+        void room.localParticipant
+          .setMicrophoneEnabled(true, buildMicConstraints({ cloudBvcActive: true }))
+          .catch(() => {});
+      }
+    });
+    const onVisibility = () => {
+      if (document.hidden && !muted) {
+        void roomRef.current?.localParticipant
+          .setMicrophoneEnabled(false)
+          .then(() => {
+            if (mountedRef.current) setMuted(true);
+          })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      unsubDevices();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [callState, muted]);
+
+  // Origin-checked postMessage bridge for embed widget
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || (!isEmbed && window.parent === window)) {
+      return;
+    }
+    const allowedOrigin = (() => {
+      try {
+        return document.referrer ? new URL(document.referrer).origin : window.location.origin;
+      } catch {
+        return window.location.origin;
+      }
+    })();
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== allowedOrigin && event.origin !== window.location.origin) {
+        return;
+      }
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || typeof data !== 'object' || typeof data.type !== 'string') {
+        return;
+      }
+      if (data.type === 'parame:ask' && typeof data.text === 'string' && data.text.trim()) {
+        void handleSendMessage(data.text.trim());
+      } else if (data.type === 'parame:setScene' && typeof data.scene === 'string') {
+        handleSelectScene(getSceneById(data.scene).id);
+      } else if (
+        data.type === 'parame:setTheme' &&
+        (data.theme === 'ceramic' || data.theme === 'obsidian')
+      ) {
+        applyCaliperTheme(data.theme);
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    if (window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage({ type: 'parame:ready', handle }, allowedOrigin);
+      } catch {
+        // Cross-origin frame communication unavailable.
+      }
+    }
+    return () => window.removeEventListener('message', onMessage);
+  }, [handle, handleSelectScene, handleSendMessage, isEmbed]);
+
+  // Global keyboard shortcuts: T talk, M mute, Space PTT/stop, Esc close panel
   const canStop = isStreaming || playbackState === 'speaking' || playbackState === 'singing';
 
   React.useEffect(() => {
@@ -940,6 +1247,12 @@ export default function PublicTwinClient({
         return;
       }
       if (event.key === 'Escape') {
+        if (showAboutPopover) {
+          setShowAboutPopover(false);
+        }
+        if (showScenePopover) {
+          setShowScenePopover(false);
+        }
         if (activeMemoryCard) {
           setActiveMemoryCard(null);
         }
@@ -958,13 +1271,32 @@ export default function PublicTwinClient({
       } else if (lower === 'm' && callState === 'connected') {
         event.preventDefault();
         void handleToggleMute();
+      } else if (
+        event.code === 'Space' &&
+        callState === 'connected' &&
+        noiseMode === 'push_to_talk' &&
+        !event.repeat
+      ) {
+        event.preventDefault();
+        setPttActive(true);
+        publishTwinState({ type: 'ptt_gate', active: true });
       } else if (event.code === 'Space' && canStop) {
         event.preventDefault();
         handleStop();
       }
     };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === 'Space' && noiseMode === 'push_to_talk' && pttActive) {
+        setPttActive(false);
+        publishTwinState({ type: 'ptt_gate', active: false });
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
   }, [
     activeMemoryCard,
     activePanel,
@@ -973,6 +1305,11 @@ export default function PublicTwinClient({
     handleStop,
     handleToggleMute,
     handleToggleTalk,
+    noiseMode,
+    pttActive,
+    publishTwinState,
+    showAboutPopover,
+    showScenePopover,
   ]);
 
   const panelOpen = activePanel !== 'none';
@@ -1051,6 +1388,10 @@ export default function PublicTwinClient({
               mode={mode}
               mood={mood}
               moodIntensity={moodIntensity}
+              sceneId={sceneId}
+              onCanvasReady={(canvas) => {
+                stageCanvasRef.current = canvas;
+              }}
               alt={`${displayName}'s AI twin portrait`}
               className="h-full w-full"
             />
@@ -1059,7 +1400,7 @@ export default function PublicTwinClient({
 
         {/* Minimal floating top bar */}
         <header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4">
-          <div className="pointer-events-auto flex min-w-0 items-center gap-2.5 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-3.5 py-1.5 backdrop-blur-md">
+          <div className="pointer-events-auto relative flex min-w-0 items-center gap-2.5 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-3.5 py-1.5 backdrop-blur-md">
             <Link
               href="/"
               className="shrink-0 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-ink-muted transition-colors duration-150 ease-detent hover:text-ink-primary"
@@ -1073,9 +1414,51 @@ export default function PublicTwinClient({
             <span className="hidden truncate font-mono text-[11px] text-ink-muted sm:inline">
               @{handle}
             </span>
+            {bio && !compact && (
+              <button
+                type="button"
+                aria-expanded={showAboutPopover}
+                aria-label={`About ${displayName}`}
+                onClick={() => {
+                  setShowAboutPopover((prev) => !prev);
+                  setShowScenePopover(false);
+                }}
+                className={cn(
+                  'inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-colors duration-150 ease-detent',
+                  showAboutPopover
+                    ? 'border-strong bg-raised text-ink-primary'
+                    : 'border-transparent text-ink-muted hover:border-hairline hover:text-ink-primary'
+                )}
+              >
+                <Info className="h-3 w-3" aria-hidden="true" />
+              </button>
+            )}
+            {showAboutPopover && bio && (
+              <div
+                role="dialog"
+                aria-label={`About ${displayName}`}
+                className="absolute left-0 top-full mt-2 w-72 rounded-[var(--radius-card)] border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_94%,transparent)] p-4 text-left shadow-2xl backdrop-blur-md sm:w-80"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[13px] font-semibold text-ink-primary">{displayName}</div>
+                    <div className="font-mono text-[11px] text-ink-muted">@{handle}</div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Close about panel"
+                    onClick={() => setShowAboutPopover(false)}
+                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-muted hover:bg-raised hover:text-ink-primary"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+                <p className="mt-2.5 text-[13px] leading-relaxed text-ink-secondary">{bio}</p>
+              </div>
+            )}
           </div>
 
-          <div className="pointer-events-auto flex shrink-0 items-center gap-2">
+          <div className="pointer-events-auto relative flex shrink-0 items-center gap-2">
             {(callState === 'connected' || mode !== 'idle') && (
               <span
                 className={cn(
@@ -1106,9 +1489,93 @@ export default function PublicTwinClient({
                 )}
               </span>
             )}
-            <span className="inline-flex items-center rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary backdrop-blur-md">
+            {!compact && (
+              <button
+                type="button"
+                aria-expanded={showScenePopover}
+                aria-label="Change room and ambience"
+                onClick={() => {
+                  setShowScenePopover((prev) => !prev);
+                  setShowAboutPopover(false);
+                }}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] backdrop-blur-md transition-colors',
+                  showScenePopover
+                    ? 'border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_92%,transparent)] text-ink-primary'
+                    : 'border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] text-ink-secondary hover:border-strong hover:text-ink-primary'
+                )}
+              >
+                <Sparkles className="h-3 w-3" aria-hidden="true" />
+                <span className="hidden sm:inline">Scene</span>
+              </button>
+            )}
+            {!isEmbed && !compact && (
+              <>
+                <ClipRecorder
+                  getCanvas={getStageCanvas}
+                  className="hidden sm:inline-flex"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleShareTwin()}
+                  aria-label="Share twin link"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-secondary backdrop-blur-md transition-colors hover:border-strong hover:text-ink-primary"
+                >
+                  {shareCopied ? (
+                    <>
+                      <Check className="h-3 w-3 text-state-live" aria-hidden="true" />
+                      <span className="hidden sm:inline">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Share2 className="h-3 w-3" aria-hidden="true" />
+                      <span className="hidden sm:inline">Share</span>
+                    </>
+                  )}
+                </button>
+              </>
+            )}
+            <span
+              title={
+                watermarkTier === 'audioseal'
+                  ? 'AI Twin · AudioSeal provenance enabled'
+                  : 'AI Twin · Spoken & visual disclosure active'
+              }
+              className="inline-flex items-center rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary backdrop-blur-md"
+            >
               AI TWIN
             </span>
+            {showScenePopover && !compact && (
+              <div
+                role="dialog"
+                aria-label="Room scene and ambience"
+                className="absolute right-0 top-full mt-2 z-40 rounded-[var(--radius-card)] border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_94%,transparent)] p-2.5 shadow-2xl backdrop-blur-md"
+              >
+                <div className="mb-2 flex items-center justify-between gap-4 px-1">
+                  <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
+                    Room &amp; Ambience
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Close scene menu"
+                    onClick={() => setShowScenePopover(false)}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-ink-muted hover:bg-raised hover:text-ink-primary"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+                <ScenePicker
+                  activeSceneId={sceneId}
+                  ambienceEnabled={ambienceEnabled}
+                  onToggleAmbience={() => setAmbienceEnabled((prev) => !prev)}
+                  onSelect={(next) => {
+                    handleSelectScene(next);
+                    publishTwinState({ type: 'scene_switch', scene_id: next, transition_ms: 1200 });
+                  }}
+                  className="max-w-[280px] rounded-[var(--radius-control)] border-0 bg-transparent p-0 backdrop-blur-none sm:max-w-none"
+                />
+              </div>
+            )}
           </div>
         </header>
 
@@ -1173,12 +1640,6 @@ export default function PublicTwinClient({
 
         {/* Bottom floating caption strip + single-row pill call dock */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2.5 px-3 pb-4 sm:gap-3 sm:px-6 sm:pb-6">
-          {bio && !panelOpen && !captionText && callState === 'idle' && (
-            <p className="hidden max-w-lg rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_72%,transparent)] px-4 py-1.5 text-center text-[12px] leading-relaxed text-ink-secondary backdrop-blur-md sm:block sm:text-[13px]">
-              {bio}
-            </p>
-          )}
-
           {captionText && (
             <Captions
               text={captionText}
@@ -1189,17 +1650,16 @@ export default function PublicTwinClient({
             />
           )}
 
-          {showIdleNudge && activePanel === 'none' && callState === 'idle' && (
-            <button
-              type="button"
-              onClick={() => {
-                resetIdleTimer();
-                setActivePanel('chat');
-              }}
-              className="pointer-events-auto rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_86%,transparent)] px-3.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted backdrop-blur-md transition-colors duration-150 ease-detent hover:border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] hover:text-ink-primary"
-            >
-              Say hello or ask {displayName} anything
-            </button>
+          {callState === 'connected' && (
+            <div className="pointer-events-auto">
+              <NoiseModePill
+                mode={noiseMode}
+                onChange={handleNoiseModeChange}
+                ambientDb={ambientDb}
+                pttActive={pttActive}
+                echoWarning={echoWarning}
+              />
+            </div>
           )}
 
           <div className="pointer-events-auto max-w-full">

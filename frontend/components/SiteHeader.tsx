@@ -4,9 +4,10 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { ArrowRight, Menu, X } from 'lucide-react';
 import { BrandWordmark } from '@/components/BrandMark';
+import { ThemeToggle } from '@/components/ThemeToggle';
 import { cn } from '@/lib/utils';
 
-export type SiteRoute = 'home' | 'about' | 'docs';
+export type SiteRoute = 'home' | 'about' | 'docs' | 'benchmarks' | 'trust';
 
 export interface SiteHeaderProps {
   active?: SiteRoute;
@@ -36,9 +37,9 @@ export function SiteHeader({ active = 'home', featuredHandle = 'harshal' }: Site
       <div className="pointer-events-auto mx-auto max-w-6xl">
         <div
           className={cn(
-            'flex items-center justify-between gap-3 rounded-full border border-[rgba(242,239,230,0.12)]',
-            'bg-[color-mix(in_srgb,var(--bg-chassis)_84%,transparent)] px-3 py-2 sm:px-4',
-            'shadow-[0_14px_40px_rgba(0,0,0,0.45)] backdrop-blur-xl'
+            'flex items-center justify-between gap-3 rounded-full border border-strong',
+            'bg-[color-mix(in_srgb,var(--bg-chassis)_88%,transparent)] px-3 py-2 sm:px-4',
+            'shadow-[0_14px_40px_rgba(0,0,0,0.22)] backdrop-blur-xl'
           )}
         >
           {/* Twin-echo mark + wordmark */}
@@ -53,14 +54,14 @@ export function SiteHeader({ active = 'home', featuredHandle = 'harshal' }: Site
           {/* Segmented center navigation rail */}
           <nav
             aria-label="Primary navigation"
-            className="hidden items-center gap-0.5 rounded-full border border-hairline bg-[rgba(11,11,10,0.58)] p-1 md:flex"
+            className="hidden items-center gap-0.5 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-well)_82%,transparent)] p-1 md:flex"
           >
             {navItems.map((item) => {
               const isActive = item.route !== undefined && item.route === active;
               const cls = cn(
                 'rounded-full px-3.5 py-1.5 text-[12.5px] font-medium transition-colors duration-150 ease-detent whitespace-nowrap',
                 isActive
-                  ? 'bg-raised text-ink-primary shadow-[inset_0_0_0_1px_rgba(242,239,230,0.10)]'
+                  ? 'bg-raised text-ink-primary shadow-[inset_0_0_0_1px_var(--border-hairline)]'
                   : 'text-ink-secondary hover:text-ink-primary'
               );
               if (item.anchor) {
@@ -85,6 +86,7 @@ export function SiteHeader({ active = 'home', featuredHandle = 'harshal' }: Site
 
           {/* Right actions */}
           <div className="flex items-center gap-1.5 sm:gap-2">
+            <ThemeToggle compact className="hidden rounded-full sm:inline-flex" />
             <Link
               href="/sign-in"
               className="hidden rounded-full px-3 py-1.5 text-[12.5px] font-medium text-ink-secondary transition-colors duration-150 hover:bg-well hover:text-ink-primary sm:inline-flex"
@@ -123,7 +125,7 @@ export function SiteHeader({ active = 'home', featuredHandle = 'harshal' }: Site
         {mobileOpen && (
           <nav
             aria-label="Mobile navigation"
-            className="mt-2 rounded-[20px] border border-[rgba(242,239,230,0.12)] bg-[color-mix(in_srgb,var(--bg-chassis)_96%,transparent)] p-3 shadow-[0_20px_50px_rgba(0,0,0,0.55)] backdrop-blur-xl md:hidden"
+            className="mt-2 rounded-[20px] border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_96%,transparent)] p-3 shadow-[0_20px_50px_rgba(0,0,0,0.32)] backdrop-blur-xl md:hidden"
           >
             <div className="grid grid-cols-2 gap-1.5">
               {navItems.map((item) => {
@@ -159,18 +161,33 @@ export function SiteHeader({ active = 'home', featuredHandle = 'harshal' }: Site
                 );
               })}
             </div>
-            <div className="mt-3 flex items-center gap-2 border-t border-hairline pt-3">
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-hairline pt-3">
+              <ThemeToggle className="rounded-[12px]" />
+              <Link
+                href="/benchmarks"
+                onClick={() => setMobileOpen(false)}
+                className="rounded-[12px] border border-hairline px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-well hover:text-ink-primary"
+              >
+                Benchmarks
+              </Link>
+              <Link
+                href="/trust"
+                onClick={() => setMobileOpen(false)}
+                className="rounded-[12px] border border-hairline px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-well hover:text-ink-primary"
+              >
+                Trust
+              </Link>
               <Link
                 href="/sign-in"
                 onClick={() => setMobileOpen(false)}
-                className="flex-1 rounded-[12px] border border-strong py-2.5 text-center text-sm font-medium text-ink-primary hover:bg-well"
+                className="flex-1 rounded-[12px] border border-strong py-2 text-center text-sm font-medium text-ink-primary hover:bg-well"
               >
                 Sign in
               </Link>
               <Link
                 href="/dashboard/onboarding"
                 onClick={() => setMobileOpen(false)}
-                className="flex-1 rounded-[12px] bg-raised py-2.5 text-center text-sm font-medium text-ink-primary hover:bg-well"
+                className="flex-1 rounded-[12px] bg-raised py-2 text-center text-sm font-medium text-ink-primary hover:bg-well"
               >
                 Build yours
               </Link>

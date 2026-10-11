@@ -6,6 +6,9 @@ import { TextEncoder, TextDecoder } from 'util';
 import { ReadableStream } from 'stream/web';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import '@testing-library/jest-dom';
+import { SingPanel } from '@/components/twin/SingPanel';
+import { SongPlayer } from '@/components/twin/SongPlayer';
+import type { VoiceBus } from '@/lib/twin/voice-bus';
 
 if (typeof globalThis.TextEncoder === 'undefined') {
   globalThis.TextEncoder = TextEncoder as unknown as typeof globalThis.TextEncoder;
@@ -376,7 +379,7 @@ describe('PublicTwin experience (/u/[username])', () => {
     expect(mockVoiceBus.unlock).toHaveBeenCalled();
     expect(mockSetMicrophoneEnabled).toHaveBeenCalledWith(true, {
       echoCancellation: true,
-      noiseSuppression: true,
+      noiseSuppression: false,
       autoGainControl: true,
     });
 
@@ -855,5 +858,115 @@ describe('PublicTwin experience (/u/[username])', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /dismiss talk prompt/i }));
     expect(screen.queryByText(/Ready to talk — press Talk or T/i)).not.toBeInTheDocument();
+  });
+
+  it('SingPanel uses api.jobs.track recovery and refreshes gallery when song completes', async () => {
+    const newSong = {
+      id: 'song-new-1',
+      persona_handle: 'harshalsp',
+      title: 'Recovered Song',
+      lyrics: '[Verse]\nRain on the screen',
+      lyric_timings: [{ line: 'Rain on the screen', start_s: 0.0, end_s: 4.0 }],
+      mix_url: 'https://cdn.example.com/mix.opus',
+      vocals_url: null,
+      expressions_url: null,
+      cover_url: null,
+      duration_s: 35,
+      status: 'ready',
+      plays: 0,
+    };
+
+    const listSpy = jest
+      .spyOn(api.songs, 'list')
+      .mockResolvedValueOnce({ data: { songs: [], count: 0 }, error: null })
+      .mockResolvedValueOnce({ data: { songs: [newSong], count: 1 }, error: null });
+    const createSpy = jest.spyOn(api.songs, 'create').mockResolvedValue({
+      status: 200,
+      data: {
+        song: { ...newSong, status: 'queued', mix_url: null },
+        job_id: 'job-sing-99',
+        cached: false,
+      },
+      error: null,
+    });
+    const getSpy = jest.spyOn(api.songs, 'get').mockResolvedValue({
+      data: newSong,
+      error: null,
+    });
+    const trackSpy = jest
+      .spyOn(api.jobs, 'track')
+      .mockImplementation(async (_jobId, onEvent) => {
+        onEvent({ type: 'progress', job_id: 'job-sing-99', status: 'running', stage: 'composing', progress: 0.3 });
+        onEvent({ type: 'done', job_id: 'job-sing-99', status: 'completed', stage: 'completed', progress: 1 });
+        return null;
+      });
+
+    render(
+      <SingPanel
+        username="harshalsp"
+        voiceBus={null}
+        onClose={() => {}}
+      />
+    );
+
+    fireEvent.change(screen.getByLabelText(/topic/i), { target: { value: 'Rain on the screen' } });
+    fireEvent.click(screen.getByRole('button', { name: /compose song/i }));
+
+    await waitFor(() => {
+      expect(trackSpy).toHaveBeenCalledWith('job-sing-99', expect.any(Function), expect.any(AbortSignal));
+      expect(screen.getAllByText('Recovered Song').length).toBeGreaterThanOrEqual(1);
+    });
+    expect(getSpy).toHaveBeenCalledWith('song-new-1');
+
+    listSpy.mockRestore();
+    createSpy.mockRestore();
+    getSpy.mockRestore();
+    trackSpy.mockRestore();
+  });
+
+  it('SongPlayer highlights line-level {line, start_s, end_s} karaoke timings', async () => {
+    const fakeBus = {
+      onPlaybackState: () => () => {},
+      playSong: jest.fn(async () => ({
+        durationMs: 10_000,
+        getCurrentTimeMs: () => 2500,
+        pause: () => {},
+        play: async () => {},
+        seek: () => {},
+        dispose: () => {},
+      })),
+    };
+
+    render(
+      <SongPlayer
+        song={{
+          id: 'song-karaoke',
+          persona_handle: 'harshal',
+          title: 'Karaoke Sync Test',
+          lyrics: '[Verse]\nLine one\nLine two',
+          lyric_timings: [
+            { line: 'Line one', start_s: 0.0, end_s: 2.0 },
+            { line: 'Line two', start_s: 2.0, end_s: 5.0 },
+          ],
+          mix_url: 'https://cdn.example.com/karaoke.opus',
+          vocals_url: null,
+          expressions_url: null,
+          cover_url: null,
+          duration_s: 10,
+          status: 'ready',
+          plays: 1,
+        }}
+        voiceBus={fakeBus as unknown as VoiceBus}
+      />
+    );
+
+    const slider = screen.getByRole('slider', { name: /seek song playback/i });
+    fireEvent.change(slider, { target: { value: '3000' } });
+
+    await waitFor(() => {
+      const activeLine = screen.getByText('Line two');
+      expect(activeLine).toHaveAttribute('data-active-lyric', 'true');
+      expect(screen.getByText('Line one')).not.toHaveAttribute('data-active-lyric');
+    });
   });
 });

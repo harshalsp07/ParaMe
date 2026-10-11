@@ -45,6 +45,9 @@ async function fetchWithStatus<T>(
 
 function guessAudioMimeType(url: string): string {
   const lower = url.toLowerCase();
+  if (lower.endsWith('.opus')) {
+    return 'audio/ogg; codecs=opus';
+  }
   if (lower.endsWith('.wav')) {
     return 'audio/wav';
   }

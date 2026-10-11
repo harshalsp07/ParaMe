@@ -19,6 +19,8 @@ const NAV_SECTIONS = [
   { id: 'avatar-format', label: '3D head.zip Format' },
   { id: 'singing', label: 'Singing Pipeline' },
   { id: 'voice', label: 'Voice & LiveKit' },
+  { id: 'memory', label: 'Memory OS' },
+  { id: 'widget', label: 'Web Widget' },
   { id: 'auth', label: 'Auth & Google OAuth' },
   { id: 'deployment', label: 'Deployment' },
   { id: 'benchmarks', label: 'Benchmarks' },
@@ -100,7 +102,7 @@ cd frontend && npm install && npm run dev`;
 const CHAT_CURL_CODE = `curl -N -X POST https://api.harshalsp.com/api/twin/chat/stream \\
   -H "Content-Type: application/json" \\
   -d '{
-    "handle": "harshal",
+    "persona_handle": "harshal",
     "message": "What are you building right now?",
     "speak": true
   }'`;
@@ -146,17 +148,20 @@ cd frontend
 npx wrangler secret put GOOGLE_CLIENT_ID
 npx wrangler secret put GOOGLE_CLIENT_SECRET`;
 
-const SSE_EVENTS_CODE = `event: meta
-data: {"provider":"groq","model":"openai/gpt-oss-120b","llm_ttft_ms":912}
+const SSE_EVENTS_CODE = `event: mood
+data: {"mood":"warm","intensity":0.7}
+
+event: memory
+data: {"id":"...","image_url":null,"caption":"...","date":"2025-10-12"}
 
 event: token
-data: {"text":"Right now "}
+data: {"t":"Right now "}
 
 event: sentence
-data: {"index":0,"text":"Right now I am focused on edge AI.","audio_b64":"//uQ...","media_type":"audio/mpeg"}
+data: {"i":0,"text":"Right now I am focused on edge AI.","audio_b64":"//uQ...","media_type":"audio/mpeg","tier":"t2","cached":false}
 
 event: done
-data: {"total_ms":990.7,"memories_used":3}`;
+data: {"session_id":"...","provider":"groq","timings_ms":{"rag_ms":42.1,"llm_ttft_ms":310.4}}`;
 
 export default function DocsPage() {
   return (
@@ -326,8 +331,8 @@ export default function DocsPage() {
               mastering, <code className="font-mono text-ink-primary">LAM_Audio2Expression</code>, and{' '}
               <code className="font-mono text-ink-primary">faster-whisper</code> alignment.
             </p>
-            <CodeBlock label="create song" code={SONG_POST_CODE} />
-            <CodeBlock label="ready response" code={SONG_RESPONSE_CODE} />
+            <CodeBlock label="create song (returns { song, job_id, cached })" code={SONG_POST_CODE} />
+            <CodeBlock label="GET /api/songs/<id> (ready)" code={SONG_RESPONSE_CODE} />
           </section>
 
           <section id="voice" className="scroll-mt-24 space-y-4">
@@ -361,6 +366,59 @@ export default function DocsPage() {
                 </p>
               </div>
             </div>
+          </section>
+
+          <section id="memory" className="scroll-mt-24 space-y-4">
+            <h2 className="text-2xl font-semibold tracking-[-0.02em] text-ink-primary">
+              Memory OS &amp; core interview
+            </h2>
+            <p className="max-w-[65ch] text-sm leading-relaxed text-ink-secondary">
+              ParaMe stores typed memories (<code className="font-mono text-ink-primary">core_value</code>,{' '}
+              <code className="font-mono text-ink-primary">boundary</code>,{' '}
+              <code className="font-mono text-ink-primary">experience</code>,{' '}
+              <code className="font-mono text-ink-primary">stance</code>,{' '}
+              <code className="font-mono text-ink-primary">state</code>, and{' '}
+              <code className="font-mono text-ink-primary">qa_pair</code>) in Postgres with{' '}
+              <code className="font-mono text-ink-primary">pgvector</code>, full-text search,
+              bi-temporal validity windows, and row-level tenant isolation. Public queries always
+              filter to active <code className="font-mono text-ink-primary">public</code> rows;
+              pinned core values and boundaries never decay or merge automatically.
+            </p>
+            <div className="overflow-hidden rounded-[12px] border border-hairline bg-chassis p-4">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/diagrams/memory-os-schematic.svg"
+                alt="ParaMe Memory OS schematic"
+                className="w-full h-auto"
+              />
+            </div>
+            <CodeBlock
+              label="memory endpoints"
+              code={`GET  /api/memories?handle=harshal&q=...&explain=true\nGET  /api/memories/scenes?handle=harshal\nGET  /api/memories/graph?handle=harshal          # Owner JWT\nPOST /api/memories/reflect                       # Owner JWT\nPOST /api/memories/consolidate                   # Preview-first (dry_run=true)\nGET  /api/memories/export?handle=harshal&format=markdown\nPOST /api/interview/sessions                     # Core-value interview`}
+            />
+          </section>
+
+          <section id="widget" className="scroll-mt-24 space-y-4">
+            <h2 className="text-2xl font-semibold tracking-[-0.02em] text-ink-primary">
+              Embeddable Shadow-DOM widget
+            </h2>
+            <p className="max-w-[65ch] text-sm leading-relaxed text-ink-secondary">
+              Drop <code className="font-mono text-ink-primary">/widget.js</code> onto any site. It
+              isolates styles inside a Shadow DOM, lazy-loads the iframe only on click (or hover
+              with <code className="font-mono text-ink-primary">data-preload=&quot;hover&quot;</code>),
+              and exposes <code className="font-mono text-ink-primary">window.ParaMeWidget</code>{' '}
+              (<code className="font-mono text-ink-primary">open</code>,{' '}
+              <code className="font-mono text-ink-primary">close</code>,{' '}
+              <code className="font-mono text-ink-primary">toggle</code>,{' '}
+              <code className="font-mono text-ink-primary">ask</code>,{' '}
+              <code className="font-mono text-ink-primary">setScene</code>,{' '}
+              <code className="font-mono text-ink-primary">setTheme</code>,{' '}
+              <code className="font-mono text-ink-primary">destroy</code>).
+            </p>
+            <CodeBlock
+              label="embed snippet"
+              code={`<script\n  src="https://parame.harshalsp.com/widget.js"\n  data-twin="harshal"\n  data-theme="obsidian"\n  data-scene="warm_atelier"\n  data-position="bottom-right"\n  defer\n></script>`}
+            />
           </section>
 
           <section id="auth" className="scroll-mt-24 space-y-4">

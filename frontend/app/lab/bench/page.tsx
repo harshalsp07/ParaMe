@@ -28,8 +28,7 @@ import { cn } from '@/lib/utils';
 const SWEEP_DURATION_MS = 20_000;
 const WASM_GZIP_BUDGET_BYTES = 120 * 1024;
 const DEFAULT_HANDLE = 'harshal';
-const DEFAULT_FALLBACK_GLB_URL =
-  'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
+const DEFAULT_FALLBACK_GLB_URL = '/models/default-avatar.glb';
 
 const ARKIT_INDEX = Object.fromEntries(
   ARKIT_NAMES.map((name, idx) => [name, idx])

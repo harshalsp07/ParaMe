@@ -8,10 +8,15 @@ import type { AvatarAsset } from '@/lib/twin/renderer';
 import { loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-loader';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { ReticleFrame } from '@/components/ui/reticle-frame';
-import { TwinStage, type AnimatorHandle } from '@/components/twin/TwinStage';
+import { TwinStage, type AnimatorHandle, type ModeName } from '@/components/twin/TwinStage';
+import {
+  HERO_MOODS,
+  InteractiveStageControls,
+  type HeroMoodOption,
+} from '@/components/landing/InteractiveStageControls';
+import type { SceneId } from '@/lib/twin/scenes';
 
-const DEFAULT_FALLBACK_GLB_URL =
-  'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
+const DEFAULT_FALLBACK_GLB_URL = '/models/default-avatar.glb';
 
 function isDeadFallbackUrl(url: string | null | undefined): boolean {
   if (!url) return true;
@@ -69,6 +74,13 @@ export function LandingStageClient({
 }: LandingStageClientProps) {
   const wasmAnimatorRef = React.useRef<TwinAnimator | null>(null);
   const animatorProxyRef = React.useRef<AnimatorHandle | null>(null);
+  const [sceneId, setSceneId] = React.useState<SceneId>('warm_atelier');
+  const [activeMood, setActiveMood] = React.useState<HeroMoodOption>(HERO_MOODS[0]);
+
+  const handleSelectMood = React.useCallback((option: HeroMoodOption) => {
+    setActiveMood(option);
+    animatorProxyRef.current?.set_mood?.(option.mood, option.intensity);
+  }, []);
 
   if (!animatorProxyRef.current) {
     const noop = createNoopAnimator();
@@ -145,8 +157,11 @@ export function LandingStageClient({
             asset={asset}
             fallbackGlbUrl={fallbackGlbUrl}
             animator={animatorProxyRef.current}
-            energy={0}
-            mode="idle"
+            energy={activeMood.mode === 'listening' ? 0.18 : 0}
+            mode={activeMood.mode as ModeName}
+            mood={activeMood.mood}
+            moodIntensity={activeMood.intensity}
+            sceneId={sceneId}
             alt={`${displayName} digital twin preview`}
           />
         </ErrorBoundary>
@@ -170,6 +185,15 @@ export function LandingStageClient({
             </Link>
           </div>
         </ReticleFrame>
+      )}
+
+      {hasLiveAsset && (
+        <InteractiveStageControls
+          sceneId={sceneId}
+          moodId={activeMood.id}
+          onSelectScene={setSceneId}
+          onSelectMood={handleSelectMood}
+        />
       )}
     </div>
   );
