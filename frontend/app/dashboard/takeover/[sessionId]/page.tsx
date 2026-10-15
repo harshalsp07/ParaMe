@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useAuth } from '@/lib/auth-client';
-import { Room, RoomEvent, Track, type RemoteTrack } from 'livekit-client';
+import type { Room, RemoteTrack } from 'livekit-client';
 import {
   ArrowLeft,
   Loader2,
@@ -179,6 +179,9 @@ export default function TakeoverPage({
         token: string;
         livekit_url: string;
       };
+      if (!mountedRef.current || epoch !== connEpochRef.current) return;
+
+      const { Room, RoomEvent, Track } = await import('livekit-client');
       if (!mountedRef.current || epoch !== connEpochRef.current) return;
 
       const room = new Room({

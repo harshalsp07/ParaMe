@@ -3,10 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useAuth, useUser } from '@/lib/auth-client';
-import { AccountMenu } from '@/components/auth/AccountMenu';
+import { Sidebar } from '@/components/dashboard/Sidebar';
 import {
   AlertTriangle,
-  ArrowLeft,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -107,6 +106,29 @@ function persistSavedTakes(handle: string, takes: Record<string, SavedTakeRecord
     window.localStorage.setItem(storageKeyForHandle(handle), JSON.stringify(takes));
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+function voiceJobStorageKey(handle: string): string {
+  return `parame:active-job:voice:${handle.toLowerCase()}`;
+}
+
+function readStoredVoiceJob(handle: string): string | null {
+  if (typeof window === 'undefined' || !handle) return null;
+  try {
+    return window.sessionStorage.getItem(voiceJobStorageKey(handle));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredVoiceJob(handle: string, jobId: string | null): void {
+  if (typeof window === 'undefined' || !handle) return;
+  try {
+    if (!jobId) window.sessionStorage.removeItem(voiceJobStorageKey(handle));
+    else window.sessionStorage.setItem(voiceJobStorageKey(handle), jobId);
+  } catch {
+    // Ignore storage errors.
   }
 }
 
@@ -610,6 +632,64 @@ export default function VoiceStudioPage() {
     }
   }, [pendingTake, handle, getToken]);
 
+  const trackingVoiceJobRef = useRef<string | null>(null);
+
+  const trackTrainingJob = useCallback(
+    async (jobId: string, targetHandle: string) => {
+      if (trackingVoiceJobRef.current === jobId) return;
+      trackingVoiceJobRef.current = jobId;
+      writeStoredVoiceJob(targetHandle, jobId);
+      setTrainJobId(jobId);
+      setTrainError(null);
+
+      sseAbortRef.current?.abort();
+      const ac = new AbortController();
+      sseAbortRef.current = ac;
+
+      try {
+        await api.jobs.track(
+          jobId,
+          (ev: JobStreamEvent) => {
+            if (!mountedRef.current) return;
+            if (ev.type === 'stage') {
+              setTrainStage(ev.stage);
+            } else if (ev.type === 'progress') {
+              setTrainStage(ev.stage);
+              setTrainProgress(Math.round(ev.progress * 100));
+            } else if (ev.type === 'done') {
+              writeStoredVoiceJob(targetHandle, null);
+              setTrainStage('completed');
+              setTrainProgress(100);
+              void loadScriptAndModels();
+            } else if (ev.type === 'error') {
+              writeStoredVoiceJob(targetHandle, null);
+              setTrainError(ev.error_hint || ev.error || 'Voice training failed.');
+              setTrainStage('failed');
+            }
+          },
+          ac.signal,
+          { getToken }
+        );
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setTrainError(err instanceof Error ? err.message : 'Training status stream interrupted.');
+      } finally {
+        if (trackingVoiceJobRef.current === jobId) {
+          trackingVoiceJobRef.current = null;
+        }
+      }
+    },
+    [getToken, loadScriptAndModels]
+  );
+
+  useEffect(() => {
+    if (!isLoaded || !userId || !handle) return;
+    const savedJobId = readStoredVoiceJob(handle);
+    if (savedJobId) {
+      void trackTrainingJob(savedJobId, handle);
+    }
+  }, [isLoaded, userId, handle, trackTrainingJob]);
+
   const startTraining = useCallback(async () => {
     if (!handle || !canTrain) return;
     const token = await getToken();
@@ -633,41 +713,11 @@ export default function VoiceStudioPage() {
       return;
     }
 
-    setTrainJobId(res.data.job_id);
     if (res.data.recommendation) {
       setTrainNote(res.data.recommendation);
     }
-
-    sseAbortRef.current?.abort();
-    const ac = new AbortController();
-    sseAbortRef.current = ac;
-
-    try {
-      await api.jobs.streamEvents(
-        res.data.job_id,
-        (ev: JobStreamEvent) => {
-          if (ev.type === 'stage') {
-            setTrainStage(ev.stage);
-          } else if (ev.type === 'progress') {
-            setTrainStage(ev.stage);
-            setTrainProgress(Math.round(ev.progress * 100));
-          } else if (ev.type === 'done') {
-            setTrainStage('completed');
-            setTrainProgress(100);
-            void loadScriptAndModels();
-          } else if (ev.type === 'error') {
-            setTrainError(ev.error);
-            setTrainStage('failed');
-          }
-        },
-        ac.signal,
-        token
-      );
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') return;
-      setTrainError(err instanceof Error ? err.message : 'SSE connection lost.');
-    }
-  }, [handle, canTrain, getToken, loadScriptAndModels]);
+    await trackTrainingJob(res.data.job_id, handle);
+  }, [handle, canTrain, getToken, trackTrainingJob]);
 
   const handleActivateModel = useCallback(
     async (modelId: string) => {
@@ -759,36 +809,31 @@ export default function VoiceStudioPage() {
     );
   }
 
-  return (
-    <div className="min-h-screen bg-void text-ink-primary">
-      {/* Studio Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-hairline bg-chassis">
-        <div className="max-w-7xl mx-auto px-5 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
-            <Link
-              href="/dashboard"
-              className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-secondary hover:text-ink-primary transition-colors"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" /> Dashboard
-            </Link>
-            <span className="h-4 w-px bg-border-strong" aria-hidden="true" />
-            <div className="flex items-center gap-2 min-w-0">
-              <Mic className="w-4 h-4 text-signal shrink-0" />
-              <span className="font-semibold text-sm truncate">Voice Studio</span>
-              <span className="hidden sm:inline-block rounded-badge border border-hairline bg-well px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
-                PCM16 · 22.05kHz
-              </span>
-            </div>
-          </div>
+  const email = user.primaryEmailAddress?.emailAddress || null;
 
-          <div className="flex items-center gap-3">
+  return (
+    <div className="flex min-h-screen flex-col bg-void text-ink-primary lg:flex-row">
+      <Sidebar active="voice" handle={handle || null} email={email} />
+
+      <div className="flex-1 min-w-0">
+        {/* Studio Top Bar */}
+        <header className="border-b border-hairline bg-void px-6 py-4">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4">
+            <div>
+              <div className="caliper-label">Operate / Voice Studio</div>
+              <h1 className="mt-1 flex items-center gap-2 text-xl font-semibold tracking-tight text-ink-primary">
+                <Mic className="w-4 h-4 text-signal shrink-0" />
+                <span>Consent, Takes &amp; Voice Training</span>
+              </h1>
+            </div>
+
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 const cleaned = handleInput.trim().toLowerCase();
                 if (cleaned) setHandle(cleaned);
               }}
-              className="hidden sm:flex items-center gap-1.5"
+              className="flex items-center gap-1.5"
             >
               <span className="caliper-label">@</span>
               <input
@@ -801,18 +846,10 @@ export default function VoiceStudioPage() {
                 Set
               </button>
             </form>
-            <Link
-              href="/dashboard/face"
-              className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-secondary hover:text-signal transition-colors"
-            >
-              Face Studio
-            </Link>
-            <AccountMenu afterSignOutUrl="/" align="right" />
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="max-w-7xl mx-auto px-5 py-6 space-y-6">
+        <main className="mx-auto max-w-6xl px-6 py-6 space-y-6">
         {/* Progress Telemetry Strip */}
         <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="caliper-panel p-4 space-y-1.5">
@@ -957,18 +994,18 @@ export default function VoiceStudioPage() {
                   )}
                 </div>
 
-                {/* Hardware LEDs: Clipping (#FF5C5C) & Noise Floor (#F0B429) */}
+                {/* Hardware LEDs: Clipping & Noise Floor */}
                 <div className="flex items-center gap-4">
                   <div className="flex items-center gap-1.5" role="status" aria-label="Clipping indicator">
                     <span
                       className="h-2.5 w-2.5 rounded-full border border-strong transition-colors"
                       style={{
-                        backgroundColor: clippedActive ? '#FF5C5C' : 'var(--bg-raised)',
+                        backgroundColor: clippedActive ? 'var(--state-error)' : 'var(--bg-raised)',
                       }}
                     />
                     <span
                       className="font-mono text-[10px] uppercase tracking-[0.08em]"
-                      style={{ color: clippedActive ? '#FF5C5C' : 'var(--ink-muted)' }}
+                      style={{ color: clippedActive ? 'var(--state-error)' : 'var(--ink-muted)' }}
                     >
                       CLIP
                     </span>
@@ -977,12 +1014,12 @@ export default function VoiceStudioPage() {
                     <span
                       className="h-2.5 w-2.5 rounded-full border border-strong transition-colors"
                       style={{
-                        backgroundColor: liveNoisyWarning ? '#F0B429' : 'var(--bg-raised)',
+                        backgroundColor: liveNoisyWarning ? 'var(--state-warn)' : 'var(--bg-raised)',
                       }}
                     />
                     <span
                       className="font-mono text-[10px] uppercase tracking-[0.08em]"
-                      style={{ color: liveNoisyWarning ? '#F0B429' : 'var(--ink-muted)' }}
+                      style={{ color: liveNoisyWarning ? 'var(--state-warn)' : 'var(--ink-muted)' }}
                     >
                       NOISE
                     </span>
@@ -1011,7 +1048,7 @@ export default function VoiceStudioPage() {
 
             {/* Noise-floor warning banner */}
             {liveNoisyWarning && (
-              <div className="flex items-center gap-2.5 rounded-control border border-[#F0B429] bg-[color-mix(in_srgb,#F0B429_10%,transparent)] px-3.5 py-2.5 text-xs text-[#F0B429]">
+              <div className="flex items-center gap-2.5 rounded-control border border-state-warn bg-[color-mix(in_srgb,var(--state-warn)_10%,transparent)] px-3.5 py-2.5 text-xs text-state-warn">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>
                   High room noise floor detected (
@@ -1039,7 +1076,7 @@ export default function VoiceStudioPage() {
                     <button
                       type="button"
                       onClick={stopRecording}
-                      className="inline-flex items-center justify-center gap-2 rounded-control border border-[#FF5C5C] bg-[#FF5C5C] px-4 py-2.5 text-xs font-semibold text-void"
+                      className="inline-flex items-center justify-center gap-2 rounded-control border border-state-error bg-state-error px-4 py-2.5 text-xs font-semibold text-void"
                     >
                       <Square className="w-3.5 h-3.5" />
                       Stop ({recordElapsedS.toFixed(1)}s)
@@ -1080,7 +1117,7 @@ export default function VoiceStudioPage() {
               </div>
 
               {recorderError && (
-                <div className="rounded-control border border-[#FF5C5C] bg-[color-mix(in_srgb,#FF5C5C_10%,transparent)] px-3.5 py-2.5 text-xs text-[#FF5C5C]">
+                <div className="rounded-control border border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3.5 py-2.5 text-xs text-state-error">
                   {recorderError}
                 </div>
               )}
@@ -1091,25 +1128,25 @@ export default function VoiceStudioPage() {
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
                     <div className="rounded-badge bg-well border border-hairline px-3 py-2">
                       <div className="text-ink-muted uppercase">Duration</div>
-                      <div className={cn('tabular-nums mt-0.5', pendingTake.analysis.durationS < MIN_DURATION_S ? 'text-[#FF5C5C]' : 'text-ink-primary')}>
+                      <div className={cn('tabular-nums mt-0.5', pendingTake.analysis.durationS < MIN_DURATION_S ? 'text-state-error' : 'text-ink-primary')}>
                         {pendingTake.analysis.durationS.toFixed(2)}s
                       </div>
                     </div>
                     <div className="rounded-badge bg-well border border-hairline px-3 py-2">
                       <div className="text-ink-muted uppercase">RMS Level</div>
-                      <div className={cn('tabular-nums mt-0.5', pendingTake.analysis.tooQuiet ? 'text-[#F0B429]' : 'text-ink-primary')}>
+                      <div className={cn('tabular-nums mt-0.5', pendingTake.analysis.tooQuiet ? 'text-state-warn' : 'text-ink-primary')}>
                         {pendingTake.analysis.rmsDb.toFixed(1)} dB
                       </div>
                     </div>
                     <div className="rounded-badge bg-well border border-hairline px-3 py-2">
                       <div className="text-ink-muted uppercase">Peak</div>
-                      <div className={cn('tabular-nums mt-0.5', pendingTake.analysis.clipped ? 'text-[#FF5C5C]' : 'text-state-live')}>
+                      <div className={cn('tabular-nums mt-0.5', pendingTake.analysis.clipped ? 'text-state-error' : 'text-state-live')}>
                         {pendingTake.analysis.peakDb.toFixed(1)} dB
                       </div>
                     </div>
                     <div className="rounded-badge bg-well border border-hairline px-3 py-2">
                       <div className="text-ink-muted uppercase">Noise Floor</div>
-                      <div className={cn('tabular-nums mt-0.5', pendingTake.analysis.noisyRoom ? 'text-[#F0B429]' : 'text-state-live')}>
+                      <div className={cn('tabular-nums mt-0.5', pendingTake.analysis.noisyRoom ? 'text-state-warn' : 'text-state-live')}>
                         {pendingTake.analysis.noiseFloorDb.toFixed(1)} dB
                       </div>
                     </div>
@@ -1141,7 +1178,7 @@ export default function VoiceStudioPage() {
                     'rounded-control border px-3.5 py-2.5 text-xs flex items-center gap-2',
                     uploadMessage.ok
                       ? 'border-state-live bg-[color-mix(in_srgb,var(--state-live)_10%,transparent)] text-state-live'
-                      : 'border-[#FF5C5C] bg-[color-mix(in_srgb,#FF5C5C_10%,transparent)] text-[#FF5C5C]'
+                      : 'border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] text-state-error'
                   )}
                 >
                   {uploadMessage.ok ? (
@@ -1204,11 +1241,11 @@ export default function VoiceStudioPage() {
               </button>
 
               {trainNote && (
-                <p className="text-[11px] text-[#F0B429] font-mono">{trainNote}</p>
+                <p className="text-[11px] text-state-warn font-mono">{trainNote}</p>
               )}
 
               {trainError && (
-                <div className="rounded-control border border-[#FF5C5C] bg-[color-mix(in_srgb,#FF5C5C_10%,transparent)] px-3 py-2 text-xs text-[#FF5C5C]">
+                <div className="rounded-control border border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-xs text-state-error">
                   {trainError}
                 </div>
               )}
@@ -1216,7 +1253,7 @@ export default function VoiceStudioPage() {
               {trainStage && (
                 <div className="space-y-2 pt-2 border-t border-hairline">
                   <div className="flex items-center justify-between font-mono text-[11px] uppercase tracking-[0.06em]">
-                    <span className={trainStage === 'completed' ? 'text-state-live' : trainStage === 'failed' ? 'text-[#FF5C5C]' : 'text-signal'}>
+                    <span className={trainStage === 'completed' ? 'text-state-live' : trainStage === 'failed' ? 'text-state-error' : 'text-signal'}>
                       {trainStage}
                     </span>
                     <span className="tabular-nums text-ink-muted">{trainProgress}%</span>
@@ -1230,7 +1267,7 @@ export default function VoiceStudioPage() {
                           trainStage === 'completed'
                             ? 'var(--state-live)'
                             : trainStage === 'failed'
-                              ? '#FF5C5C'
+                              ? 'var(--state-error)'
                               : 'var(--accent-signal)',
                       }}
                     />
@@ -1330,7 +1367,7 @@ export default function VoiceStudioPage() {
                 </div>
               ) : models.length === 0 ? (
                 <div className="rounded-control border border-hairline bg-well p-3.5 text-xs text-ink-muted">
-                  No trained voice models yet for @{handle}. Record consent + at least 5 min of speech to train v1.
+                  No trained voice models yet for @{handle}. Record consent + at least {formatSeconds(minSpeechSeconds)} min of speech to train v1.
                 </div>
               ) : (
                 <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
@@ -1377,7 +1414,8 @@ export default function VoiceStudioPage() {
             </div>
           </aside>
         </div>
-      </main>
+        </main>
+      </div>
     </div>
   );
 }

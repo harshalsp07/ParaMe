@@ -28,7 +28,7 @@ import { Badge } from '@/components/ui/badge';
 import { api } from '@/lib/api';
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,49}$/;
-const DEFAULT_AVATAR_URL = 'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
+const DEFAULT_AVATAR_URL = '/models/default-avatar.glb';
 
 export default function OnboardingPage() {
   const { user } = useUser();
@@ -117,6 +117,21 @@ export default function OnboardingPage() {
             </CardHeader>
             <CardContent className="grid gap-3 sm:grid-cols-2">
               <Link
+                href="/dashboard/interview"
+                className="flex flex-col gap-2 rounded-control border border-signal bg-signal-wash p-4 transition-colors hover:border-signal-hover sm:col-span-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-ink-primary">
+                    Start core interview
+                  </span>
+                  <ArrowRight className="h-4 w-4 text-signal" aria-hidden="true" />
+                </div>
+                <p className="text-xs text-ink-secondary">
+                  Answer 6 quick prompts to lock in your core values, voice cadence, and strict
+                  boundaries before publishing.
+                </p>
+              </Link>
+              <Link
                 href="/dashboard/face"
                 className="flex flex-col gap-2 rounded-control border border-hairline bg-well p-4 transition-colors hover:border-signal"
               >
@@ -131,9 +146,9 @@ export default function OnboardingPage() {
                 className="flex flex-col gap-2 rounded-control border border-hairline bg-well p-4 transition-colors hover:border-signal"
               >
                 <Mic className="h-4 w-4 text-signal" />
-                <div className="text-sm font-medium text-ink-primary">Voice Studio</div>
+                <div className="text-sm font-medium text-ink-primary">Consent &amp; Voice Studio</div>
                 <p className="text-xs text-ink-secondary">
-                  Record guided takes to clone your speaking and singing voice.
+                  Complete biometric consent verification (ECAPA-TDNN ≥ 0.65) and record guided takes.
                 </p>
               </Link>
             </CardContent>

@@ -10,12 +10,15 @@ import {
   Camera,
   Database,
   ExternalLink,
+  HelpCircle,
   Menu,
   Mic,
   Music2,
   Sliders,
+  Sparkles,
   X,
 } from 'lucide-react';
+import { ThemeToggle } from '@/components/ThemeToggle';
 import { cn } from '@/lib/utils';
 
 export type DashboardSection =
@@ -23,6 +26,8 @@ export type DashboardSection =
   | 'face'
   | 'voice'
   | 'memories'
+  | 'interview'
+  | 'questions'
   | 'personality'
   | 'songs'
   | 'channels';
@@ -40,6 +45,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'face', label: 'Face Studio', href: '/dashboard/face', icon: Camera },
   { id: 'voice', label: 'Voice Studio', href: '/dashboard/voice', icon: Mic },
   { id: 'memories', label: 'Memory Vault', href: '/dashboard/memories', icon: Database },
+  { id: 'interview', label: 'Identity Interview', href: '/dashboard/interview', icon: Sparkles },
+  { id: 'questions', label: 'Questions', href: '/dashboard/questions', icon: HelpCircle },
   {
     id: 'personality',
     label: 'Personality',
@@ -221,6 +228,10 @@ export function Sidebar({ active, handle, email, onSelectTab }: SidebarProps) {
         </nav>
 
         <div className="space-y-3 border-t border-hairline p-3">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-[11px] text-ink-muted">Theme</span>
+            <ThemeToggle />
+          </div>
           {handle && (
             <Link
               href={`/u/${handle}`}

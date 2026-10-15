@@ -4,7 +4,7 @@
 import React from 'react';
 import { render, fireEvent, act } from '@testing-library/react';
 import AvaturnCreator from '@/components/AvaturnCreator';
-import { selectVoiceAbModels, type VoiceModelRecord } from '@/lib/api';
+import { api, selectVoiceAbModels, uploadAvatarPhotoWithFallback, type VoiceModelRecord } from '@/lib/api';
 import { evaluateFaceQa } from '@/lib/twin/face-qa';
 
 function makeModel(overrides: Partial<VoiceModelRecord>): VoiceModelRecord {
@@ -48,11 +48,11 @@ describe('Task 23 review fixes', () => {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
-          origin: 'https://demo.avaturn.me',
+          origin: 'https://hub.avaturn.me',
           data: {
             source: 'avaturn',
             eventName: 'v2.avatar.exported',
-            url: 'http://demo.avaturn.me/avatar.glb',
+            url: 'http://hub.avaturn.me/avatar.glb',
           },
         })
       );
@@ -63,7 +63,7 @@ describe('Task 23 review fixes', () => {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
-          origin: 'https://demo.avaturn.me',
+          origin: 'https://hub.avaturn.me',
           data: {
             source: 'avaturn',
             eventName: 'v2.avatar.exported',
@@ -83,7 +83,7 @@ describe('Task 23 review fixes', () => {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
-          origin: 'https://demo.avaturn.me',
+          origin: 'https://hub.avaturn.me',
           source: window,
           data: {
             source: 'avaturn',
@@ -99,7 +99,7 @@ describe('Task 23 review fixes', () => {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
-          origin: 'https://demo.avaturn.me',
+          origin: 'https://hub.avaturn.me',
           source: iframe.contentWindow,
           data: {
             source: 'avaturn',
@@ -170,5 +170,60 @@ describe('Task 23 review fixes', () => {
     });
     expect(closedEyes.ok).toBe(false);
     expect(closedEyes.warnings.some((w) => /eye/i.test(w))).toBe(true);
+  });
+
+  test('uploadAvatarPhotoWithFallback falls back to direct upload when presigned PUT fails', async () => {
+    const presignSpy = jest.spyOn(api.avatars, 'createUpload').mockResolvedValue({
+      data: {
+        photo_key: 'avatars/harshalsp/uploads/presigned.png',
+        upload_url: 'https://r2.example.test/presigned',
+        expires_s: 900,
+        max_bytes: 10_000_000,
+      },
+      error: null,
+    });
+    const directSpy = jest.spyOn(api.avatars, 'uploadDirect').mockResolvedValue({
+      data: {
+        photo_key: 'avatars/harshalsp/uploads/direct.png',
+        bytes: 4,
+        content_type: 'image/png',
+      },
+      error: null,
+    });
+
+    const OrigXHR = global.XMLHttpRequest;
+    global.XMLHttpRequest = class MockXHR {
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      open() {}
+      setRequestHeader() {}
+      send() {
+        this.onerror?.();
+      }
+      abort() {}
+    } as unknown as typeof XMLHttpRequest;
+
+    try {
+      const progress: number[] = [];
+      const res = await uploadAvatarPhotoWithFallback(
+        'harshalsp',
+        new Blob(['test'], { type: 'image/png' }),
+        'image/png',
+        'tok',
+        (pct) => progress.push(pct)
+      );
+      expect(res).toEqual({
+        photo_key: 'avatars/harshalsp/uploads/direct.png',
+        via: 'direct',
+      });
+      expect(presignSpy).toHaveBeenCalledTimes(1);
+      expect(directSpy).toHaveBeenCalledTimes(1);
+      expect(progress[progress.length - 1]).toBe(100);
+    } finally {
+      global.XMLHttpRequest = OrigXHR;
+      presignSpy.mockRestore();
+      directSpy.mockRestore();
+    }
   });
 });

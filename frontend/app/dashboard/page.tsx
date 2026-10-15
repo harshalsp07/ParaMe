@@ -10,8 +10,6 @@ import {
   Bot,
   Camera,
   Check,
-  Code,
-  Copy,
   Database,
   ExternalLink,
   Loader2,
@@ -24,6 +22,12 @@ import {
 } from 'lucide-react';
 import { Sidebar } from '@/components/dashboard/Sidebar';
 import { BudgetMeter } from '@/components/dashboard/BudgetMeter';
+import { WidgetBuilder } from '@/components/dashboard/WidgetBuilder';
+import { ActiveJobsBanner } from '@/components/dashboard/ActiveJobsBanner';
+import { LaunchReadinessStrip } from '@/components/dashboard/LaunchReadinessStrip';
+import { VisitorInsightsCard } from '@/components/dashboard/VisitorInsightsCard';
+import { SafetyControlsCard } from '@/components/dashboard/SafetyControlsCard';
+import { ConsentAndBillingPanel } from '@/components/dashboard/ConsentAndBillingPanel';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -72,6 +76,8 @@ function DashboardInner() {
   const [latency, setLatency] = useState<PublicMetricsResponse | null>(null);
   const [avatarInfo, setAvatarInfo] = useState<AvatarVersionsResponse | null>(null);
   const [voiceInfo, setVoiceInfo] = useState<VoiceModelsResponse | null>(null);
+  const [dailyPulseQuestion, setDailyPulseQuestion] = useState<string | null>(null);
+  const [openQuestionsCount, setOpenQuestionsCount] = useState<number>(0);
 
   // Personality Lab state
   const [displayName, setDisplayName] = useState('');
@@ -91,7 +97,6 @@ function DashboardInner() {
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   // Channels state
-  const [copiedSnippet, setCopiedSnippet] = useState(false);
   const loadedUserIdRef = React.useRef<string | null>(null);
   const userId = user?.id ?? null;
 
@@ -168,15 +173,23 @@ function DashboardInner() {
       }
 
       setHandle(resolvedHandle);
-      const [personaRes, avRes, voRes] = await Promise.all([
+      const [personaRes, avRes, voRes, pulseRes, flywheelRes] = await Promise.all([
         api.getPersona(resolvedHandle),
         api.avatars.versions(resolvedHandle, token),
         api.voice.listModels(resolvedHandle, token),
+        api.interview.getPulse(resolvedHandle, token),
+        api.flywheel.list(resolvedHandle, token, 'open'),
       ]);
       if (cancelled) return;
 
       if (avRes.data) setAvatarInfo(avRes.data);
       if (voRes.data) setVoiceInfo(voRes.data);
+      if (pulseRes.data?.prompt?.question) {
+        setDailyPulseQuestion(pulseRes.data.prompt.question);
+      }
+      if (flywheelRes.data?.counts) {
+        setOpenQuestionsCount(flywheelRes.data.counts.open ?? 0);
+      }
 
       if (!personaRes.data) {
         setPersona(null);
@@ -295,15 +308,6 @@ function DashboardInner() {
     setPreviewMood(data.mood);
   };
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://parame.harshalsp.com';
-  const embedScript = `<script src="${appUrl}/widget.js" data-twin="${handle || 'harshal'}"></script>`;
-
-  const copyEmbed = () => {
-    navigator.clipboard.writeText(embedScript);
-    setCopiedSnippet(true);
-    setTimeout(() => setCopiedSnippet(false), 2000);
-  };
-
   if (!isLoaded || loading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-void text-ink-primary">
@@ -414,6 +418,18 @@ function DashboardInner() {
 
           {tab === 'overview' && (
             <div className="space-y-6">
+              {handle && <ActiveJobsBanner handle={handle} />}
+
+              {handle && (
+                <LaunchReadinessStrip
+                  handle={handle}
+                  hasFace={Boolean(activeAvatar)}
+                  hasVoice={activeVoiceVer > 0}
+                  memoriesCount={budgetData?.counts.memories ?? 0}
+                  isPublic={persona?.is_public ?? true}
+                />
+              )}
+
               {/* Calm hairline-divided KPI strip */}
               <div className="overflow-hidden rounded-card border border-hairline bg-chassis">
                 <div className="grid divide-y divide-hairline sm:grid-cols-2 sm:divide-y-0 sm:divide-x xl:grid-cols-4">
@@ -487,6 +503,42 @@ function DashboardInner() {
                     )}
                   </div>
                 </div>
+              </div>
+
+              {/* Daily 1-Question Pulse & Unanswered Gaps */}
+              <div className="grid gap-5 lg:grid-cols-12">
+                <Card className="lg:col-span-8">
+                  <CardHeader className="pb-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="caliper-label text-oxide">Daily pulse</div>
+                        <CardTitle className="mt-1 text-base">
+                          {dailyPulseQuestion || 'Sharpen your twin with one honest answer a day.'}
+                        </CardTitle>
+                      </div>
+                      <Link href="/dashboard/interview" className="caliper-btn-signal shrink-0 text-xs">
+                        <span>Open interview</span>
+                        <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Link>
+                    </div>
+                  </CardHeader>
+                </Card>
+
+                <Card className="lg:col-span-4">
+                  <CardHeader className="pb-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="caliper-label">Visitor gaps</div>
+                        <CardTitle className="mt-1 font-mono text-2xl tabular-nums">
+                          {openQuestionsCount}
+                        </CardTitle>
+                      </div>
+                      <Link href="/dashboard/questions" className="caliper-btn-ghost shrink-0 text-xs">
+                        <span>Review gaps</span>
+                      </Link>
+                    </div>
+                  </CardHeader>
+                </Card>
               </div>
 
               {/* Budget + Readiness & Active Builds */}
@@ -571,6 +623,19 @@ function DashboardInner() {
                   </CardContent>
                 </Card>
               </div>
+
+              {handle && <VisitorInsightsCard handle={handle} />}
+
+              {persona && (
+                <SafetyControlsCard
+                  personaId={persona.id}
+                  handle={persona.handle}
+                  initialIsPublic={persona.is_public}
+                  onVisibilityChange={(nextPub) =>
+                    setPersona((prev) => (prev ? { ...prev, is_public: nextPub } : prev))
+                  }
+                />
+              )}
             </div>
           )}
 
@@ -771,30 +836,9 @@ function DashboardInner() {
 
           {tab === 'channels' && (
             <div className="space-y-6">
-              <Card>
-                <CardHeader>
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <CardTitle className="flex items-center gap-2">
-                        <Code className="h-4 w-4 text-signal" />
-                        Embeddable Web Widget
-                      </CardTitle>
-                      <CardDescription>
-                        Drop your digital twin onto any website with a single script tag.
-                      </CardDescription>
-                    </div>
-                    <Button onClick={copyEmbed} size="sm">
-                      {copiedSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                      <span>{copiedSnippet ? 'Copied' : 'Copy Script'}</span>
-                    </Button>
-                  </div>
-                </CardHeader>
-                <CardContent>
-                  <div className="overflow-x-auto rounded-control border border-hairline bg-well p-3.5 font-mono text-xs text-ink-primary">
-                    <code>{embedScript}</code>
-                  </div>
-                </CardContent>
-              </Card>
+              {handle && <ConsentAndBillingPanel handle={handle} />}
+
+              <WidgetBuilder handle={handle || 'harshal'} />
 
               <div className="grid gap-4 md:grid-cols-2">
                 <Card>

@@ -3,10 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useAuth, useUser } from '@/lib/auth-client';
-import { AccountMenu } from '@/components/auth/AccountMenu';
+import { Sidebar } from '@/components/dashboard/Sidebar';
 import {
   AlertTriangle,
-  ArrowLeft,
   Camera,
   CheckCircle2,
   Cpu,
@@ -22,9 +21,11 @@ import {
 import { ReticleFrame } from '@/components/ui/reticle-frame';
 import { TwinStage, type AnimatorHandle } from '@/components/twin/TwinStage';
 import AvaturnCreator from '@/components/AvaturnCreator';
+import LocalGlbCreator from '@/components/LocalGlbCreator';
+import QrPairCard from '@/components/QrPairCard';
 import {
   api,
-  uploadBlobWithProgress,
+  uploadAvatarPhotoWithFallback,
   type AvatarVersionItem,
   type JobStreamEvent,
 } from '@/lib/api';
@@ -39,7 +40,7 @@ import { ARKIT_NAMES, loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-lo
 import type { AvatarAsset } from '@/lib/twin/renderer';
 import { cn } from '@/lib/utils';
 
-const DEFAULT_FALLBACK_GLB = 'https://models.readyplayer.me/64b58e72e1858a74e548ab09.glb';
+const DEFAULT_FALLBACK_GLB = '/models/default-avatar.glb';
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
@@ -51,13 +52,54 @@ const IDX_SMILE_LEFT = ARKIT_NAMES.indexOf('mouthSmileLeft');
 const IDX_SMILE_RIGHT = ARKIT_NAMES.indexOf('mouthSmileRight');
 
 const BUILD_STAGES = [
+  'uploading_photo',
   'queued',
-  'downloading',
-  'reconstructing',
-  'optimizing',
+  'downloading_photo',
+  'validating_photo',
+  'loading_model',
+  'tracking_face',
+  'running_lam',
+  'exporting_mesh',
+  'optimizing_splats',
+  'rendering_preview',
   'uploading',
   'completed',
 ];
+
+function faceJobStorageKey(handle: string): string {
+  return `parame:active-job:face:${handle.toLowerCase()}`;
+}
+
+function readStoredFaceJob(handle: string): { jobId: string; avatarId?: string } | null {
+  if (typeof window === 'undefined' || !handle) return null;
+  try {
+    const raw = window.sessionStorage.getItem(faceJobStorageKey(handle));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { jobId?: unknown; avatarId?: unknown };
+    if (typeof parsed.jobId === 'string' && parsed.jobId) {
+      return {
+        jobId: parsed.jobId,
+        ...(typeof parsed.avatarId === 'string' ? { avatarId: parsed.avatarId } : {}),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredFaceJob(handle: string, value: { jobId: string; avatarId?: string } | null): void {
+  if (typeof window === 'undefined' || !handle) return;
+  try {
+    if (!value) {
+      window.sessionStorage.removeItem(faceJobStorageKey(handle));
+    } else {
+      window.sessionStorage.setItem(faceJobStorageKey(handle), JSON.stringify(value));
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 interface ExpressionState {
   jawOpen: number;
@@ -87,11 +129,13 @@ export default function FaceStudioPage() {
 
   // Build & SSE state
   const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const [uploadVia, setUploadVia] = useState<'presigned' | 'direct' | null>(null);
   const [buildJobId, setBuildJobId] = useState<string | null>(null);
   const [buildStage, setBuildStage] = useState<string | null>(null);
   const [buildProgress, setBuildProgress] = useState(0);
   const [buildError, setBuildError] = useState<string | null>(null);
   const [building, setBuilding] = useState(false);
+  const trackingJobIdRef = useRef<string | null>(null);
 
   // Avatar metadata & server-backed versions
   const [activeAvatarId, setActiveAvatarId] = useState<string | null>(null);
@@ -441,8 +485,82 @@ export default function FaceStudioPage() {
     setBuildError(null);
   }, []);
 
+  const trackBuildJob = useCallback(
+    async (jobId: string, targetHandle: string, avatarId?: string) => {
+      if (trackingJobIdRef.current === jobId) return;
+      trackingJobIdRef.current = jobId;
+      writeStoredFaceJob(targetHandle, { jobId, ...(avatarId ? { avatarId } : {}) });
+      setBuilding(true);
+      setBuildJobId(jobId);
+      setBuildError(null);
+
+      sseAbortRef.current?.abort();
+      const sseAc = new AbortController();
+      sseAbortRef.current = sseAc;
+
+      try {
+        await api.jobs.track(
+          jobId,
+          (ev: JobStreamEvent) => {
+            if (!mountedRef.current) return;
+            if (ev.type === 'stage') {
+              setBuildStage(ev.stage);
+            } else if (ev.type === 'progress') {
+              setBuildStage(ev.stage);
+              setBuildProgress(Math.round(ev.progress * 100));
+            } else if (ev.type === 'done') {
+              writeStoredFaceJob(targetHandle, null);
+              setBuildStage('completed');
+              setBuildProgress(100);
+              void loadAvatarState(targetHandle, avatarId);
+            } else if (ev.type === 'error') {
+              writeStoredFaceJob(targetHandle, null);
+              setBuildStage('failed');
+              setBuildError(ev.error_hint || ev.error || '3D head generation failed.');
+              void loadAvatarState(targetHandle);
+            }
+          },
+          sseAc.signal,
+          { getToken }
+        );
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setBuildStage('failed');
+        setBuildError(err instanceof Error ? err.message : 'Face build tracking interrupted.');
+      } finally {
+        if (trackingJobIdRef.current === jobId) {
+          trackingJobIdRef.current = null;
+        }
+        if (mountedRef.current) {
+          setBuilding(false);
+          void loadAvatarState(targetHandle, avatarId);
+        }
+      }
+    },
+    [getToken, loadAvatarState]
+  );
+
+  useEffect(() => {
+    if (!isLoaded || !userId || !handle) return;
+    const stored = readStoredFaceJob(handle);
+    if (stored?.jobId) {
+      void trackBuildJob(stored.jobId, handle, stored.avatarId);
+      return;
+    }
+    const inflight = versions.find(
+      (v) => (v.status === 'queued' || v.status === 'building') && v.job_id
+    );
+    if (inflight?.job_id && !trackingJobIdRef.current) {
+      void trackBuildJob(inflight.job_id, handle, inflight.id);
+    }
+  }, [isLoaded, userId, handle, versions, trackBuildJob]);
+
   const triggerUploadAndBuild = useCallback(async () => {
-    if (!photoBlob || !handle || !qaResult?.ok) return;
+    if (!photoBlob || !qaResult?.ok) return;
+    if (!handle) {
+      setBuildError('Your persona handle is still loading or missing. Set your handle above or finish onboarding.');
+      return;
+    }
     const token = await getToken();
     if (!token) {
       setBuildError('Session expired. Sign in again to build your 3D head.');
@@ -459,34 +577,25 @@ export default function FaceStudioPage() {
     setBuildStage('uploading_photo');
     setBuildProgress(5);
     setUploadPct(0);
+    setUploadVia(null);
 
     try {
-      const uploadReq = await api.avatars.createUpload(
-        {
-          handle,
-          content_type: photoMime,
-          content_length: photoBlob.size,
-        },
-        token
-      );
-      if (uploadReq.error || !uploadReq.data) {
-        throw new Error(uploadReq.error || 'Failed to presign photo upload URL.');
-      }
-
-      await uploadBlobWithProgress(
-        uploadReq.data.upload_url,
+      const uploaded = await uploadAvatarPhotoWithFallback(
+        handle,
         photoBlob,
         photoMime,
+        token,
         (pct) => setUploadPct(pct),
         uploadAc.signal
       );
+      setUploadVia(uploaded.via);
 
       setBuildStage('queued');
       setBuildProgress(12);
       const buildRes = await api.avatars.build(
         {
           handle,
-          photo_key: uploadReq.data.photo_key,
+          photo_key: uploaded.photo_key,
         },
         token
       );
@@ -497,40 +606,14 @@ export default function FaceStudioPage() {
       const { job_id: jobId, avatar_id: avatarId } = buildRes.data;
       setBuildJobId(jobId);
       void loadAvatarState(handle, avatarId);
-
-      sseAbortRef.current?.abort();
-      const sseAc = new AbortController();
-      sseAbortRef.current = sseAc;
-
-      await api.jobs.streamEvents(
-        jobId,
-        (ev: JobStreamEvent) => {
-          if (ev.type === 'stage') {
-            setBuildStage(ev.stage);
-          } else if (ev.type === 'progress') {
-            setBuildStage(ev.stage);
-            setBuildProgress(Math.round(ev.progress * 100));
-          } else if (ev.type === 'done') {
-            setBuildStage('completed');
-            setBuildProgress(100);
-            void loadAvatarState(handle, avatarId);
-          } else if (ev.type === 'error') {
-            setBuildStage('failed');
-            setBuildError(ev.error);
-            void loadAvatarState(handle);
-          }
-        },
-        sseAc.signal,
-        token
-      );
+      await trackBuildJob(jobId, handle, avatarId);
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return;
       setBuildStage('failed');
       setBuildError(err instanceof Error ? err.message : 'Face build failed.');
-    } finally {
       setBuilding(false);
     }
-  }, [photoBlob, handle, qaResult, photoMime, getToken, loadAvatarState]);
+  }, [photoBlob, handle, qaResult, photoMime, getToken, loadAvatarState, trackBuildJob]);
 
   const handlePublish = useCallback(
     async (avatarId: string) => {
@@ -552,6 +635,37 @@ export default function FaceStudioPage() {
       void loadAvatarState(handle);
     },
     [getToken, handle, loadAvatarState]
+  );
+
+  const handleSaveLocalGlb = useCallback(
+    async (blob: Blob, fileName: string) => {
+      if (!handle) {
+        throw new Error('Set your persona handle before saving a fallback GLB.');
+      }
+      const token = await getToken();
+      if (!token) {
+        throw new Error('Session expired. Sign in again to save your GLB.');
+      }
+      const form = new FormData();
+      form.append('handle', handle);
+      form.append('file', blob, fileName);
+      const apiBase = process.env.NEXT_PUBLIC_API_URL || '';
+      const res = await fetch(`${apiBase}/api/avatars/upload-glb`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      if (!res.ok) {
+        throw new Error((await res.text().catch(() => '')) || `HTTP ${res.status}`);
+      }
+      const payload = (await res.json()) as { avatar_glb_url?: string };
+      if (payload.avatar_glb_url) {
+        setFallbackGlbFromApi(payload.avatar_glb_url);
+      }
+      setPublishNotice({ ok: true, text: 'Saved self-hosted ARKit-52 fallback GLB.' });
+      void loadAvatarState(handle);
+    },
+    [handle, getToken, loadAvatarState]
   );
 
   const handleAvaturnExported = useCallback(
@@ -651,10 +765,10 @@ export default function FaceStudioPage() {
   const passCount = qaChecks.filter((c) => c.pass).length;
   const allQaPass = Boolean(qaResult?.ok);
   const reticleStroke = allQaPass
-    ? '#78C864'
+    ? 'var(--state-live)'
     : qaResult
-      ? '#F0B429'
-      : 'rgba(242,239,230,0.28)';
+      ? 'var(--state-warn)'
+      : 'var(--border-strong)';
 
   if (!isLoaded) {
     return (
@@ -681,36 +795,31 @@ export default function FaceStudioPage() {
     );
   }
 
-  return (
-    <div className="min-h-screen bg-void text-ink-primary">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-hairline bg-chassis">
-        <div className="max-w-7xl mx-auto px-5 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
-            <Link
-              href="/dashboard"
-              className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-secondary hover:text-ink-primary transition-colors"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" /> Dashboard
-            </Link>
-            <span className="h-4 w-px bg-border-strong" aria-hidden="true" />
-            <div className="flex items-center gap-2 min-w-0">
-              <Camera className="w-4 h-4 text-signal shrink-0" />
-              <span className="font-semibold text-sm truncate">Face Studio</span>
-              <span className="hidden sm:inline-block rounded-badge border border-hairline bg-well px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
-                LAM SPLAT · MEDIAPIPE QA
-              </span>
-            </div>
-          </div>
+  const email = user.primaryEmailAddress?.emailAddress || null;
 
-          <div className="flex items-center gap-3">
+  return (
+    <div className="flex min-h-screen flex-col bg-void text-ink-primary lg:flex-row">
+      <Sidebar active="face" handle={handle || null} email={email} />
+
+      <div className="flex-1 min-w-0">
+        {/* Top Bar */}
+        <header className="border-b border-hairline bg-void px-6 py-4">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4">
+            <div>
+              <div className="caliper-label">Operate / Face Studio</div>
+              <h1 className="mt-1 flex items-center gap-2 text-xl font-semibold tracking-tight text-ink-primary">
+                <Camera className="w-4 h-4 text-signal shrink-0" />
+                <span>3D Head &amp; Gaussian Builder</span>
+              </h1>
+            </div>
+
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 const cleaned = handleInput.trim().toLowerCase();
                 if (cleaned) setHandle(cleaned);
               }}
-              className="hidden sm:flex items-center gap-1.5"
+              className="flex items-center gap-1.5"
             >
               <span className="caliper-label">@</span>
               <input
@@ -723,18 +832,10 @@ export default function FaceStudioPage() {
                 Set
               </button>
             </form>
-            <Link
-              href="/dashboard/voice"
-              className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-secondary hover:text-signal transition-colors"
-            >
-              Voice Studio
-            </Link>
-            <AccountMenu afterSignOutUrl="/" align="right" />
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="max-w-7xl mx-auto px-5 py-6 space-y-6">
+        <main className="mx-auto max-w-6xl px-6 py-6 space-y-6">
         {/* Mode Switch Tabs */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="inline-flex border border-hairline bg-chassis p-1 rounded-control gap-1">
@@ -763,7 +864,7 @@ export default function FaceStudioPage() {
                   : 'text-ink-secondary hover:text-ink-primary hover:bg-raised'
               )}
             >
-              Fallback Mesh (Avaturn GLB)
+              Fallback Mesh (Local GLB)
             </button>
           </div>
 
@@ -780,8 +881,8 @@ export default function FaceStudioPage() {
             className={cn(
               'rounded-control border px-4 py-3 text-xs flex items-center gap-2',
               publishNotice.ok
-                ? 'border-[#78C864] bg-[color-mix(in_srgb,#78C864_10%,transparent)] text-[#78C864]'
-                : 'border-[#FF5C5C] bg-[color-mix(in_srgb,#FF5C5C_10%,transparent)] text-[#FF5C5C]'
+                ? 'border-state-live bg-[color-mix(in_srgb,var(--state-live)_10%,transparent)] text-state-live'
+                : 'border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] text-state-error'
             )}
           >
             {publishNotice.ok ? (
@@ -794,7 +895,10 @@ export default function FaceStudioPage() {
         )}
 
         {activeTab === 'avaturn' ? (
-          <AvaturnCreator onAvatarExported={handleAvaturnExported} />
+          <div className="space-y-4">
+            <LocalGlbCreator handle={handle} onSaveGlbBlob={handleSaveLocalGlb} />
+            <AvaturnCreator onAvatarExported={handleAvaturnExported} />
+          </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* LEFT: Capture + MediaPipe QA + Build Pipeline */}
@@ -837,7 +941,7 @@ export default function FaceStudioPage() {
                 {qaResult && (
                   <span
                     className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em]"
-                    style={{ color: allQaPass ? '#78C864' : '#F0B429' }}
+                    style={{ color: allQaPass ? 'var(--state-live)' : 'var(--state-warn)' }}
                   >
                     {allQaPass ? (
                       <>
@@ -857,7 +961,7 @@ export default function FaceStudioPage() {
                 active={allQaPass || cameraActive}
                 className="overflow-hidden border bg-void transition-colors duration-150"
                 style={{
-                  borderColor: allQaPass ? '#78C864' : 'var(--border-hairline)',
+                  borderColor: allQaPass ? 'var(--state-live)' : 'var(--border-hairline)',
                 }}
               >
                 <div className="relative aspect-[4/5] w-full bg-well caliper-dot-grid flex items-center justify-center overflow-hidden">
@@ -995,8 +1099,20 @@ export default function FaceStudioPage() {
               </div>
 
               {(cameraError || qaError || buildError) && (
-                <div className="rounded-control border border-[#FF5C5C] bg-[color-mix(in_srgb,#FF5C5C_10%,transparent)] px-3.5 py-2.5 text-xs text-[#FF5C5C]">
-                  {cameraError || qaError || buildError}
+                <div
+                  role="alert"
+                  className="rounded-control border border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3.5 py-2.5 text-xs text-state-error space-y-2"
+                >
+                  <div>{cameraError || qaError || buildError}</div>
+                  {buildError && photoBlob && qaResult?.ok && !building && (
+                    <button
+                      type="button"
+                      onClick={() => void triggerUploadAndBuild()}
+                      className="caliper-btn-ghost !px-3 !py-1 !text-[11px]"
+                    >
+                      <RefreshCw className="w-3 h-3" /> Retry build with same photo
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1007,7 +1123,7 @@ export default function FaceStudioPage() {
                     <span className="caliper-label">MEDIAPIPE QA GATE</span>
                     <span
                       className="font-mono text-[11px] uppercase tracking-[0.08em]"
-                      style={{ color: qaResult.ok ? '#78C864' : '#F0B429' }}
+                      style={{ color: qaResult.ok ? 'var(--state-live)' : 'var(--state-warn)' }}
                     >
                       {qaResult.ok ? 'READY TO BUILD' : 'ADJUST FRAMING'}
                     </span>
@@ -1019,13 +1135,13 @@ export default function FaceStudioPage() {
                         key={check.key}
                         className="rounded-badge border px-2.5 py-2 bg-well"
                         style={{
-                          borderColor: check.pass ? '#78C864' : 'var(--border-hairline)',
+                          borderColor: check.pass ? 'var(--state-live)' : 'var(--border-hairline)',
                         }}
                       >
                         <div className="text-[10px] text-ink-muted uppercase">{check.label}</div>
                         <div
                           className="tabular-nums mt-0.5 font-semibold"
-                          style={{ color: check.pass ? '#78C864' : '#F0B429' }}
+                          style={{ color: check.pass ? 'var(--state-live)' : 'var(--state-warn)' }}
                         >
                           {check.value}
                         </div>
@@ -1034,7 +1150,7 @@ export default function FaceStudioPage() {
                   </div>
 
                   {qaResult.warnings.length > 0 && (
-                    <ul className="space-y-1 text-xs text-[#F0B429]">
+                    <ul className="space-y-1 text-xs text-state-warn">
                       {qaResult.warnings.map((w) => (
                         <li key={w} className="flex items-start gap-2">
                           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -1053,13 +1169,16 @@ export default function FaceStudioPage() {
                     <span
                       className={
                         buildStage === 'completed'
-                          ? 'text-[#78C864]'
+                          ? 'text-state-live'
                           : buildStage === 'failed'
-                            ? 'text-[#FF5C5C]'
+                            ? 'text-state-error'
                             : 'text-signal'
                       }
                     >
                       {buildStage ?? 'uploading'}
+                      {uploadVia === 'direct' && buildStage === 'uploading_photo'
+                        ? ' (direct fallback)'
+                        : ''}
                     </span>
                     <span className="tabular-nums text-ink-muted">
                       {buildStage === 'uploading_photo' && uploadPct !== null
@@ -1078,9 +1197,9 @@ export default function FaceStudioPage() {
                         }%`,
                         backgroundColor:
                           buildStage === 'completed'
-                            ? '#78C864'
+                            ? 'var(--state-live)'
                             : buildStage === 'failed'
-                              ? '#FF5C5C'
+                              ? 'var(--state-error)'
                               : 'var(--accent-signal)',
                       }}
                     />
@@ -1183,6 +1302,9 @@ export default function FaceStudioPage() {
                 </div>
               </div>
 
+              {/* Phone Pairing Card */}
+              <QrPairCard handle={handle} getToken={getToken} />
+
               {/* Version History: Publish / Rollback */}
               <div className="caliper-panel p-5 space-y-3">
                 <div className="flex items-center justify-between">
@@ -1229,14 +1351,19 @@ export default function FaceStudioPage() {
                                 {v.kind}
                               </span>
                               {isLive && (
-                                <span className="font-mono text-[10px] uppercase tracking-[0.06em] px-1.5 py-0.5 rounded-badge border border-[#78C864] bg-[color-mix(in_srgb,#78C864_12%,transparent)] text-[#78C864]">
+                                <span className="font-mono text-[10px] uppercase tracking-[0.06em] px-1.5 py-0.5 rounded-badge border border-state-live bg-[color-mix(in_srgb,var(--state-live)_12%,transparent)] text-state-live">
                                   LIVE
                                 </span>
                               )}
                             </div>
                             <div className="text-[11px] text-ink-muted font-mono truncate">
-                              {v.status} · {v.id.slice(0, 8)}
+                              {v.status} · {v.job_stage ? `${v.job_stage} · ` : ''}{v.id.slice(0, 8)}
                             </div>
+                            {v.status === 'failed' && (v.error_hint || v.error_code) && (
+                              <div className="text-[11px] text-state-error leading-snug pt-0.5">
+                                {v.error_hint || v.error_code}
+                              </div>
+                            )}
                           </button>
 
                           <button
@@ -1267,7 +1394,8 @@ export default function FaceStudioPage() {
             </aside>
           </div>
         )}
-      </main>
+        </main>
+      </div>
     </div>
   );
 }
