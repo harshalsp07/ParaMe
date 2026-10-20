@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "scan_id": "00000000-0000-4000-8000-000000000030",
+  "mode": "face_rear_studio",
+  "world_up_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+  "light_probe": {
+    "available": true,
+    "kelvin_est": 5200,
+    "sh_l1_rgb": [
+      [0.62, 0.60, 0.58],
+      [0.10, 0.09, 0.08],
+      [-0.03, -0.02, -0.01],
+      [0.16, 0.14, 0.12]
+    ],
+    "lr_symmetry_ratio": 0.94
+  },
+  "privacy_policy": {
+    "no_third_party_training": true,
+    "allow_friend_duets": false,
+    "owner_authorized_voice_only": true
+  },
+  "frames": [
+    { "bin": "y-50_p-15", "file": "frames/0001.jpg", "mask_file": "masks/0001.png", "yaw_deg": -50.0, "pitch_deg": -15.0, "roll_deg": 0.5, "sharpness": 148.2, "exposure": 132.0, "eye_openness": 0.88, "c2w_4x4": [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1] },
+    { "bin": "y-30_p+00", "file": "frames/0002.jpg", "mask_file": "masks/0002.png", "yaw_deg": -30.0, "pitch_deg": 0.0, "roll_deg": 0.2, "sharpness": 156.4, "exposure": 136.5, "eye_openness": 0.91, "c2w_4x4": [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1] },
+    { "bin": "y+00_p+00", "file": "frames/0003.jpg", "mask_file": "masks/0003.png", "yaw_deg": 0.8, "pitch_deg": -0.4, "roll_deg": 0.1, "sharpness": 172.0, "exposure": 139.0, "eye_openness": 0.94, "c2w_4x4": [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1] },
+    { "bin": "y+30_p+00", "file": "frames/0004.jpg", "mask_file": "masks/0004.png", "yaw_deg": 30.0, "pitch_deg": 0.0, "roll_deg": -0.2, "sharpness": 153.8, "exposure": 135.0, "eye_openness": 0.90, "c2w_4x4": [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1] },
+    { "bin": "y+50_p+15", "file": "frames/0005.jpg", "mask_file": "masks/0005.png", "yaw_deg": 50.0, "pitch_deg": 15.0, "roll_deg": -0.3, "sharpness": 144.6, "exposure": 129.0, "eye_openness": 0.86, "c2w_4x4": [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1] }
+  ],
+  "c2pa_liveness_nonce": "golden-capture-30f-deterministic-v1"
+}

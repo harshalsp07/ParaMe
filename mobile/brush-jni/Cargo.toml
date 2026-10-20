@@ -1,0 +1,22 @@
+[package]
+name = "parame-brush-jni"
+edition.workspace = true
+version.workspace = true
+license = "Apache-2.0"
+
+[lib]
+name = "parame_brush"
+crate-type = ["cdylib"]
+
+[dependencies]
+brush-process.path = "../../crates/brush-process"
+brush-serde.path = "../../crates/brush-serde"
+brush-vfs.path = "../../crates/brush-vfs"
+tokio = { workspace = true, features = ["io-util", "rt", "rt-multi-thread", "sync"] }
+tokio-stream.workspace = true
+wgpu.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+android_logger = "0.15.0"
+jni = { version = "0.21", default-features = false }

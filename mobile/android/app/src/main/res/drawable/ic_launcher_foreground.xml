@@ -1,0 +1,12 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- CALIPER Obsidian reticle mark -->
+    <path android:strokeColor="#F2EFE6" android:strokeWidth="3.2" android:pathData="M34,44 L34,34 L44,34" />
+    <path android:strokeColor="#F2EFE6" android:strokeWidth="3.2" android:pathData="M64,34 L74,34 L74,44" />
+    <path android:strokeColor="#F2EFE6" android:strokeWidth="3.2" android:pathData="M34,64 L34,74 L44,74" />
+    <path android:strokeColor="#F2EFE6" android:strokeWidth="3.2" android:pathData="M64,74 L74,74 L74,64" />
+    <path android:fillColor="#FF4A1C" android:pathData="M54,44 A10,10 0 1,0 54,64 A10,10 0 1,0 54,44 Z" />
+</vector>
