@@ -1,12 +1,17 @@
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 import os
 import time
+import uuid
 import structlog
 from prometheus_client import Counter, Gauge, generate_latest, CONTENT_TYPE_LATEST
+from sqlalchemy import text
 from fastapi import FastAPI, Response
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover, ingest, flywheel, consent, killswitch, billing, interview, analytics, device_auth
+from db.session import AsyncSessionLocal
+from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover, ingest, flywheel, consent, killswitch, billing, interview, analytics, device_auth, privacy
 from services.telemetry import telemetry
 
 structlog.configure(
@@ -73,24 +78,63 @@ app = FastAPI(
 REQUEST_COUNT = Counter("http_requests_total", "Total HTTP requests", ["method", "endpoint", "status"])
 REQUEST_IN_PROGRESS = Gauge("http_requests_in_progress", "HTTP requests currently in progress", ["method", "endpoint"])
 
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
+_RATE_LIMIT_RPM = max(0, int(os.environ.get("API_RATE_LIMIT_RPM", "180") or "180"))
+_RATE_LIMIT_EXEMPT = frozenset({"/", "/health", "/ready", "/metrics"})
+
+
+def _allow_ip_request(client_ip: str, now: float) -> bool:
+    if _RATE_LIMIT_RPM <= 0:
+        return True
+    bucket = _RATE_LIMIT_BUCKETS.setdefault(client_ip, deque())
+    cutoff = now - 60.0
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+    if len(bucket) >= _RATE_LIMIT_RPM:
+        return False
+    bucket.append(now)
+    # Prevent unbounded dict growth on long-running 1 GB VMs.
+    if len(_RATE_LIMIT_BUCKETS) > 10_000:
+        stale = [k for k, v in _RATE_LIMIT_BUCKETS.items() if not v or v[-1] <= cutoff]
+        for k in stale:
+            _RATE_LIMIT_BUCKETS.pop(k, None)
+    return True
+
+
 @app.middleware("http")
 async def log_requests(request, call_next):
     method = request.method
     raw_path = request.url.path
     t0 = time.monotonic()
+    req_id = (request.headers.get("x-request-id") or "").strip()[:64] or uuid.uuid4().hex
+    client_ip = request.client.host if request.client and request.client.host else "unknown"
+
+    if raw_path not in _RATE_LIMIT_EXEMPT and not _allow_ip_request(client_ip, time.time()):
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Rate limit exceeded. Please retry shortly."},
+            headers={"Retry-After": "60", "X-Request-ID": req_id},
+        )
+
     # Use matched route template (available after routing) to bound Prometheus label cardinality.
     response = None
-    in_prog_label = raw_path if raw_path in ("/", "/health", "/metrics") else "route"
+    in_prog_label = raw_path if raw_path in ("/", "/health", "/ready", "/metrics") else "route"
     REQUEST_IN_PROGRESS.labels(method, in_prog_label).inc()
     try:
         response = await call_next(request)
+        response.headers["X-Request-ID"] = req_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         route = request.scope.get("route")
         metric_endpoint = getattr(route, "path", None) or "unmatched"
         REQUEST_COUNT.labels(method, metric_endpoint, str(response.status_code)).inc()
-        if raw_path not in ("/health", "/metrics"):
+        if raw_path not in _RATE_LIMIT_EXEMPT:
             telemetry.emit_log({
                 "event": "http_request",
                 "service": "parame-backend",
+                "request_id": req_id,
                 "method": method,
                 "path": metric_endpoint,
                 "status": response.status_code,
@@ -164,6 +208,7 @@ app.include_router(killswitch.router)
 app.include_router(billing.router)
 app.include_router(interview.router)
 app.include_router(analytics.router)
+app.include_router(privacy.router)
 
 from mcp_server import mount_mcp_if_available
 mount_mcp_if_available(app)
@@ -180,6 +225,15 @@ async def root():
 @app.get("/health")
 async def health():
     return {"status": "healthy"}
+
+@app.get("/ready")
+async def ready():
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+        return {"status": "ready", "db": "ok"}
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "not_ready", "db": "unreachable"})
 
 if __name__ == "__main__":
     import uvicorn

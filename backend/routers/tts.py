@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from services import budget, fish_api
+from services.visemes import generate_viseme_track
 from services.ttl_cache import bind_cache_key, public_cache
 from services.tts import (
     DEFAULT_EDGE_VOICE,
@@ -207,6 +208,24 @@ async def synthesize_speech_stream(
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+class VisemeRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    fps: int = Field(default=30, ge=10, le=60)
+    duration_s: float | None = Field(default=None, gt=0.0, le=120.0)
+    mood: str = Field(default="neutral", max_length=32)
+
+
+@router.post("/visemes")
+async def synthesize_viseme_track(req: VisemeRequest):
+    """Return a deterministic 30 Hz ARKit-52 lip-sync track (zero-GPU fallback)."""
+    return generate_viseme_track(
+        req.text,
+        fps=req.fps,
+        duration_s=req.duration_s,
+        mood=req.mood,
     )
 
 

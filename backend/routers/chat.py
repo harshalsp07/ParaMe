@@ -35,11 +35,13 @@ from services.brain import (
     MemoryEvent,
     MetaEvent,
     MoodEvent,
+    SAFE_ABORT_MESSAGE,
     SentenceEvent,
     TokenEvent,
     TwinBrain,
     TwinBrainError,
     UnansweredFlagEvent,
+    detect_prompt_injection,
 )
 from services.memory_extractor import enqueue_memory_extraction
 from services.memory_os import load_identity_context_block, resolve_persona_tenant_id
@@ -910,6 +912,13 @@ async def chat(
     session_id = req.session_id or str(uuid.uuid4())
 
     if not is_draft_preview:
+        if detect_prompt_injection(req.message):
+            return ChatResponse(
+                reply=SAFE_ABORT_MESSAGE,
+                memories=[],
+                mood="neutral",
+                session_id=session_id,
+            )
         await _log_conversation_message(
             db,
             persona_id=persona.id,

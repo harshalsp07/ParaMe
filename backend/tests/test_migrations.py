@@ -88,6 +88,7 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         "0007_multitenancy_consent_and_billing.sql",
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
+        "0010_billing_credits_devices_privacy.sql",
     ]
 
     assert (
@@ -218,10 +219,11 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0007_multitenancy_consent_and_billing.sql",
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
+        "0010_billing_credits_devices_privacy.sql",
     ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 9
-    assert conn.commits == 9
+    assert conn.tx_count == 10
+    assert conn.commits == 10
     assert conn.rollbacks == 0
     assert conn.applied_versions == {
         "0001_init.sql",
@@ -233,14 +235,15 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0007_multitenancy_consent_and_billing.sql",
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
+        "0010_billing_credits_devices_privacy.sql",
     }
-    assert len(conn.applied_sql) == 9
+    assert len(conn.applied_sql) == 10
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 9
-    assert conn.commits == 9
-    assert len(conn.applied_sql) == 9
+    assert conn.tx_count == 10
+    assert conn.commits == 10
+    assert len(conn.applied_sql) == 10
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
@@ -253,9 +256,10 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0007_multitenancy_consent_and_billing.sql",
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
+        "0010_billing_credits_devices_privacy.sql",
     ]
-    assert partial_conn.tx_count == 8
-    assert partial_conn.commits == 8
+    assert partial_conn.tx_count == 9
+    assert partial_conn.commits == 9
     assert partial_conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
@@ -266,6 +270,7 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0007_multitenancy_consent_and_billing.sql",
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
+        "0010_billing_credits_devices_privacy.sql",
     }
 
 

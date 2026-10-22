@@ -20,6 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from services import budget
+from services.billing_providers import CREDIT_COSTS, get_entitlements
+from services.credits import InsufficientCreditsError, refund_credits, reserve_credits
 from routers.device_auth import require_clerk_or_device
 from services.auth import ClerkUser, require_persona_owner
 from services.jobs import JobDispatchError, JobManager, classify_safe_job_error
@@ -65,6 +67,20 @@ def _detect_image_mime(data: bytes) -> tuple[str, str] | None:
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ("image/webp", "webp")
     return None
+
+
+def _validate_scene_splat_bytes(data: bytes, ext: str) -> None:
+    if len(data) < 4:
+        raise HTTPException(status_code=422, detail="Scene splat file is truncated or corrupt.")
+    head = data[:16]
+    if ext == ".spz":
+        # SPZ v2-v4 is gzip-compressed (1f 8b) or raw NGSP/PSPZ magic.
+        if not (head.startswith(b"\x1f\x8b") or head.startswith(b"NGSP") or head.startswith(b"PSPZ")):
+            raise HTTPException(status_code=422, detail="Invalid .spz binary header.")
+    elif ext == ".sog":
+        # SOG bundles are ZIP archives (PK\x03\x04) or PlayCanvas JSON metadata ({).
+        if not (head.startswith(b"PK\x03\x04") or head.lstrip().startswith(b"{")):
+            raise HTTPException(status_code=422, detail="Invalid .sog bundle header.")
 
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
 _default_job_manager = JobManager()
@@ -135,6 +151,7 @@ class AvatarBuildRequest(BaseModel):
     mode: Literal["single_lam", "flashavatar_mv", "hravatar_relight", "da3_fast"] = "single_lam"
     bundle_key: str | None = None
     look_name: str | None = None
+    c2pa_sha256: str | None = None
 
     @field_validator("handle", mode="before")
     @classmethod
@@ -160,6 +177,16 @@ class AvatarBuildRequest(BaseModel):
             return None
         clean = str(value).strip()
         return clean[:60] if clean else None
+
+    @field_validator("c2pa_sha256", mode="before")
+    @classmethod
+    def _check_c2pa_sha(cls, value: Any) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        clean = str(value).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", clean):
+            raise ValueError("c2pa_sha256 must be a 64-char hex SHA-256 digest")
+        return clean
 
     @model_validator(mode="after")
     def _check_photo_prefix(self) -> "AvatarBuildRequest":
@@ -204,6 +231,75 @@ async def _mark_avatar_failed(db: AsyncSession, avatar_id: uuid.UUID) -> None:
     except Exception:
         logger.warning("Failed to mark avatar_id=%s as failed", avatar_id, exc_info=True)
         await db.rollback()
+
+
+class AvatarLookUpdateRequest(BaseModel):
+    look_name: str | None = None
+    c2pa_sha256: str | None = None
+
+    @field_validator("look_name", mode="before")
+    @classmethod
+    def _clean_name(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        clean = str(value).strip()
+        if not clean:
+            raise ValueError("look_name cannot be empty")
+        return clean[:60]
+
+    @field_validator("c2pa_sha256", mode="before")
+    @classmethod
+    def _clean_sha(cls, value: Any) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        clean = str(value).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", clean):
+            raise ValueError("c2pa_sha256 must be a 64-char hex SHA-256 digest")
+        return clean
+
+
+@router.get("/modes")
+async def list_avatar_build_modes():
+    """Return honest capability status and credit cost for every cloud avatar pipeline."""
+    return {
+        "modes": [
+            {
+                "id": "single_lam",
+                "label": "Single-Photo LAM Head",
+                "license": "Apache-2.0",
+                "enabled": True,
+                "credits": CREDIT_COSTS["avatar_single_lam"],
+                "requires_bundle": False,
+            },
+            {
+                "id": "flashavatar_mv",
+                "label": "FlashAvatar Multi-View",
+                "license": "MIT",
+                "enabled": False,
+                "credits": CREDIT_COSTS["avatar_flashavatar_mv"],
+                "requires_bundle": True,
+                "status": "modal_worker_pending",
+            },
+            {
+                "id": "hravatar_relight",
+                "label": "HRAvatar Relightable 3DGS",
+                "license": "Apache-2.0",
+                "enabled": False,
+                "credits": CREDIT_COSTS["avatar_hravatar_relight"],
+                "requires_bundle": True,
+                "status": "modal_worker_pending",
+            },
+            {
+                "id": "da3_fast",
+                "label": "DA3 Fast Pose-Free",
+                "license": "Apache-2.0",
+                "enabled": False,
+                "credits": CREDIT_COSTS["avatar_da3_fast"],
+                "requires_bundle": True,
+                "status": "modal_worker_pending",
+            },
+        ]
+    }
 
 
 @router.post("/uploads")
@@ -420,6 +516,7 @@ async def upload_scene_splat(
         raise HTTPException(status_code=422, detail="Uploaded scene splat is empty.")
     if len(data) > MAX_SCENE_SPLAT_BYTES:
         raise HTTPException(status_code=422, detail="Scene splat exceeds 25 MB limit.")
+    _validate_scene_splat_bytes(data, ext)
 
     scene_key = f"scenes/{clean_handle}/{uuid.uuid4().hex}{ext}"
     try:
@@ -531,6 +628,44 @@ async def trigger_avatar_build(
 
     avatar_id = uuid.uuid4()
     r2_key = f"avatars/{req.handle}/v{next_version}/head.zip"
+    initial_metrics: dict[str, Any] = {"mode": req.mode}
+    if req.look_name:
+        initial_metrics["look_name"] = req.look_name
+    if req.c2pa_sha256:
+        initial_metrics["c2pa_sha256"] = req.c2pa_sha256
+
+    tenant_id = getattr(persona, "tenant_id", None)
+    credit_cost = int(CREDIT_COSTS.get("avatar_single_lam", 40))
+    reserved_credits = 0
+    if tenant_id is not None:
+        bal_row = (
+            await db.execute(
+                text(
+                    """
+                    SELECT balance_after
+                    FROM credit_ledger
+                    WHERE tenant_id = :tid
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 1
+                    """
+                ),
+                {"tid": str(tenant_id)},
+            )
+        ).fetchone()
+        if bal_row is not None:
+            try:
+                mut = await reserve_credits(
+                    db,
+                    tenant_id=tenant_id,
+                    credits=credit_cost,
+                    job_id=str(avatar_id),
+                    description=f"Cloud avatar build ({req.mode} v{next_version})",
+                )
+                if mut.applied or mut.duplicate:
+                    reserved_credits = credit_cost
+            except InsufficientCreditsError as exc:
+                await db.rollback()
+                raise HTTPException(status_code=402, detail=str(exc)) from exc
 
     try:
         await db.execute(
@@ -545,7 +680,7 @@ async def trigger_avatar_build(
                 "persona_id": persona.id,
                 "r2_key": r2_key,
                 "version": next_version,
-                "metrics": json.dumps({}),
+                "metrics": json.dumps(initial_metrics),
             },
         )
         await db.commit()
@@ -565,21 +700,34 @@ async def trigger_avatar_build(
         os.environ.get("MODAL_BUILD_FACE_FN", "").strip() or DEFAULT_MODAL_BUILD_FACE_FN
     )
 
-    payload = {
+    payload: dict[str, Any] = {
         "avatar_id": str(avatar_id),
         "handle": req.handle,
         "photo_key": req.photo_key,
         "mode": req.mode,
         "bundle_key": req.bundle_key,
         "look_name": req.look_name,
+        "c2pa_sha256": req.c2pa_sha256,
         "version": next_version,
         "webhook_base_url": webhook_base_url,
     }
+    if reserved_credits > 0 and tenant_id is not None:
+        payload["tenant_id"] = str(tenant_id)
+        payload["reserved_credits"] = reserved_credits
 
     try:
         job_id = await manager.spawn(db, persona.id, "build_face", payload, modal_fn_ref)
     except JobDispatchError:
         logger.warning("Failed to dispatch build_face job for handle=%s", req.handle)
+        if reserved_credits > 0 and tenant_id is not None:
+            await refund_credits(
+                db,
+                tenant_id=tenant_id,
+                credits=reserved_credits,
+                job_id=str(avatar_id),
+                reason="Auto-refund after avatar build dispatch error",
+            )
+            await db.commit()
         await _mark_avatar_failed(db, avatar_id)
         raise HTTPException(
             status_code=503,
@@ -644,6 +792,51 @@ async def publish_avatar(
         "kind": str(row.kind),
         "status": str(row.status),
     }
+
+
+@router.patch("/{avatar_id}/look")
+async def update_avatar_look_metadata(
+    avatar_id: uuid.UUID,
+    req: AvatarLookUpdateRequest,
+    user: ClerkUser = Depends(require_clerk_or_device),
+    db: AsyncSession = Depends(get_db),
+):
+    """Rename a Digital Twin Closet Look or attach its hardware-attested C2PA SHA-256 hash."""
+    res = await db.execute(
+        text(
+            """
+            SELECT a.id, a.persona_id, a.metrics, p.clerk_user_id, p.handle
+            FROM avatars a
+            JOIN personas p ON p.id = a.persona_id
+            WHERE a.id = :avatar_id
+            LIMIT 1
+            """
+        ),
+        {"avatar_id": avatar_id},
+    )
+    row = res.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Avatar not found")
+    if not row.clerk_user_id or row.clerk_user_id != user.sub:
+        raise HTTPException(status_code=403, detail="Not authorized to modify this persona")
+
+    raw_metrics = getattr(row, "metrics", None)
+    metrics = dict(raw_metrics) if isinstance(raw_metrics, dict) else {}
+    if req.look_name is not None:
+        metrics["look_name"] = req.look_name
+    if req.c2pa_sha256 is not None:
+        metrics["c2pa_sha256"] = req.c2pa_sha256
+
+    await db.execute(
+        text("UPDATE avatars SET metrics = CAST(:metrics AS jsonb) WHERE id = :avatar_id"),
+        {"avatar_id": avatar_id, "metrics": json.dumps(metrics)},
+    )
+    await db.commit()
+    clean_h = str(row.handle).lower().strip()
+    public_cache.invalidate_where(
+        lambda k: isinstance(k, tuple) and len(k) >= 3 and k[0] == "avatar_public" and k[2] == clean_h
+    )
+    return {"avatar_id": str(avatar_id), "look_name": metrics.get("look_name"), "c2pa_sha256": metrics.get("c2pa_sha256")}
 
 
 @router.get("/{handle}/versions")
@@ -733,6 +926,8 @@ async def list_avatar_versions(
                 "url": _safe_public_url(storage, row.r2_key) if is_ready else None,
                 "iris_url": _safe_public_url(storage, row.iris_key) if is_ready else None,
                 "preview_url": _safe_public_url(storage, row.preview_key) if is_ready else None,
+                "look_name": metrics.get("look_name"),
+                "c2pa_sha256": metrics.get("c2pa_sha256"),
                 "metrics": metrics,
                 "job_id": job_id_str,
                 "job_stage": job_stage,
@@ -808,7 +1003,7 @@ async def get_public_avatar(
         active_result = await db.execute(
             text(
                 """
-                SELECT id, kind, r2_key, iris_key, preview_key, version, status
+                SELECT id, kind, r2_key, iris_key, preview_key, version, status, metrics
                 FROM avatars
                 WHERE id = :avatar_id
                   AND persona_id = :persona_id
@@ -819,6 +1014,8 @@ async def get_public_avatar(
         )
         active_row = active_result.fetchone()
         if active_row is not None and active_row.status == "ready":
+            raw_m = getattr(active_row, "metrics", None)
+            active_m = raw_m if isinstance(raw_m, dict) else {}
             active_payload = {
                 "id": str(active_row.id),
                 "kind": str(active_row.kind),
@@ -826,10 +1023,37 @@ async def get_public_avatar(
                 "iris_url": _safe_public_url(storage, active_row.iris_key),
                 "preview_url": _safe_public_url(storage, active_row.preview_key),
                 "version": int(active_row.version),
+                "look_name": active_m.get("look_name"),
+                "c2pa_sha256": active_m.get("c2pa_sha256"),
             }
+
+    active_room: dict[str, Any] | None = None
+    try:
+        room_res = await db.execute(
+            text(
+                """
+                SELECT id, name, format, asset_url
+                FROM room_backdrops
+                WHERE persona_id = :persona_id AND is_active = TRUE AND deleted_at IS NULL
+                LIMIT 1
+                """
+            ),
+            {"persona_id": persona.id},
+        )
+        room_row = room_res.fetchone()
+        if room_row is not None:
+            active_room = {
+                "id": str(room_row.id),
+                "name": str(room_row.name),
+                "format": str(room_row.format),
+                "splat_url": str(room_row.asset_url),
+            }
+    except Exception:
+        active_room = None
 
     payload = {
         "active": active_payload,
+        "active_room_backdrop": active_room,
         "fallback_glb_url": getattr(persona, "avatar_glb_url", None),
         "versions_count": versions_count,
     }

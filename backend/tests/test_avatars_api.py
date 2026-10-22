@@ -840,7 +840,10 @@ async def test_get_avatars_returns_active_and_fallback_glb(clerk_auth_env):
             "iris_url": None,
             "preview_url": f"{PUBLIC_DOMAIN}/avatars/alice/v1/preview.webp",
             "version": 1,
+            "look_name": None,
+            "c2pa_sha256": None,
         },
+        "active_room_backdrop": None,
         "fallback_glb_url": "https://models.example.test/alice-fallback.glb",
         "versions_count": 2,
     }

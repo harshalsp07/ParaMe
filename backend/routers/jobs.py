@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.session import AsyncSessionLocal, get_db
 from services import budget
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
+from services.credits import settle_job_credits
 from services.jobs import (
     PUBLIC_JOB_ERROR,
     JobManager,
@@ -670,6 +671,18 @@ async def internal_job_complete(
                     req.est_cost_cents or 0.0,
                     job_id=job_id,
                     commit=False,
+                )
+            job_payload = _as_dict(updated.get("payload"))
+            reserved_credits = int(job_payload.get("reserved_credits") or 0)
+            payload_tenant_id = job_payload.get("tenant_id")
+            credit_ref_id = str(job_payload.get("avatar_id") or job_id)
+            if reserved_credits > 0 and payload_tenant_id:
+                await settle_job_credits(
+                    db,
+                    tenant_id=str(payload_tenant_id),
+                    job_id=credit_ref_id,
+                    status=req.status,
+                    reserved_credits=reserved_credits,
                 )
 
         await db.commit()

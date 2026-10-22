@@ -40,6 +40,19 @@ class MarkdownIngestRequest(BaseModel):
     extract_memcells: bool = False
 
 
+class FaqItem(BaseModel):
+    question: str = Field(..., min_length=2, max_length=400)
+    answer: str = Field(..., min_length=2, max_length=4000)
+    tags: list[str] = Field(default_factory=list)
+    visibility: str = Field(default="public", pattern=r"^(public|owner_only)$")
+    is_pinned: bool = False
+
+
+class FaqIngestRequest(BaseModel):
+    persona_handle: str
+    items: list[FaqItem] = Field(..., min_length=1, max_length=100)
+
+
 @router.post("/github")
 async def ingest_github_profile(
     req: GitHubIngestRequest,
@@ -153,3 +166,42 @@ async def ingest_markdown_document(
 
     await db.commit()
     return {"status": "ingested", "chunks_saved": saved}
+
+
+@router.post("/faq")
+async def ingest_faq_items(
+    req: FaqIngestRequest,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bulk-ingest structured Q&A FAQ pairs into the persona Memory Vault."""
+    persona = await require_persona_owner(db, req.persona_handle, user)
+    tenant_id = await resolve_persona_tenant_id(db, str(persona.id))
+    saved = 0
+    for idx, item in enumerate(req.items):
+        q = item.question.strip()
+        a = item.answer.strip()
+        if not q or not a:
+            continue
+        await retain_memory(
+            db,
+            str(persona.id),
+            tenant_id,
+            MemCellDraft(
+                narrative_text=f"Q: {q}\nA: {a}",
+                memory_type="world_fact",
+                source_type="faq",
+                external_id=f"faq:{idx}:{q.lower()[:48]}",
+                entity_tags=normalize_entity_tags(["faq"] + list(item.tags)),
+                visibility=item.visibility,
+                is_pinned=item.is_pinned,
+                salience=0.85 if item.is_pinned else 0.65,
+                metadata={"question": q},
+            ),
+            embed=True,
+            commit=False,
+        )
+        saved += 1
+        await asyncio.sleep(0)
+    await db.commit()
+    return {"status": "ingested", "items_saved": saved}
