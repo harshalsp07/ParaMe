@@ -42,9 +42,9 @@ Oracle Cloud Always-Free VM**, while GPU work scales to zero on **Modal**.
 | Chapter | What it does | Built on |
 | :--- | :--- | :--- |
 | **01 / FACE** | One-photo 3D Gaussian head, ARKit-52 animation, adaptive rendering | LAM, PlayCanvas `splat-transform`, `gaussian-splat-renderer-for-lam`, Rust/WASM `twin-core` |
-| **02 / VOICE** | Full-duplex WebRTC calls, streaming chat, tiered neural TTS | LiveKit Agents 1.x, TwinBrain, Piper, OpenAudio S1-mini, Edge-TTS, Fish Audio |
+| **02 / VOICE** | Full-duplex WebRTC calls, acoustic shield, streaming chat, tiered neural TTS | LiveKit Agents 1.x, Deepgram Nova-3/Flux + Groq Whisper, TwinBrain, Fish Audio, Kokoro, Qwen3-TTS, S1-mini, Piper, Edge-TTS |
 | **03 / SING** | Song creation, voice conversion, lip-synced playback, lyric timing | ACE-Step 1.5, Demucs, Applio / Seed-VC, LAM Audio2Expression, faster-whisper |
-| **04 / MEMORY** | Personal memory vault with grounded recall | Gemini Embeddings, PostgreSQL `pgvector`, Postgres FTS, Reciprocal Rank Fusion |
+| **04 / MEMORY** | Memory OS v2 with grounded recall, graph edges & identity interview | Gemini Embeddings, PostgreSQL `pgvector`, Postgres FTS, Reciprocal Rank Fusion, 1-hop graph recall |
 
 ---
 
@@ -61,8 +61,8 @@ flowchart LR
 
   subgraph Edge["Frontend & edge"]
     Next["Next.js 15 + React 19<br/>CALIPER UI"]
-    Auth["Clerk auth"]
-    Proxy["Caddy + Cloudflare"]
+    Auth["Better Auth<br/>(Clerk fallback)"]
+    Proxy["Caddy / CF Tunnel"]
   end
 
   subgraph Realtime["Real-time layer"]
@@ -80,7 +80,7 @@ flowchart LR
 
   subgraph Modal["Modal serverless"]
     Face["LAM face builder"]
-    TTS["Piper CPU · S1-mini L4<br/>Fish Audio API"]
+    TTS["Fish API · Kokoro · Qwen3-TTS<br/>Piper CPU · S1-mini L4"]
     Sing["Singing pipeline"]
     Train["Voice training"]
   end
@@ -131,16 +131,19 @@ email, and the dashboard chat.
 
 ### 02 / Voice — low-latency, full-duplex, multi-tier
 
-- **LiveKit Agents 1.x** worker tuned for LiveKit Cloud and 1 GB VMs: Silero VAD barge-in,
-  Groq Whisper STT, streaming responses, and tool calls.
-- **TwinBrain** orchestrates Gemini 2.5 Flash as primary with automatic Groq Llama 3.3 70B
-  fallback, sentence-boundary streaming, mood tags, RAG context, and error redaction.
-- **Tiered TTSRouter** with R2 phrase caching, warm-up debouncing, and a budget ledger:
+- **LiveKit Agents 1.x** worker tuned for LiveKit Cloud and 1 GB VMs: 5-layer acoustic shield
+  (speaker lock, echo tail guard, adaptive barge-in, push-to-talk), Deepgram Nova-3/Flux
+  streaming STT with Groq Whisper fallback, cloud-only TurnDetector v1 / BVC, and 8 live tools.
+- **TwinBrain** orchestrates Groq Llama 3.3 70B / Gemini fallback, sentence-boundary streaming,
+  mood tags, RAG context, unanswered-question flywheel logging, and error redaction.
+- **Session-locked TTSRouter** (plus direct Fish Audio 24 kHz PCM streaming from the agent) with
+  bounded RAM/R2 phrase caching, warm-up debouncing, and a budget ledger:
 
 | Tier | Provider | Notes |
 | :--- | :--- | :--- |
-| `t1` | OpenAudio S1-mini on Modal L4 (`modal_s1mini`) **or** Fish Audio S2 hosted (`fish_api`) | Expressive cloned voice; switch provider for commercial use |
-| `t2` | Piper CPU on Modal (`PiperCPU`, isolated GPL container) | Fast, cheap, zero-GPU speech |
+| `fish_api` | Fish Audio S2 hosted (`VOICE_T1_PROVIDER=fish_api`) | Direct raw 24 kHz PCM streaming in the agent or via backend |
+| `t1` | OpenAudio S1-mini on Modal L4 (`modal_s1mini`) | Expressive cloned voice; research/personal license |
+| `t2` | Piper CPU on Modal (`PiperCPU`, isolated GPL container) | Fast CPU fallback; Kokoro / Qwen3-TTS scaffolds live under `gpu/` |
 | `t3` | Edge-TTS | Free fallback / streaming path |
 
 - **Voice Studio**: teleprompter prompt scripts, real PCM WAV recording, presigned R2 take
@@ -192,8 +195,13 @@ Lyria 4 adapter is available as an alternate music provider (`MUSIC_PROVIDER=lyr
 
 ### 06 / Creator Studio, dashboard & CALIPER design system
 
-- **Clerk-authenticated dashboard** with onboarding, persona controls, budget meter, and
-  owner-scoped access checks.
+- **Better Auth dashboard** (with legacy Clerk JWKS fallback) with onboarding, persona controls,
+  consent verification, killswitch freeze/unfreeze, analytics, identity interview, flywheel
+  questions, optional Dodo billing, budget meter, and owner-scoped access checks.
+- **MCP server** (`/mcp` when optional `mcp` package is installed and `MCP_ENABLED=1`) exposing
+  public twin query and memory tools.
+- **Android capture companion** (`mobile/`) with portable Rust core (`mobile/rust-bridge`) for
+  capture QA, matting, splat I/O, Live Link/VMC OSC, offline postcards, and device pairing.
 - **Operate modules** for Face Studio, Voice Studio, Memory Vault, Songs, Personality, Channels,
   and live Takeover.
 - **CALIPER design system** — Obsidian Matte and Ceramic Lab themes, self-hosted Archivo and
@@ -217,14 +225,14 @@ Lyria 4 adapter is available as an alternate music provider (`MUSIC_PROVIDER=lyr
 | Layer | Technology |
 | :--- | :--- |
 | **Frontend** | Next.js 15, React 19, TypeScript, Tailwind CSS, Three.js, LiveKit Client, `@met4citizen/headaudio`, MediaPipe Tasks Vision |
-| **Backend** | FastAPI, Pydantic v2, SQLAlchemy Async, asyncpg, Structlog, Prometheus metrics |
-| **Database** | PostgreSQL 16 + `pgvector` (HNSW / halfvec), Postgres FTS, versioned SQL migrations |
-| **Real-time** | LiveKit Agents 1.x, LiveKit Cloud or self-hosted SFU, WebRTC, VoiceBus |
+| **Backend** | FastAPI, Pydantic v2, SQLAlchemy Async, asyncpg, Structlog, Prometheus metrics, FastMCP (`/mcp`) |
+| **Database** | PostgreSQL 16 + `pgvector` (HNSW / halfvec), Postgres FTS, versioned SQL migrations (`0001`–`0008`) |
+| **Real-time** | LiveKit Agents 1.x, LiveKit Cloud or self-hosted SFU, WebRTC, VoiceBus, 5-layer acoustic shield |
 | **Animation** | Rust + `wasm-bindgen`, deterministic 60 Hz ARKit-52 spring animator, WASM size budget |
-| **AI** | Gemini 2.5 Flash, Groq Llama 3.3 70B fallback, Gemini Embeddings, Groq Whisper, Fish Audio, Edge-TTS |
-| **Serverless GPU** | Modal (L4 / CPU scale-to-zero), Piper, OpenAudio S1-mini, Applio/RVC, LAM, ACE-Step, Demucs, faster-whisper |
-| **Storage & auth** | Cloudflare R2, Clerk, Resend, Telegram / WhatsApp / Discord webhooks |
-| **Deployment** | Docker Compose, Caddy, Cloudflare OpenNext / Workers, Oracle Cloud 1 GB VM setup |
+| **AI** | Groq Llama 3.3 70B, Gemini fallback, Gemini Embeddings, Deepgram Nova-3/Flux + Groq Whisper, Fish Audio, Edge-TTS |
+| **Serverless GPU** | Modal (L4 / CPU scale-to-zero), Piper, OpenAudio S1-mini, Kokoro/Qwen3-TTS, Applio/RVC, LAM, ACE-Step, Demucs, faster-whisper |
+| **Storage & auth** | Cloudflare R2, Better Auth (Clerk fallback), Turnstile, Upstash Redis (optional), Resend, Telegram / WhatsApp / Discord, Dodo Payments (optional) |
+| **Deployment** | Docker Compose, Caddy or Cloudflare Tunnel (`infra/docker-compose.tunnel.yml`), Cloudflare OpenNext / Workers, Oracle Cloud 1 GB VM |
 
 ---
 
@@ -242,9 +250,11 @@ Lyria 4 adapter is available as an alternate music provider (`MUSIC_PROVIDER=lyr
 │   └── db/                   Schema, seed, migrations, migration runner, async session pool
 ├── agent/                    LiveKit Agents 1.x worker, TwinBrain LLM/TTS adapters, tools
 ├── twin-core/                Rust/WASM ARKit-52 animator and timeline mixer
-├── gpu/                      Modal apps: LAM face builder, Piper, S1-mini, singing, voice training
-├── infra/                    Production Compose stacks, Caddyfile, LiveKit config, VM setup
-├── tools/                    Embedding backfill, LiveKit turn-latency benchmark
+├── gpu/                      Modal apps: LAM face builder, Piper, S1-mini, Kokoro, Qwen3-TTS, singing, voice training
+├── mobile/                   Android capture app + portable Rust core (`mobile/rust-bridge`)
+├── infra/                    Production Compose stacks (Caddy / CF Tunnel / selfhost-LK), LiveKit config, VM setup
+├── scripts/                  R2 CORS setup, starter avatar generator, Kaggle training offload
+├── tools/                    Embedding backfill, eval harness, LiveKit turn-latency benchmark, SIP dispatch rule generator
 ├── docs/                     Hero art, voice benchmark status, architecture plans
 └── .github/workflows/        CI: frontend, backend, agent, twin-core, E2E, Lighthouse budgets
 ```
@@ -269,30 +279,32 @@ cd ParaMe
 cp .env.example .env
 ```
 
-Open `.env` and fill in at least the core sections: database, Clerk, LiveKit, Gemini, Groq,
-R2, and internal secrets. Generate strong random secrets locally:
+Open `.env` and fill in at least the core sections: database, Better Auth, LiveKit,
+LLM/STT providers, R2, and internal secrets. Generate strong random secrets locally:
 
 ```bash
-openssl rand -hex 32   # INTERNAL_API_SECRET, VISITOR_COOKIE_SECRET, MODAL_WEBHOOK_SECRET
+openssl rand -hex 32   # BETTER_AUTH_SECRET, INTERNAL_API_SECRET, VISITOR_COOKIE_SECRET, MODAL_WEBHOOK_SECRET
 ```
 
-> Never commit `.env`. On Cloudflare Workers, store `CLERK_SECRET_KEY` with
-> `wrangler secret put CLERK_SECRET_KEY` instead of putting it in `wrangler.jsonc`.
+> Never commit `.env`. On Cloudflare Workers, store runtime secrets with
+> `wrangler secret put BETTER_AUTH_SECRET` and `wrangler secret put DATABASE_URL`
+> instead of putting them in `wrangler.jsonc`.
 
 <details>
 <summary><strong>Environment variable groups</strong></summary>
 
 | Group | Keys |
 | :--- | :--- |
-| App & CORS | `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_API_URL`, `API_BASE_URL`, `NEXT_PUBLIC_DEPLOY_MODE` |
+| App & CORS | `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_API_URL`, `API_BASE_URL`, `BACKEND_PUBLIC_URL`, `CORS_ORIGINS`, `NEXT_PUBLIC_DEPLOY_MODE` |
 | Database | `POSTGRES_*`, `DATABASE_URL` |
-| Clerk auth | `CLERK_JWKS_URL`, `NEXT_PUBLIC_CLERK_*`, `CLERK_SECRET_KEY` |
-| LiveKit | `LIVEKIT_MODE`, `LIVEKIT_URL`, `NEXT_PUBLIC_LIVEKIT_URL`, `LIVEKIT_API_*` |
-| AI & voice | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GROQ_API_KEY`, `VOICE_T1_PROVIDER`, `FISH_AUDIO_API_KEY`, `MUSIC_PROVIDER` |
-| Modal & budget | `MODAL_WEBHOOK_SECRET`, `MODAL_BUDGET_CENTS`, `MODAL_PIPER_URL`, `MODAL_S1MINI_URL` |
+| Auth | `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET`, `AUTH_JWKS_URL`, `AUTH_ISSUER`, `ADMIN_USER_IDS` (legacy `CLERK_*` fallback optional) |
+| LiveKit | `LIVEKIT_MODE`, `LIVEKIT_URL`, `NEXT_PUBLIC_LIVEKIT_URL`, `LIVEKIT_API_*`, `LIVEKIT_AGENT_NAME`, `LIVEKIT_SIP_TRUNK_ID`, `DEFAULT_NOISE_MODE` |
+| AI & voice | `GROQ_API_KEY`, `GEMINI_API_KEY`, `LLM_PRIMARY`, `DEEPGRAM_API_KEY`, `STT_PROVIDER`, `STT_MODE`, `STT_LANGUAGE`, `VOICE_T1_PROVIDER`, `FISH_AUDIO_*`, `TTS_STREAM_ENABLED`, `MUSIC_PROVIDER` |
+| Security & cache | `INTERNAL_API_SECRET`, `VISITOR_COOKIE_SECRET`, `CONNECTOR_ENCRYPTION_KEY`, `TURNSTILE_*`, `UPSTASH_REDIS_REST_*`, `CLOUDFLARE_TUNNEL_TOKEN` |
+| Modal & billing | `MODAL_WEBHOOK_SECRET`, `MODAL_BUDGET_CENTS`, `MODAL_*_URL`, `MODAL_*_FN`, `DODO_*` |
 | Storage | `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_PUBLIC_BUCKET`, `R2_PRIVATE_BUCKET`, `R2_PUBLIC_DOMAIN` |
 | Omnichannel | `TELEGRAM_*`, `WHATSAPP_*`, `DISCORD_*`, `RESEND_*` |
-| Integrations | `SPOTIFY_*`, `CAL_COM_API_KEY` |
+| Integrations | `GOOGLE_*`, `NOTION_*`, `SPOTIFY_*`, `CAL_COM_API_KEY`, `CALCOM_BOOKING_URL` |
 
 The full annotated template lives in [`.env.example`](.env.example).
 
@@ -312,13 +324,12 @@ if the gzipped WASM exceeds `120 KiB`.
 ### 3. Start the local stack
 
 ```bash
-# The local dev compose file mounts a self-hosted LiveKit config:
-cp infra/livekit.yaml config/livekit.yaml
 docker compose up --build -d
 ```
 
-This brings up PostgreSQL 16 + pgvector, LiveKit, Caddy, the FastAPI backend, and the voice
-agent. Database schema and seed data load automatically on a fresh volume.
+This brings up PostgreSQL 16 + pgvector, LiveKit (using `infra/livekit.yaml`), Caddy
+(`config/Caddyfile`), the FastAPI backend, and the voice agent. Database schema and seed data
+load automatically on a fresh volume.
 
 Then start the frontend:
 
@@ -387,9 +398,20 @@ For the Cloudflare Workers/OpenNext frontend:
 ```bash
 cd frontend
 npm run build:cloudflare
-npx wrangler secret put CLERK_SECRET_KEY
+npx wrangler secret put BETTER_AUTH_SECRET
+npx wrangler secret put DATABASE_URL
 npm run deploy
 ```
+
+For zero-open-port ingress via Cloudflare Tunnel instead of Caddy:
+
+```bash
+docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml -f infra/docker-compose.tunnel.yml up -d --build
+```
+
+> If the tunnel routes directly to `http://backend:8000` (bypassing Caddy), configure
+> Cloudflare Tunnel ingress or WAF rules to block `/internal/*` (except HMAC-verified
+> `/internal/jobs/*`) and `/metrics`.
 
 ---
 
@@ -399,6 +421,9 @@ npm run deploy
 # Backend
 cd backend && pytest -q
 
+# Voice agent
+pytest agent/tests -v
+
 # Frontend
 cd frontend
 npm run lint
@@ -406,18 +431,24 @@ npm run typecheck
 npm test
 npm run test:e2e
 
-# Rust animation core
+# Rust animation core & mobile capture core
 cargo test --manifest-path twin-core/Cargo.toml
+cargo test --manifest-path mobile/rust-bridge/Cargo.toml
 
 # GPU pipeline contracts
-pytest gpu/tests -q
+pytest gpu/tests -v
+
+# Compose validation
+docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml config --quiet
 
 # Latency harness
 python tools/latency_bench.py --help
 ```
 
-CI runs separate jobs for frontend (lint, typecheck, Jest), backend, agent, `twin-core`
-(tests + WASM build + size budget), Playwright E2E, and Lighthouse budgets on `/u/harshal`.
+CI runs separate jobs for frontend (lint, typecheck, Jest), backend (pytest, `latency_bench`
+tests, byte-compile), agent (pytest, compose/script validation), `gpu` (contract tests,
+byte-compile), `twin-core` (tests + WASM build + 120 KiB gzip budget), `mobile-rust`
+(`cargo test`), Playwright E2E, and Lighthouse budgets on `/u/harshal`.
 
 ---
 
