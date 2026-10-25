@@ -87,6 +87,9 @@ function DashboardInner() {
   const [humor, setHumor] = useState<number[]>([70]);
   const [formality, setFormality] = useState<number[]>([35]);
   const [verbosity, setVerbosity] = useState<number[]>([50]);
+  const [warmth, setWarmth] = useState<number[]>([75]);
+  const [languageStyle, setLanguageStyle] = useState<string>('auto');
+  const [offLimitsTopics, setOffLimitsTopics] = useState<string>('');
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -206,7 +209,7 @@ function DashboardInner() {
       setDisplayName(p.display_name || '');
       setBio(p.bio || '');
       setSystemPrompt(p.system_prompt || '');
-      const traits = (p.traits || {}) as Record<string, number>;
+      const traits = (p.traits || {}) as Record<string, unknown>;
       setHumor([Math.round((typeof traits.humor === 'number' ? traits.humor : 0.7) * 100)]);
       setFormality([
         Math.round((typeof traits.formality === 'number' ? traits.formality : 0.35) * 100),
@@ -214,6 +217,15 @@ function DashboardInner() {
       setVerbosity([
         Math.round((typeof traits.verbosity === 'number' ? traits.verbosity : 0.5) * 100),
       ]);
+      setWarmth([Math.round((typeof traits.warmth === 'number' ? traits.warmth : 0.75) * 100)]);
+      setLanguageStyle(typeof traits.language === 'string' && traits.language ? traits.language : 'auto');
+      setOffLimitsTopics(
+        Array.isArray(traits.off_limits_topics)
+          ? traits.off_limits_topics.map(String).join(', ')
+          : typeof traits.off_limits_topics === 'string'
+            ? traits.off_limits_topics
+            : ''
+      );
 
       loadedUserIdRef.current = userId;
       setLoading(false);
@@ -247,6 +259,13 @@ function DashboardInner() {
           humor: Number((humor[0] / 100).toFixed(2)),
           formality: Number((formality[0] / 100).toFixed(2)),
           verbosity: Number((verbosity[0] / 100).toFixed(2)),
+          warmth: Number((warmth[0] / 100).toFixed(2)),
+          language: languageStyle,
+          off_limits_topics: offLimitsTopics
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 10),
         },
       },
       token
@@ -268,6 +287,13 @@ function DashboardInner() {
                 humor: humor[0] / 100,
                 formality: formality[0] / 100,
                 verbosity: verbosity[0] / 100,
+                warmth: warmth[0] / 100,
+                language: languageStyle,
+                off_limits_topics: offLimitsTopics
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+                  .slice(0, 10),
               },
             }
           : prev
@@ -349,6 +375,13 @@ function DashboardInner() {
   const savedHumor = Math.round((typeof savedTraits.humor === 'number' ? savedTraits.humor : 0.7) * 100);
   const savedFormality = Math.round((typeof savedTraits.formality === 'number' ? savedTraits.formality : 0.35) * 100);
   const savedVerbosity = Math.round((typeof savedTraits.verbosity === 'number' ? savedTraits.verbosity : 0.5) * 100);
+  const savedWarmth = Math.round((typeof savedTraits.warmth === 'number' ? savedTraits.warmth : 0.75) * 100);
+  const savedLang = typeof (persona?.traits as Record<string, unknown> | undefined)?.language === 'string'
+    ? String((persona?.traits as Record<string, unknown>).language)
+    : 'auto';
+  const savedOffLimits = Array.isArray((persona?.traits as Record<string, unknown> | undefined)?.off_limits_topics)
+    ? ((persona?.traits as Record<string, unknown>).off_limits_topics as unknown[]).map(String).join(', ')
+    : '';
   const isPersonalityDirty = Boolean(
     persona &&
       (displayName.trim() !== (persona.display_name || '').trim() ||
@@ -356,7 +389,10 @@ function DashboardInner() {
         systemPrompt !== (persona.system_prompt || '') ||
         humor[0] !== savedHumor ||
         formality[0] !== savedFormality ||
-        verbosity[0] !== savedVerbosity)
+        verbosity[0] !== savedVerbosity ||
+        warmth[0] !== savedWarmth ||
+        languageStyle !== savedLang ||
+        offLimitsTopics !== savedOffLimits)
   );
 
   return (
@@ -420,6 +456,27 @@ function DashboardInner() {
           {tab === 'overview' && (
             <div className="space-y-6">
               {handle && <ActiveJobsBanner handle={handle} />}
+
+              {handle && (
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <Link href="/dashboard/devices" className="group flex items-center justify-between rounded-[10px] border border-hairline bg-chassis px-4 py-3 text-xs font-medium text-ink-primary transition-colors hover:border-signal">
+                    <span>Pair Phone QR</span>
+                    <ArrowRight className="h-3.5 w-3.5 text-signal transition-transform group-hover:translate-x-0.5" />
+                  </Link>
+                  <Link href="/dashboard/voice" className="group flex items-center justify-between rounded-[10px] border border-hairline bg-chassis px-4 py-3 text-xs font-medium text-ink-primary transition-colors hover:border-signal">
+                    <span>Record Voice</span>
+                    <Mic className="h-3.5 w-3.5 text-oxide" />
+                  </Link>
+                  <Link href="/dashboard/billing" className="group flex items-center justify-between rounded-[10px] border border-hairline bg-chassis px-4 py-3 text-xs font-medium text-ink-primary transition-colors hover:border-signal">
+                    <span>Plans &amp; Credits</span>
+                    <ArrowRight className="h-3.5 w-3.5 text-ink-muted" />
+                  </Link>
+                  <Link href={`/u/${handle}`} target="_blank" className="group flex items-center justify-between rounded-[10px] border border-strong bg-raised px-4 py-3 text-xs font-medium text-ink-primary transition-colors hover:border-live">
+                    <span>Open /u/{handle}</span>
+                    <ExternalLink className="h-3.5 w-3.5 text-live" />
+                  </Link>
+                </div>
+              )}
 
               {handle && (
                 <LaunchReadinessStrip
@@ -731,6 +788,51 @@ function DashboardInner() {
                       <div className="flex justify-between text-[11px] text-ink-muted">
                         <span>Concise</span>
                         <span>Detailed</span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <Label htmlFor="trait-warmth">Warmth</Label>
+                        <span className="font-mono text-[11px] tabular-nums text-signal">{warmth[0]}%</span>
+                      </div>
+                      <Slider
+                        id="trait-warmth"
+                        value={warmth}
+                        onValueChange={setWarmth}
+                        min={0}
+                        max={100}
+                      />
+                      <div className="flex justify-between text-[11px] text-ink-muted">
+                        <span>Analytical</span>
+                        <span>Empathetic</span>
+                      </div>
+                    </div>
+
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label htmlFor="trait-language">Language Style</Label>
+                        <select
+                          id="trait-language"
+                          value={languageStyle}
+                          onChange={(e) => setLanguageStyle(e.target.value)}
+                          className="h-10 w-full rounded-[8px] border border-hairline bg-well px-3 text-xs text-ink-primary"
+                        >
+                          <option value="auto">Auto (match visitor)</option>
+                          <option value="english">English</option>
+                          <option value="hinglish">Hinglish (English + warm Hindi)</option>
+                          <option value="hindi">Hindi</option>
+                          <option value="spanish">Spanish</option>
+                        </select>
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="trait-off-limits">Off-Limits Topics</Label>
+                        <Input
+                          id="trait-off-limits"
+                          value={offLimitsTopics}
+                          onChange={(e) => setOffLimitsTopics(e.target.value)}
+                          placeholder="salary, home address, crypto advice"
+                        />
                       </div>
                     </div>
                   </div>

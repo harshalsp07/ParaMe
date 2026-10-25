@@ -1709,14 +1709,38 @@ export default function PublicTwinClient({
             )}
             <span
               title={
-                watermarkTier === 'audioseal'
-                  ? 'AI Twin · AudioSeal provenance enabled'
-                  : 'AI Twin · Spoken & visual disclosure active'
+                avatarMeta?.active?.c2pa_sha256
+                  ? `Verified Human Capture · C2PA SHA-256 ${avatarMeta.active.c2pa_sha256.slice(0, 12)}…`
+                  : watermarkTier === 'audioseal'
+                    ? 'Verified AI Twin · C2PA + AudioSeal provenance active'
+                    : 'AI Twin · C2PA capture manifest & spoken/visual disclosure active'
               }
-              className="inline-flex items-center rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary backdrop-blur-md sm:px-2.5"
+              aria-label={
+                avatarMeta?.active?.c2pa_sha256
+                  ? 'Verified Human Capture AI Twin'
+                  : watermarkTier === 'audioseal'
+                    ? 'Verified AI Twin with C2PA and AudioSeal provenance'
+                    : 'AI Twin with disclosure active'
+              }
+              className="inline-flex items-center gap-1 rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary backdrop-blur-md sm:px-2.5"
             >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'h-1.5 w-1.5 rounded-full',
+                  avatarMeta?.active?.c2pa_sha256 || watermarkTier === 'audioseal'
+                    ? 'bg-live'
+                    : 'bg-oxide'
+                )}
+              />
               <span className="sm:hidden">AI</span>
-              <span className="hidden sm:inline">AI TWIN</span>
+              <span className="hidden sm:inline">
+                {avatarMeta?.active?.c2pa_sha256
+                  ? 'C2PA VERIFIED'
+                  : watermarkTier === 'audioseal'
+                    ? 'C2PA · AI TWIN'
+                    : 'AI TWIN'}
+              </span>
             </span>
             {showScenePopover && !compact && (
               <div

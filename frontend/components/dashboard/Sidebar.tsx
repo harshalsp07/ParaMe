@@ -8,17 +8,21 @@ import {
   Activity,
   Bot,
   Camera,
+  CreditCard,
   Database,
   ExternalLink,
   HelpCircle,
   Menu,
   Mic,
   Music2,
+  ShieldCheck,
   Sliders,
+  Smartphone,
   Sparkles,
   X,
 } from 'lucide-react';
 import { ThemeToggle } from '@/components/ThemeToggle';
+import { StudioModeToggle } from '@/components/dashboard/StudioModeToggle';
 import { cn } from '@/lib/utils';
 
 export type DashboardSection =
@@ -30,7 +34,10 @@ export type DashboardSection =
   | 'questions'
   | 'personality'
   | 'songs'
-  | 'channels';
+  | 'channels'
+  | 'devices'
+  | 'billing'
+  | 'privacy';
 
 interface NavItem {
   id: DashboardSection;
@@ -62,6 +69,9 @@ const NAV_ITEMS: NavItem[] = [
     icon: Bot,
     inlineTab: 'channels',
   },
+  { id: 'devices', label: 'Devices & Keys', href: '/dashboard/devices', icon: Smartphone },
+  { id: 'billing', label: 'Billing & Credits', href: '/dashboard/billing', icon: CreditCard },
+  { id: 'privacy', label: 'Privacy & C2PA', href: '/dashboard/privacy', icon: ShieldCheck },
 ];
 
 export interface SidebarProps {
@@ -228,6 +238,7 @@ export function Sidebar({ active, handle, email, onSelectTab }: SidebarProps) {
         </nav>
 
         <div className="space-y-3 border-t border-hairline p-3">
+          <StudioModeToggle />
           <div className="flex items-center justify-between px-1">
             <span className="text-[11px] text-ink-muted">Theme</span>
             <ThemeToggle />

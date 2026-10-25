@@ -50,7 +50,7 @@ describe('Memory OS UI components & ThemeToggle', () => {
     expect(screen.getByText(/Connections: 1/i)).toBeInTheDocument();
   });
 
-  it('renders ConsolidateDialog with pinned immunity notice and apply callback', () => {
+  it('renders ConsolidateDialog with pinned immunity notice and apply callback', async () => {
     const onApply = jest.fn(() => Promise.resolve());
     render(
       <ConsolidateDialog
@@ -78,6 +78,7 @@ describe('Memory OS UI components & ThemeToggle', () => {
 
     expect(screen.getByText(/immune to merging and decay/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /apply selected/i }));
+    await screen.findByText(/immune to merging and decay/i);
     expect(onApply).toHaveBeenCalledWith({
       apply_clusters: true,
       merge_pairs: [],

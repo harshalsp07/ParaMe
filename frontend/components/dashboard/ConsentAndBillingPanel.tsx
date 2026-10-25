@@ -106,22 +106,27 @@ export function ConsentAndBillingPanel({ handle }: ConsentAndBillingPanelProps) 
               <CreditCard className="h-4 w-4 text-signal" aria-hidden="true" />
               <span>Plan &amp; GPU Billing</span>
             </CardTitle>
-            <Badge variant="secondary">Dodo Ready</Badge>
+            <Badge variant="secondary">Razorpay · Stripe</Badge>
           </div>
           <CardDescription>
-            Optional Pro subscription for dedicated GPU credits and higher daily song limits.
+            INR/UPI &amp; global card plans for relightable L4 builds, HD voice cloning, and GPU credit packs.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
-          <button
-            type="button"
-            disabled={checkoutBusy}
-            onClick={() => void handleUpgrade()}
-            className="caliper-btn-ghost"
-          >
-            {checkoutBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-            <span>Open Pro Checkout</span>
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <Link href="/dashboard/billing" className="caliper-btn-primary">
+              Plans &amp; Credits
+            </Link>
+            <button
+              type="button"
+              disabled={checkoutBusy}
+              onClick={() => void handleUpgrade()}
+              className="caliper-btn-ghost"
+            >
+              {checkoutBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+              <span>Quick Checkout</span>
+            </button>
+          </div>
           {billingNote && (
             <p className="text-xs text-ink-muted">{billingNote}</p>
           )}

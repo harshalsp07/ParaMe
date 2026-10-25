@@ -63,10 +63,20 @@ export interface AvatarActiveMetadata {
   iris_url: string | null;
   preview_url: string | null;
   version: number;
+  look_name?: string | null;
+  c2pa_sha256?: string | null;
+}
+
+export interface RoomBackdropMetadata {
+  id: string;
+  name: string;
+  format: 'sog' | 'spz';
+  splat_url: string;
 }
 
 export interface AvatarMetadataResponse {
   active: AvatarActiveMetadata | null;
+  active_room_backdrop?: RoomBackdropMetadata | null;
   fallback_glb_url: string | null;
   versions_count: number;
 }
@@ -1692,6 +1702,68 @@ export const api = {
           headers: authHeaders(token),
         }
       ),
+
+    modes: () =>
+      request<{
+        modes: Array<{
+          id: string;
+          label: string;
+          license: string;
+          enabled: boolean;
+          credits: number;
+          requires_bundle: boolean;
+          status?: string;
+        }>;
+      }>(`/api/avatars/modes`),
+
+    updateLook: (
+      avatarId: string,
+      payload: { look_name?: string; c2pa_sha256?: string },
+      token: string
+    ) =>
+      request<{ avatar_id: string; look_name: string | null; c2pa_sha256: string | null }>(
+        `/api/avatars/${encodeURIComponent(avatarId)}/look`,
+        {
+          method: 'PATCH',
+          headers: authHeaders(token),
+          body: JSON.stringify(payload),
+        }
+      ),
+
+    async uploadScene(
+      handle: string,
+      file: File,
+      token: string
+    ): Promise<{
+      data: { scene_key: string; splat_url: string | null; bytes: number; format: 'sog' | 'spz' } | null;
+      error: string | null;
+    }> {
+      try {
+        const form = new FormData();
+        form.append('handle', handle);
+        form.append('file', file, file.name);
+        const res = await fetch(`${API_BASE}/api/avatars/scenes/upload`, {
+          method: 'POST',
+          headers: authHeaders(token),
+          body: form,
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          return { data: null, error: text || `HTTP ${res.status}` };
+        }
+        return {
+          data: (await res.json()) as {
+            scene_key: string;
+            splat_url: string | null;
+            bytes: number;
+            format: 'sog' | 'spz';
+          },
+          error: null,
+        };
+      } catch (err) {
+        return { data: null, error: err instanceof Error ? err.message : 'Scene upload failed' };
+      }
+    },
   },
 
   voice: {
@@ -2157,16 +2229,295 @@ export const api = {
   },
 
   billing: {
-    startCheckout: (token: string, returnUrl?: string) =>
-      request<{ checkout_url?: string; url?: string; session_id?: string }>(
-        `/api/billing/checkout`,
+    plans: () =>
+      request<{
+        plans: Array<{
+          id: 'free' | 'creator_pro' | 'studio';
+          name: string;
+          tagline: string;
+          monthly_usd_cents: number;
+          annual_usd_cents: number;
+          monthly_inr_paise: number;
+          annual_inr_paise: number;
+          monthly_credits: number;
+          max_looks: number;
+          max_custom_rooms: number;
+          max_api_keys: number;
+          max_memory_items: number;
+          voice_fidelity: string;
+          priority_gpu_queue: boolean;
+          remove_watermark: boolean;
+          features: string[];
+        }>;
+        credit_packs: Array<{
+          id: string;
+          name: string;
+          credits: number;
+          usd_cents: number;
+          inr_paise: number;
+          badge: string | null;
+        }>;
+        credit_costs: Record<string, number>;
+        providers: Array<{
+          id: string;
+          label: string;
+          currency: string;
+          configured: boolean;
+        }>;
+      }>(`/api/billing/plans`),
+    summary: (token: string, ledgerLimit = 20) =>
+      request<{
+        plan_tier: 'free' | 'creator_pro' | 'studio';
+        entitlements: Record<string, unknown>;
+        credit_balance: number;
+        subscription: {
+          provider: string;
+          status: string;
+          billing_cycle: string;
+          currency: string;
+          amount_cents: number;
+          cancel_at_period_end: boolean;
+          current_period_end: string | null;
+        } | null;
+        invoices: Array<{
+          provider: string;
+          event_id: string;
+          event_type: string;
+          amount_cents: number;
+          currency: string;
+          status: string;
+          received_at: string | null;
+        }>;
+        ledger: Array<{
+          id: string;
+          entry_type: string;
+          delta_credits: number;
+          balance_after: number;
+          idempotency_key: string;
+          ref_job_id: string | null;
+          description: string;
+          created_at: string | null;
+        }>;
+        graceful_downgrade_guarantee: string;
+      }>(`/api/billing/summary?ledger_limit=${ledgerLimit}`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+    startCheckout: (
+      token: string,
+      returnUrlOrOptions?:
+        | string
+        | {
+            provider?: 'razorpay' | 'stripe' | 'sandbox' | 'dodo';
+            kind?: 'subscription' | 'credit_pack';
+            plan_id?: 'creator_pro' | 'studio';
+            pack_id?: string;
+            billing_cycle?: 'monthly' | 'annual';
+            return_url?: string;
+          }
+    ) => {
+      const body =
+        typeof returnUrlOrOptions === 'string'
+          ? { return_url: returnUrlOrOptions }
+          : returnUrlOrOptions ?? {};
+      return request<{
+        provider?: string;
+        checkout_url?: string;
+        url?: string;
+        session_id?: string;
+        amount?: number;
+        currency?: string;
+        mode?: string;
+      }>(`/api/billing/checkout`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(body),
+      });
+    },
+    cancel: (token: string, immediate = false) =>
+      request<{ status: string; data_deleted: boolean }>(`/api/billing/cancel`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify({ immediate }),
+      }),
+    downgradePreview: (token: string) =>
+      request<{
+        current_plan: string;
+        target_plan: string;
+        preserved_data: string[];
+        changes: string[];
+      }>(`/api/billing/downgrade-preview`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+  },
+
+  devices: {
+    list: (token: string) =>
+      request<{
+        devices: Array<{
+          device_id: string;
+          handle: string;
+          device_name: string;
+          created_at: number;
+          revoked: boolean;
+        }>;
+      }>(`/api/device`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+    revoke: (deviceId: string, token: string) =>
+      request<{ device_id: string; revoked: boolean }>(
+        `/api/device/${encodeURIComponent(deviceId)}`,
         {
-          method: 'POST',
+          method: 'DELETE',
           headers: authHeaders(token),
-          body: JSON.stringify(returnUrl ? { return_url: returnUrl } : {}),
         }
       ),
   },
+
+  privacy: {
+    receipts: (handle: string, token: string) =>
+      request<{
+        handle: string;
+        receipts: Array<{
+          id: string;
+          job_id: string | null;
+          asset_prefix: string;
+          deleted_count: number;
+          receipt_sha256: string;
+          verified_by: string;
+          deleted_at: string | null;
+        }>;
+      }>(`/api/privacy/receipts?handle=${encodeURIComponent(handle)}`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+    listApiKeys: (token: string) =>
+      request<{
+        api_keys: Array<{
+          id: string;
+          label: string;
+          key_prefix: string;
+          scopes: string[];
+          last_used_at: string | null;
+          created_at: string | null;
+        }>;
+      }>(`/api/privacy/api-keys`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+    createApiKey: (payload: { label: string; scopes: string[] }, token: string) =>
+      request<{
+        id: string;
+        label: string;
+        key_prefix: string;
+        scopes: string[];
+        api_key: string;
+        warning: string;
+      }>(`/api/privacy/api-keys`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(payload),
+      }),
+    revokeApiKey: (keyId: string, token: string) =>
+      request<{ id: string; revoked: boolean }>(
+        `/api/privacy/api-keys/${encodeURIComponent(keyId)}`,
+        {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }
+      ),
+    listRooms: (handle: string, token: string) =>
+      request<{
+        handle: string;
+        rooms: Array<{
+          id: string;
+          name: string;
+          format: 'sog' | 'spz';
+          asset_url: string;
+          size_bytes: number;
+          is_active: boolean;
+          created_at: string | null;
+        }>;
+      }>(`/api/privacy/rooms?handle=${encodeURIComponent(handle)}`, {
+        method: 'GET',
+        headers: authHeaders(token),
+      }),
+    createRoom: (
+      payload: {
+        handle: string;
+        name: string;
+        format: 'sog' | 'spz';
+        asset_url: string;
+        storage_key: string;
+        size_bytes: number;
+        set_active?: boolean;
+      },
+      token: string
+    ) =>
+      request<{
+        id: string;
+        name: string;
+        format: 'sog' | 'spz';
+        asset_url: string;
+        is_active: boolean;
+      }>(`/api/privacy/rooms`, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(payload),
+      }),
+    activateRoom: (roomId: string, handle: string, token: string) =>
+      request<{
+        id: string;
+        name: string;
+        format: 'sog' | 'spz';
+        asset_url: string;
+        is_active: boolean;
+      }>(
+        `/api/privacy/rooms/${encodeURIComponent(roomId)}/activate?handle=${encodeURIComponent(handle)}`,
+        {
+          method: 'POST',
+          headers: authHeaders(token),
+        }
+      ),
+    deleteRoom: (roomId: string, handle: string, token: string) =>
+      request<{ id: string; deleted: boolean }>(
+        `/api/privacy/rooms/${encodeURIComponent(roomId)}?handle=${encodeURIComponent(handle)}`,
+        {
+          method: 'DELETE',
+          headers: authHeaders(token),
+        }
+      ),
+    exportData: (handle: string, token: string) =>
+      request<Record<string, unknown>>(
+        `/api/privacy/export?handle=${encodeURIComponent(handle)}`,
+        {
+          method: 'GET',
+          headers: authHeaders(token),
+        }
+      ),
+    deleteAccount: (handle: string, confirmPhrase: string, token: string) =>
+      request<{ deleted: boolean; handle: string; receipt_sha256: string; deleted_at: string }>(
+        `/api/privacy/account`,
+        {
+          method: 'DELETE',
+          headers: authHeaders(token),
+          body: JSON.stringify({ handle, confirm_phrase: confirmPhrase }),
+        }
+      ),
+  },
+
+  visemes: (payload: { text: string; fps?: number; duration_s?: number; mood?: string }) =>
+    request<{
+      fps: number;
+      duration_s: number;
+      source: string;
+      frames: Array<{ t_ms: number; shapes: Record<string, number> }>;
+    }>(`/api/tts/visemes`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   analytics: {
     insights: (handle: string, token: string, days = 30) =>
