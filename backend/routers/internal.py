@@ -21,9 +21,10 @@ from services import budget
 from services.redis_cache import shared_redis
 from services.ttl_cache import bind_cache_key, public_cache
 from services.auth import ClerkUser, require_clerk_user
-from services.brain import TwinBrain, UnansweredFlagEvent
-from services.memory_os import recall_memories, resolve_persona_tenant_id
+from services.brain import FAST_VOICE_EMBED_DEADLINE_S, TwinBrain, UnansweredFlagEvent
+from services.memory_os import load_identity_context_block, recall_memories, resolve_persona_tenant_id
 from services.rag import is_trivial_utterance
+from services.turn_ledger import load_session_state, sanitize_untrusted_summary
 
 logger = logging.getLogger(__name__)
 
@@ -179,13 +180,17 @@ async def internal_brain_stream(
         raise HTTPException(status_code=403, detail="PERSONA_FROZEN")
 
     session_id = req.session_id or str(uuid.uuid4())
+    takeover_lease = await shared_redis.get_json(f"takeover_lease:{session_id}")
+    if isinstance(takeover_lease, dict) and takeover_lease.get("owner") == "human":
+        raise HTTPException(status_code=409, detail="HUMAN_TAKEOVER_ACTIVE")
 
     async def _ndjson_generator():
         brain_stream: Any = None
         try:
-            # Open a short-lived session for RAG only so FastAPI closing Depends(get_db)
-            # before streaming never breaks iteration and no connection is held across
-            # slow LLM awaits.
+            # Open a short-lived session for RAG, identity block, and server-owned
+            # TurnLedger summary so FastAPI closing Depends(get_db) never stalls streams.
+            identity_block_text = ""
+            resolved_summary = sanitize_untrusted_summary(req.rolling_summary)
             async with session_factory() as rag_db:
                 try:
                     memories, rag_ms = await brain.retrieve_memories(
@@ -193,7 +198,30 @@ async def internal_brain_stream(
                         str(persona.id),
                         req.message,
                         limit=4,
+                        visitor_id=req.visitor_id,
+                        embed_timeout_s=FAST_VOICE_EMBED_DEADLINE_S,
                     )
+                    try:
+                        id_block = await load_identity_context_block(
+                            rag_db,
+                            str(persona.id),
+                            include_owner_only=False,
+                        )
+                        identity_block_text = str(id_block.get("text") or "")
+                    except Exception:
+                        logger.debug("Non-fatal identity block load skipped in internal stream", exc_info=True)
+                    if req.visitor_id:
+                        try:
+                            sess_state = await load_session_state(
+                                rag_db,
+                                str(persona.id),
+                                req.visitor_id,
+                                session_id,
+                            )
+                            if sess_state and sess_state.get("rolling_summary"):
+                                resolved_summary = str(sess_state["rolling_summary"])
+                        except Exception:
+                            logger.debug("Non-fatal internal TurnLedger load skipped", exc_info=True)
                 except Exception:
                     await rag_db.rollback()
                     raise
@@ -211,7 +239,9 @@ async def internal_brain_stream(
                 tool_results=req.tool_results or None,
                 length_mode=req.length_mode,
                 privacy_tier=req.privacy_tier,
-                rolling_summary=req.rolling_summary,
+                rolling_summary=resolved_summary or None,
+                identity_block_text=identity_block_text or None,
+                visitor_id=req.visitor_id,
             )
             # Disconnect cancellation during a slow brain_stream.__anext__() relies
             # on ASGI cancellation; we also check explicitly at each yield boundary.

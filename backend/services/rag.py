@@ -590,6 +590,7 @@ async def search_memories(
     memory_types: Sequence[str] | None = None,
     include_expired: bool = False,
     explain: bool = False,
+    embed_timeout_s: float | None = None,
 ) -> list[MemoryHit]:
     """Run hybrid pgvector top-20 + Postgres FTS top-20 retrieval fused with RRF.
 
@@ -607,7 +608,11 @@ async def search_memories(
     rerank_active = os.environ.get("RERANK_PROVIDER", "none").strip().lower() not in ("", "none")
     cte_fetch_limit = max(limit * 3, 12) if rerank_active or explain else limit
     persona_id_param = _coerce_id_param(persona_id)
-    embed_timeout = embeddings.DEFAULT_QUERY_EMBED_TIMEOUT_S
+    embed_timeout = (
+        float(embed_timeout_s)
+        if embed_timeout_s is not None and embed_timeout_s > 0
+        else embeddings.DEFAULT_QUERY_EMBED_TIMEOUT_S
+    )
 
     try:
         query_vector = await embeddings.embed_text(

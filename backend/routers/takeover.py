@@ -17,6 +17,44 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.session import get_db
 from routers.livekit_token import _resolve_livekit_config
 from services.auth import ClerkUser, require_clerk_user
+from services.redis_cache import shared_redis
+
+TAKEOVER_LEASE_TTL_S = 1800
+
+
+async def acquire_takeover_lease(session_id: str, owner_sub: str) -> bool:
+    """Atomically acquire human ownership lease in Redis so in-flight AI yields immediately."""
+    lock_key = f"takeover_lease_lock:{session_id}"
+    lease_key = f"takeover_lease:{session_id}"
+    existing = await shared_redis.get_json(lease_key)
+    if isinstance(existing, dict) and existing.get("owner") == "human":
+        if existing.get("by") == owner_sub:
+            await shared_redis.set_json(
+                lease_key,
+                {"owner": "human", "by": owner_sub},
+                ttl_s=TAKEOVER_LEASE_TTL_S,
+            )
+            return True
+        return False
+    acquired = await shared_redis.acquire_lock(lock_key, ttl_s=10)
+    if not acquired:
+        return False
+    try:
+        current = await shared_redis.get_json(lease_key)
+        if isinstance(current, dict) and current.get("owner") == "human" and current.get("by") != owner_sub:
+            return False
+        await shared_redis.set_json(
+            lease_key,
+            {"owner": "human", "by": owner_sub},
+            ttl_s=TAKEOVER_LEASE_TTL_S,
+        )
+        return True
+    finally:
+        await shared_redis.delete(lock_key)
+
+
+async def release_takeover_lease(session_id: str) -> None:
+    await shared_redis.delete(f"takeover_lease:{session_id}")
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +282,7 @@ async def mint_owner_takeover_token(
     """Mint an owner LiveKit JWT without spawning AI, and pause AI autopilot."""
     session = await _load_owned_session(db, session_id, user)
     api_key, api_secret, livekit_url, mode, _agent_name = _resolve_livekit_config()
+    await acquire_takeover_lease(session_id, user.sub)
 
     await db.execute(
         text(
@@ -302,6 +341,7 @@ async def send_takeover_message(
     clean_text = payload.text.strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="text must be non-empty")
+    await acquire_takeover_lease(session_id, user.sub)
 
     await db.execute(
         text(
@@ -372,6 +412,7 @@ async def release_takeover(
         {"session_id": session_id},
     )
     await db.commit()
+    await release_takeover_lease(session_id)
     return {
         "status": "released",
         "session_id": session_id,

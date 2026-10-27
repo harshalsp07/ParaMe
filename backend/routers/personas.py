@@ -143,6 +143,78 @@ async def get_persona(
     return payload
 
 
+@router.get("/{handle}/starters")
+async def get_persona_starters(
+    handle: str,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Return up to 4 persona-seeded starter prompts from public MemScenes and bio."""
+    clean_handle = handle.lower().strip()
+    bind_id = bind_cache_key(db)
+    cache_key = ("persona_starters", bind_id, clean_handle) if bind_id is not None else None
+    if cache_key is not None:
+        hit, cached = public_cache.get(cache_key)
+        if hit:
+            response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+            return cached
+
+    res = await db.execute(
+        text(
+            """
+            SELECT id, display_name, bio
+            FROM personas
+            WHERE handle = :handle AND is_public = true
+            LIMIT 1
+            """
+        ),
+        {"handle": clean_handle},
+    )
+    persona = res.fetchone()
+    if not persona:
+        raise HTTPException(status_code=404, detail="Persona not found")
+
+    starters: list[str] = []
+    try:
+        scenes_res = await db.execute(
+            text(
+                """
+                SELECT title
+                FROM memory_scenes
+                WHERE persona_id = :pid AND member_count > 0
+                ORDER BY member_count DESC, updated_at DESC
+                LIMIT 3
+                """
+            ),
+            {"pid": persona.id},
+        )
+        for row in scenes_res.fetchall():
+            title = str(getattr(row, "title", "") or "").strip()
+            if title:
+                starters.append(f"Tell me about {title}")
+    except Exception:
+        pass
+
+    name = str(persona.display_name or clean_handle.capitalize())
+    fallbacks = [
+        f"What are you building right now, {name}?",
+        "What's a strong opinion you hold that most people miss?",
+        "Share a favorite recent story or lesson learned",
+        "How do you usually decide what to focus on next?",
+    ]
+    for fb in fallbacks:
+        if len(starters) >= 4:
+            break
+        if fb not in starters:
+            starters.append(fb)
+
+    payload = {"handle": clean_handle, "starters": starters[:4]}
+    if cache_key is not None:
+        public_cache.set(cache_key, payload, ttl_s=60.0)
+    response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+    return payload
+
+
 @router.get("")
 async def list_personas(
     handle: str = Query(None),

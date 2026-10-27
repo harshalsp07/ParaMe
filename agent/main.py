@@ -292,6 +292,27 @@ def build_stt(persona: dict[str, Any] | None, display_name: str) -> Any:
     return stt_obj
 
 
+def build_opening_greeting(persona: dict[str, Any] | None, display_name: str) -> str:
+    """Build a natural, persona-aware opening greeting that always discloses AI twin status."""
+    data = persona if isinstance(persona, dict) else {}
+    voice_cfg = data.get("voice_config") if isinstance(data.get("voice_config"), dict) else {}
+    custom = str(voice_cfg.get("greeting") or "").strip()
+    if custom:
+        if "ai" not in custom.lower() and "twin" not in custom.lower():
+            return f"{custom} I'm {display_name}'s AI twin."
+        return custom
+    bio = " ".join(str(data.get("bio") or "").split()).strip()
+    if bio and len(bio) <= 110:
+        return (
+            f"Hey — I'm {display_name}'s AI twin. "
+            "Ask me anything, or pick up where we left off."
+        )
+    return (
+        f"Hey, I'm {display_name}'s AI twin — good to meet you. "
+        "What's on your mind?"
+    )
+
+
 def _set_provider_tag(stt_obj: Any, provider: str) -> None:
     try:
         stt_obj._parame_provider = provider
@@ -788,10 +809,7 @@ async def entrypoint(ctx: JobContext) -> None:
             }
         )
         epoch_tracker.start_turn()
-        greeting = (
-            f"Hey there! Just so you know, I'm {display_name}'s AI digital twin. "
-            "What would you like to talk about?"
-        )
+        greeting = build_opening_greeting(persona, display_name)
         epoch_tracker.record_spoken(epoch_tracker.active_epoch, greeting)
         await session.say(
             greeting,
