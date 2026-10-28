@@ -364,6 +364,7 @@ private fun ParaMeCaptureApp(
                     liveMetrics = liveMetrics,
                     hasAudioPerm = hasAudioPerm,
                     hasCameraPerm = hasCameraPerm,
+                    syncClient = syncClient,
                     onLiveFace = onNewFaceFrame,
                     onEnsureCameraHost = { activeTab = CaptureTab.CAPTURE },
                 )
@@ -496,6 +497,7 @@ private fun RealCaptureScreen(
     var lockExposure by remember { mutableStateOf(false) }
     var afLocked by remember { mutableStateOf(false) }
     var softboxOn by remember { mutableStateOf(true) }
+    var proMode by remember { mutableStateOf(false) }
     var autoSweep by remember { mutableStateOf(false) }
     var building by remember { mutableStateOf(false) }
     var buildPct by remember { mutableIntStateOf(0) }
@@ -891,6 +893,7 @@ private fun RealCaptureScreen(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ChipAction(if (proMode) "Pro" else "Simple") { proMode = !proMode }
                     ChipAction(if (captureMode == "orbit") "Orbit 360°" else "Selfie Masked") {
                         capturedBins.clear()
                         autoSweep = false
@@ -900,7 +903,7 @@ private fun RealCaptureScreen(
                             captureMode = "orbit"; useFront = false
                         }
                     }
-                    ChipAction(if (ceramic) "Ceramic" else "Obsidian", onToggleTheme)
+                    if (proMode) ChipAction(if (ceramic) "Ceramic" else "Obsidian", onToggleTheme)
                 }
             }
 
@@ -961,30 +964,32 @@ private fun RealCaptureScreen(
                     Spacer(Modifier.height(2.dp))
                     Text("${expressionCaptures.size}/${EXPRESSION_MICRO_SCRIPT.size} expression poses ready", color = colors.live, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 }
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CaliperTelemetryPill(
-                        label = "SHP",
-                        value = "${qaSharpness.toInt()}",
-                        accent = if (qaSharpness >= 40f) colors.live else colors.warn,
-                    )
-                    CaliperTelemetryPill(
-                        label = "SYM",
-                        value = "%.2f".format(qaSymmetry),
-                        accent = if (qaSymmetry in 0.72f..1.38f) colors.live else colors.warn,
-                    )
-                    CaliperTelemetryPill(
-                        label = "EXP",
-                        value = "${lastExposure.toInt()}",
-                    )
-                    CaliperTelemetryPill(
-                        label = if (captureMode == "orbit") "FRM" else "BIN",
-                        value = if (captureMode == "orbit") "${capturedBins.size}/36" else "${capturedBins.size}/$TOTAL_HALO_BINS",
-                        accent = if (capturedBins.size >= 3) colors.live else colors.inkPrimary,
-                    )
+                if (proMode) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CaliperTelemetryPill(
+                            label = "SHP",
+                            value = "${qaSharpness.toInt()}",
+                            accent = if (qaSharpness >= 40f) colors.live else colors.warn,
+                        )
+                        CaliperTelemetryPill(
+                            label = "SYM",
+                            value = "%.2f".format(qaSymmetry),
+                            accent = if (qaSymmetry in 0.72f..1.38f) colors.live else colors.warn,
+                        )
+                        CaliperTelemetryPill(
+                            label = "EXP",
+                            value = "${lastExposure.toInt()}",
+                        )
+                        CaliperTelemetryPill(
+                            label = if (captureMode == "orbit") "FRM" else "BIN",
+                            value = if (captureMode == "orbit") "${capturedBins.size}/36" else "${capturedBins.size}/$TOTAL_HALO_BINS",
+                            accent = if (capturedBins.size >= 3) colors.live else colors.inkPrimary,
+                        )
+                    }
                 }
                 buildError?.let {
                     Spacer(Modifier.height(4.dp))
@@ -2292,6 +2297,15 @@ private fun RealExportTrustScreen(
             CaliperExportCard("C2PA", colors.live, "Provenance proof (.c2pa.json)", "Keystore ES256 + SHA-256 parame.liveness.v1", formatBytes(scan.c2paFile.length())) {
                 shareFile(context, scan.c2paFile, "application/json")
             }
+            CaliperExportCard("PACK", colors.signal, "1-Tap Creator Pack (.zip)", "PLY + SPLAT + GLB + Postcard + C2PA + Reel + Stickers", "ZIP") {
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching { ScanMediaExporter.exportCreatorPackZip(scan) }
+                    }
+                    res.onSuccess { pack -> shareFile(context, pack, "application/zip") }
+                        .onFailure { err -> syncStatus = err.message ?: "Creator Pack export failed" }
+                }
+            }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = proofResult?.summary ?: "Tap Verify to check signature & asset hash",
@@ -2323,6 +2337,75 @@ private fun RealExportTrustScreen(
 
         ToggleRow("Sign proof (ES256)", "Android Keystore StrongBox/TEE signature + SHA-256 nonce", signC2pa, onToggleC2pa)
         ToggleRow("Keep raw frames offline", "Marks no-third-party-training policy flag", keepRawOffline, onToggleOfflineRaw)
+
+        // Pocket 3D Director Mode storyboard generator & share
+        var selectedRig by remember { mutableStateOf(app.parame.capture.studio.DirectorRig.ORBIT) }
+        var selectedBackdropIdx by remember { mutableIntStateOf(0) }
+        if (scan != null) {
+            HorizontalDivider(color = colors.hairline)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Pocket 3D Director Mode", color = colors.inkPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Text("Choose a virtual camera rig + starter scene backdrop to export a 30-frame storyboard.", color = colors.inkSecondary, fontSize = 11.5.sp)
+                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    app.parame.capture.studio.DirectorRig.entries.forEach { rig ->
+                        val active = rig == selectedRig
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) colors.signal else colors.chassis)
+                                .border(1.dp, if (active) colors.signal else colors.hairline, RoundedCornerShape(8.dp))
+                                .clickable { selectedRig = rig }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        ) {
+                            Text(rig.label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (active) colors.signalInk else colors.inkSecondary)
+                        }
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    app.parame.capture.studio.DirectorRigEngine.STARTER_BACKDROPS.forEachIndexed { idx, (name, _) ->
+                        val active = idx == selectedBackdropIdx
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) colors.raised else colors.chassis)
+                                .border(1.dp, if (active) colors.oxide else colors.hairline, RoundedCornerShape(8.dp))
+                                .clickable { selectedBackdropIdx = idx }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(name, fontSize = 10.5.sp, color = if (active) colors.inkPrimary else colors.inkSecondary)
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        val poses = app.parame.capture.studio.DirectorRigEngine.generateStoryboard(selectedRig, frameCount = 30)
+                        val arr = org.json.JSONArray()
+                        poses.forEach { p ->
+                            arr.put(
+                                JSONObject()
+                                    .put("t", p.tNorm)
+                                    .put("yaw_deg", p.yawDeg)
+                                    .put("pitch_deg", p.pitchDeg)
+                                    .put("dist_m", p.distanceMeters)
+                                    .put("fov_deg", p.fovDeg)
+                                    .put("bokeh", p.bokehBlur)
+                            )
+                        }
+                        val payload = JSONObject()
+                            .put("scan_id", scan.scanId)
+                            .put("rig", selectedRig.name)
+                            .put("backdrop", app.parame.capture.studio.DirectorRigEngine.STARTER_BACKDROPS[selectedBackdropIdx].first)
+                            .put("keyframes", arr)
+                            .toString(2)
+                        val outFile = File(scan.dir, "director_storyboard.json").apply { writeText(payload) }
+                        shareFile(context, outFile, "application/json")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Export Director Storyboard (${selectedRig.label} · 30f)", fontSize = 12.sp)
+                }
+            }
+        }
 
         HorizontalDivider(color = colors.hairline)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

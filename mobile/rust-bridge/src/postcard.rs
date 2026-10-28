@@ -79,6 +79,13 @@ pub fn build_html_postcard(input: PostcardInput<'_>) -> (String, PostcardStats) 
     } else {
         "Local offline card"
     };
+    let manifest_json = format!(
+        r#"{{"schema":"parame.postcard.v1","c2pa_verified":{},"format":"{}","splat_bytes":{},"has_audio":{}}}"#,
+        input.c2pa_verified,
+        fmt.replace('\\', "\\\\").replace('"', "\\\"").replace("</", "<\\/"),
+        input.splat_bytes.len(),
+        input.opus_audio_bytes.is_some()
+    );
 
     let html = format!(
         r#"<!doctype html>
@@ -111,6 +118,7 @@ pub fn build_html_postcard(input: PostcardInput<'_>) -> (String, PostcardStats) 
     <div class="row">{audio_html}<span class="trust">{badge}</span><span class="hint" id="stat">Loading 3D splat…</span></div>
   </div>
 </div>
+<script id="c2pa-manifest" type="application/json">{manifest_json}</script>
 <script id="splat-data" type="application/octet-stream">{splat_b64}</script>
 <script>
 (()=>{{
@@ -160,14 +168,37 @@ pub fn build_html_postcard(input: PostcardInput<'_>) -> (String, PostcardStats) 
     if(e.beta!=null)ty=Math.max(-0.4,Math.min(0.4,(e.beta-45)/60));
   }});
   const btn=document.getElementById('play'),au=document.getElementById('voice');
-  if(btn&&au)btn.onclick=()=>au.play().catch(()=>{{}});
+  let analyser=null,freqBuf=null,speechPulse=0,ripple=0;
+  c.addEventListener('dblclick',()=>{{ripple=1;}});
+  if(btn&&au){{
+    btn.onclick=()=>{{
+      try{{
+        if(!analyser&&(window.AudioContext||window.webkitAudioContext)){{
+          const AC=window.AudioContext||window.webkitAudioContext;
+          const ac=new AC();
+          const src=ac.createMediaElementSource(au);
+          analyser=ac.createAnalyser();analyser.fftSize=64;
+          freqBuf=new Uint8Array(analyser.frequencyBinCount);
+          src.connect(analyser);analyser.connect(ac.destination);
+        }}
+      }}catch(_){{}}
+      au.play().catch(()=>{{}});
+    }};
+  }}
   function draw(){{
     const dpr=Math.min(devicePixelRatio||1,2),w=c.clientWidth,h=c.clientHeight;
     if(c.width!==Math.round(w*dpr)||c.height!==Math.round(h*dpr)){{c.width=Math.round(w*dpr);c.height=Math.round(h*dpr);}}
     ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+    if(analyser&&freqBuf&&au&&!au.paused){{
+      analyser.getByteFrequencyData(freqBuf);
+      let s=0;for(let k=0;k<freqBuf.length;k++)s+=freqBuf[k];
+      speechPulse=speechPulse*0.65+(s/(freqBuf.length*255))*0.35;
+    }}else{{speechPulse*=0.90;}}
+    ripple*=0.92;
     if(!drag)tx+=0.003;
     yaw+=(tx-yaw)*0.08;pitch+=(ty-pitch)*0.08;
-    const cx=w*0.5,cy=h*0.44,sc=Math.min(w,h)*0.38*zoom/maxR;
+    const pulseScale=1+speechPulse*0.14+ripple*0.08;
+    const cx=w*0.5,cy=h*0.44-speechPulse*10,sc=Math.min(w,h)*0.38*zoom*pulseScale/maxR;
     const cyw=Math.cos(yaw),syw=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
     const g=ctx.createRadialGradient(cx,cy,20,cx,cy,Math.min(w,h)*0.55);
     g.addColorStop(0,'rgba(200,162,122,0.22)');g.addColorStop(1,'rgba(11,11,10,0)');

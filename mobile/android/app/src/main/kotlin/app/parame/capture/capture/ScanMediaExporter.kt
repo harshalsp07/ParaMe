@@ -248,4 +248,72 @@ object ScanMediaExporter {
         bmp.recycle()
         return outFile
     }
+
+    /** Pure helper returning canonical Creator Pack archive filenames (JVM unit-testable). */
+    fun creatorPackEntryNames(availableFiles: List<String>): List<String> =
+        availableFiles.filter { name ->
+            name.endsWith(".ply") ||
+                name.endsWith(".splat") ||
+                name.endsWith(".sog") ||
+                name.endsWith(".spz") ||
+                name.endsWith(".glb") ||
+                name.endsWith(".html") ||
+                name.endsWith(".c2pa.json") ||
+                name.endsWith(".mp4") ||
+                name.endsWith(".png") ||
+                name == "stickers_pack.zip" ||
+                name == "director_storyboard.json"
+        }.distinct().sorted()
+
+    /** Bundles all generated assets for [scan] into a single shareable `creator_pack.zip`. */
+    fun exportCreatorPackZip(scan: SavedScanSummary): File {
+        val candidates = listOf(
+            scan.plyFile,
+            scan.splatFile,
+            scan.glbFile,
+            scan.postcardFile,
+            scan.c2paFile,
+            File(scan.dir, "scorecard.png"),
+            File(scan.dir, "director_storyboard.json"),
+            File(scan.dir, "stickers/stickers_pack.zip"),
+            File(scan.dir, "reel_natural.mp4"),
+            File(scan.dir, "reel_hologram.mp4"),
+            File(scan.dir, "reel_marble.mp4"),
+            File(scan.dir, "reel_gold.mp4"),
+        ).filter { it.isFile && it.length() > 0L }
+
+        val zipFile = File(scan.dir, "parame_creator_pack_${scan.scanId.take(8)}.zip")
+        val seen = mutableSetOf<String>()
+        val manifestLines = mutableListOf<String>()
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile))).use { zos ->
+            candidates.forEach { file ->
+                val entryName = file.name
+                if (seen.add(entryName)) {
+                    zos.putNextEntry(ZipEntry(entryName))
+                    file.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                    manifestLines.add("""  "$entryName": ${file.length()}""")
+                }
+            }
+            val manifest = buildString {
+                append("{\n")
+                append("""  "schema": "parame.creator_pack.v1",""")
+                append("\n")
+                val safeScanId = scan.scanId.replace("\\", "").replace("\"", "")
+                val safeGrade = scan.grade.replace("\\", "").replace("\"", "")
+                append("""  "scan_id": "$safeScanId",""")
+                append("\n")
+                append("""  "grade": "$safeGrade",""")
+                append("\n")
+                append("""  "files": {""")
+                append("\n")
+                append(manifestLines.joinToString(",\n"))
+                append("\n  }\n}\n")
+            }
+            zos.putNextEntry(ZipEntry("creator_pack_manifest.json"))
+            zos.write(manifest.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        return zipFile
+    }
 }

@@ -212,6 +212,8 @@ fn offline_html_postcard_escapes_title_and_stays_within_4mb_budget() {
     });
     assert!(html.contains("Harshal &lt;Twin&gt;"));
     assert!(html.contains("Verified live capture"));
+    assert!(html.contains("c2pa-manifest"));
+    assert!(html.contains("createAnalyser"));
     assert!(html.contains("data:audio/ogg;base64,"));
     assert!(html.contains("getFloat32") && html.contains("atob") && html.contains("pointerdown"));
     assert!(html.contains("wheel"));
