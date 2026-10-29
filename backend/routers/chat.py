@@ -14,17 +14,26 @@ from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import AsyncSessionLocal, get_db
+from routers.songs import (
+    VISITOR_COOKIE_MAX_AGE_S,
+    VISITOR_COOKIE_NAME,
+    _is_production,
+    issue_visitor_cookie,
+    verify_visitor_cookie,
+)
 from services.auth import require_clerk_user, require_persona_owner
 from services.brain import (
     DoneEvent,
+    FAST_WEB_EMBED_DEADLINE_S,
     MemoryEvent,
+    MetaEvent,
     MoodEvent,
     SentenceEvent,
     TokenEvent,
@@ -33,11 +42,18 @@ from services.brain import (
     UnansweredFlagEvent,
 )
 from services.memory_extractor import enqueue_memory_extraction
-from services.memory_os import resolve_persona_tenant_id
+from services.memory_os import load_identity_context_block, resolve_persona_tenant_id
 from services.rag import is_trivial_utterance
 from services.redis_cache import shared_redis
 from services.tts import TTSRouter, Tier, VoiceModelSnapshot
 from services.ttl_cache import bind_cache_key, public_cache
+from services.turn_ledger import (
+    delete_visitor_sessions,
+    load_session_messages,
+    load_session_state,
+    schedule_compaction_task,
+    upsert_session_turn_count,
+)
 from services.turnstile import verify_turnstile_token
 
 logger = logging.getLogger(__name__)
@@ -99,6 +115,36 @@ class ChatResponse(BaseModel):
     memories: list[dict[str, Any]] = Field(default_factory=list)
     mood: str = "neutral"
     session_id: str
+
+
+class MessageFeedbackRequest(BaseModel):
+    persona_handle: str
+    session_id: str | None = None
+    verdict: str = Field(..., pattern="^(like_me|ai_slop)$")
+    message_excerpt: str = Field(default="", max_length=600)
+    note: str | None = Field(default=None, max_length=500)
+
+
+def _resolve_visitor_cookie(request: Request) -> tuple[str, str | None]:
+    cookies = getattr(request, "cookies", None) or {}
+    existing = verify_visitor_cookie(cookies.get(VISITOR_COOKIE_NAME))
+    if existing:
+        return existing, None
+    return issue_visitor_cookie()
+
+
+def _set_visitor_cookie(response: Any, signed_cookie: str | None) -> None:
+    if not signed_cookie or not hasattr(response, "set_cookie"):
+        return
+    response.set_cookie(
+        key=VISITOR_COOKIE_NAME,
+        value=signed_cookie,
+        max_age=VISITOR_COOKIE_MAX_AGE_S,
+        httponly=True,
+        secure=_is_production(),
+        samesite="lax",
+        path="/",
+    )
 
 
 _default_tts_router = TTSRouter()
@@ -281,7 +327,11 @@ async def chat_stream(
     if await shared_redis.is_kill_switch_active(str(persona.id)):
         raise HTTPException(status_code=403, detail="PERSONA_FROZEN")
     is_owner_chat = await _is_owner_request(request, db, req.persona_handle)
+    visitor_id, new_visitor_cookie = _resolve_visitor_cookie(request)
     session_id = req.session_id or str(uuid.uuid4())
+    takeover_lease = await shared_redis.get_json(f"takeover_lease:{session_id}")
+    if isinstance(takeover_lease, dict) and takeover_lease.get("owner") == "human":
+        raise HTTPException(status_code=409, detail="HUMAN_TAKEOVER_ACTIVE")
 
     await _log_conversation_message(
         db,
@@ -359,9 +409,12 @@ async def chat_stream(
             return emitted_payloads
 
         try:
-            # Open a short-lived session for RAG only so FastAPI closing Depends(get_db)
-            # before streaming never breaks iteration and no connection is held across
-            # slow LLM or TTS awaits.
+            # Open a short-lived session for RAG, identity block, and server-owned
+            # TurnLedger session state so no DB connection is held across slow LLM/TTS.
+            identity_block_text = ""
+            server_summary = ""
+            session_turn_count = 0
+            summarized_up_to = 0
             async with session_factory() as rag_db:
                 try:
                     memories, rag_ms = await brain.retrieve_memories(
@@ -369,7 +422,32 @@ async def chat_stream(
                         str(persona.id),
                         req.message,
                         limit=4,
+                        include_owner_only=is_owner_chat,
+                        visitor_id=visitor_id,
+                        embed_timeout_s=FAST_WEB_EMBED_DEADLINE_S,
                     )
+                    try:
+                        id_block = await load_identity_context_block(
+                            rag_db,
+                            str(persona.id),
+                            include_owner_only=is_owner_chat,
+                        )
+                        identity_block_text = str(id_block.get("text") or "")
+                    except Exception:
+                        logger.debug("Non-fatal identity block load skipped", exc_info=True)
+                    try:
+                        sess_state = await load_session_state(
+                            rag_db,
+                            str(persona.id),
+                            visitor_id,
+                            session_id,
+                        )
+                        if sess_state:
+                            server_summary = str(sess_state.get("rolling_summary") or "")
+                            session_turn_count = int(sess_state.get("turn_count") or 0)
+                            summarized_up_to = int(sess_state.get("summarized_up_to_turn") or 0)
+                    except Exception:
+                        logger.debug("Non-fatal TurnLedger session load skipped", exc_info=True)
                 except Exception:
                     await rag_db.rollback()
                     raise
@@ -383,6 +461,10 @@ async def chat_stream(
                 session_id,
                 memories=memories,
                 rag_ms=rag_ms,
+                rolling_summary=server_summary or None,
+                include_owner_only=is_owner_chat,
+                identity_block_text=identity_block_text or None,
+                visitor_id=visitor_id,
             )
             # Disconnect cancellation during a slow brain_stream.__anext__() relies
             # on ASGI cancellation; we also check explicitly at each yield boundary
@@ -391,7 +473,17 @@ async def chat_stream(
                 if await request.is_disconnected():
                     break
 
-                if isinstance(event, MoodEvent):
+                if isinstance(event, MetaEvent):
+                    yield _format_sse(
+                        "meta",
+                        {
+                            "trace_id": event.trace_id,
+                            "resolved_mode": event.resolved_mode,
+                            "rag_ms": event.rag_ms,
+                            "provider": event.provider,
+                        },
+                    )
+                elif isinstance(event, MoodEvent):
                     yield _format_sse(
                         "mood",
                         {"mood": event.mood, "intensity": event.intensity},
@@ -462,6 +554,27 @@ async def chat_stream(
                                     sender_type="persona",
                                     message_text=final_reply,
                                 )
+                                updated_state = await upsert_session_turn_count(
+                                    log_db,
+                                    persona_id=str(persona.id),
+                                    visitor_id=visitor_id,
+                                    session_id=session_id,
+                                    delta_turns=1,
+                                )
+                                full_history = list(req.history) + [
+                                    {"role": "user", "content": req.message},
+                                    {"role": "assistant", "content": final_reply},
+                                ]
+                                schedule_compaction_task(
+                                    session_factory=session_factory,
+                                    persona_id=str(persona.id),
+                                    visitor_id=visitor_id,
+                                    session_id=session_id,
+                                    history=full_history,
+                                    turn_count=int(updated_state.get("turn_count") or (session_turn_count + 1)),
+                                    summarized_up_to_turn=int(updated_state.get("summarized_up_to_turn") or summarized_up_to),
+                                    existing_summary=str(updated_state.get("rolling_summary") or server_summary),
+                                )
                             except Exception:
                                 await log_db.rollback()
                                 logger.warning(
@@ -484,7 +597,7 @@ async def chat_stream(
             if brain_stream is not None:
                 await _maybe_aclose(brain_stream)
 
-    return StreamingResponse(
+    response = StreamingResponse(
         _sse_generator(),
         media_type="text/event-stream",
         headers={
@@ -492,6 +605,110 @@ async def chat_stream(
             "X-Accel-Buffering": "no",
         },
     )
+    _set_visitor_cookie(response, new_visitor_cookie)
+    return response
+
+
+@router.get("/session")
+async def get_visitor_session(
+    request: Request,
+    persona_handle: str = Query(..., min_length=1),
+    session_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Hydrate the signed anonymous visitor's latest thread across browser reloads."""
+    persona = await _fetch_public_persona(db, persona_handle)
+    visitor_id, new_cookie = _resolve_visitor_cookie(request)
+    state: dict[str, Any] | None = None
+    messages: list[dict[str, Any]] = []
+    try:
+        state = await load_session_state(db, str(persona.id), visitor_id, session_id)
+        if state and state.get("session_id"):
+            messages = await load_session_messages(
+                db,
+                str(persona.id),
+                str(state["session_id"]),
+                limit=40,
+            )
+    except Exception:
+        logger.debug("TurnLedger session hydrate skipped", exc_info=True)
+    resp = JSONResponse(
+        {
+            "session_id": state["session_id"] if state else None,
+            "turn_count": int(state.get("turn_count") or 0) if state else 0,
+            "has_summary": bool(state and state.get("rolling_summary")),
+            "messages": messages,
+        }
+    )
+    _set_visitor_cookie(resp, new_cookie)
+    return resp
+
+
+@router.delete("/session")
+async def delete_visitor_session(
+    request: Request,
+    persona_handle: str = Query(..., min_length=1),
+    session_id: str | None = Query(default=None),
+    forget: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reset the active thread or forget all visitor-scoped session data."""
+    persona = await _fetch_public_persona(db, persona_handle)
+    cookies = getattr(request, "cookies", None) or {}
+    visitor_id = verify_visitor_cookie(cookies.get(VISITOR_COOKIE_NAME))
+    if not visitor_id:
+        return {"status": "ok", "deleted_sessions": 0, "deleted_memories": 0}
+    try:
+        result = await delete_visitor_sessions(
+            db,
+            persona_id=str(persona.id),
+            visitor_id=visitor_id,
+            session_id=session_id,
+            forget_all=forget,
+        )
+    except Exception:
+        await db.rollback()
+        result = {"deleted_sessions": 0, "deleted_memories": 0}
+    return {"status": "ok", **result}
+
+
+@router.post("/feedback")
+async def submit_message_feedback(
+    req: MessageFeedbackRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Record quick thumbs-up/down voice-likeness ratings for creator tuning."""
+    persona = await _fetch_public_persona(db, req.persona_handle)
+    visitor_id, new_cookie = _resolve_visitor_cookie(request)
+    try:
+        tenant_id = await resolve_persona_tenant_id(db, str(persona.id))
+        await db.execute(
+            text(
+                """
+                INSERT INTO message_feedback (
+                    persona_id, tenant_id, session_id, visitor_id, verdict, message_excerpt, note
+                )
+                VALUES (:pid, :tid, :sid, :vid, :verdict, :excerpt, :note)
+                """
+            ),
+            {
+                "pid": persona.id,
+                "tid": tenant_id,
+                "sid": req.session_id,
+                "vid": visitor_id,
+                "verdict": req.verdict,
+                "excerpt": req.message_excerpt.strip()[:600],
+                "note": (req.note or "").strip()[:500] or None,
+            },
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        logger.debug("Non-fatal message feedback persist skipped", exc_info=True)
+    resp = JSONResponse({"status": "recorded", "verdict": req.verdict})
+    _set_visitor_cookie(resp, new_cookie)
+    return resp
 
 
 @router.post("/chat", response_model=ChatResponse)
