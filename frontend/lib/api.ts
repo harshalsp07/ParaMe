@@ -104,6 +104,13 @@ export interface ChatStreamRequest {
 }
 
 export type StreamEvent =
+  | {
+      type: 'meta';
+      trace_id: string;
+      resolved_mode: string;
+      rag_ms?: number;
+      provider?: string;
+    }
   | { type: 'token'; t: string }
   | { type: 'mood'; mood: string; intensity: number }
   | { type: 'memory'; id: string; image_url: string | null; caption: string; date: string | null }
@@ -619,6 +626,14 @@ function toStreamEvent(eventName: string, rawJson: string): StreamEvent | null {
   }
 
   switch (eventName) {
+    case 'meta':
+      return {
+        type: 'meta',
+        trace_id: String(payload.trace_id ?? ''),
+        resolved_mode: String(payload.resolved_mode ?? 'natural'),
+        ...(typeof payload.rag_ms === 'number' ? { rag_ms: payload.rag_ms } : {}),
+        ...(typeof payload.provider === 'string' ? { provider: payload.provider } : {}),
+      };
     case 'token':
       return { type: 'token', t: typeof payload.t === 'string' ? payload.t : '' };
     case 'mood':
@@ -1449,6 +1464,87 @@ export const api = {
           body: JSON.stringify({ persona_handle: personaHandle }),
         }
       ),
+  },
+
+  async getStarters(handle: string): Promise<string[]> {
+    const res = await request<{ handle: string; starters: string[] }>(
+      `/api/personas/${encodeURIComponent(handle)}/starters`
+    );
+    return Array.isArray(res.data?.starters) ? res.data!.starters : [];
+  },
+
+  async getTwinSession(
+    handle: string,
+    sessionId?: string | null
+  ): Promise<{
+    session_id: string | null;
+    turn_count: number;
+    has_summary: boolean;
+    messages: Array<{ id: string; sender: 'user' | 'twin'; text: string; channel?: string }>;
+  } | null> {
+    const params = new URLSearchParams({ persona_handle: handle });
+    if (sessionId) {
+      params.set('session_id', sessionId);
+    }
+    try {
+      const res = await fetch(`${API_BASE}/api/twin/session?${params.toString()}`, {
+        method: 'GET',
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        return null;
+      }
+      return (await res.json()) as {
+        session_id: string | null;
+        turn_count: number;
+        has_summary: boolean;
+        messages: Array<{ id: string; sender: 'user' | 'twin'; text: string; channel?: string }>;
+      };
+    } catch {
+      return null;
+    }
+  },
+
+  async resetTwinSession(
+    handle: string,
+    options?: { sessionId?: string | null; forgetAll?: boolean }
+  ): Promise<boolean> {
+    const params = new URLSearchParams({ persona_handle: handle });
+    if (options?.sessionId) {
+      params.set('session_id', options.sessionId);
+    }
+    if (options?.forgetAll) {
+      params.set('forget', 'true');
+    }
+    try {
+      const res = await fetch(`${API_BASE}/api/twin/session?${params.toString()}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  },
+
+  async sendMessageFeedback(payload: {
+    persona_handle: string;
+    session_id?: string | null;
+    verdict: 'like_me' | 'ai_slop';
+    message_excerpt: string;
+    note?: string;
+  }): Promise<boolean> {
+    try {
+      const res = await fetch(`${API_BASE}/api/twin/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
   },
 
   async chatStream(

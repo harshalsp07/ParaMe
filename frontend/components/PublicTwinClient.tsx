@@ -23,7 +23,7 @@ import { ErrorBoundary } from '@/components/error-boundary';
 import { TwinStage, type AnimatorHandle, type ModeName } from '@/components/twin/TwinStage';
 import { Captions } from '@/components/twin/Captions';
 import { Dock, type ActivePanel } from '@/components/twin/Dock';
-import { ChatPanel, type ChatMessageItem } from '@/components/twin/ChatPanel';
+import { ChatPanel, type ChatMessageItem, type ChatPhase } from '@/components/twin/ChatPanel';
 import { SingPanel } from '@/components/twin/SingPanel';
 import { MemoryCard } from '@/components/twin/MemoryCard';
 import { MemoryDrawer } from '@/components/twin/MemoryDrawer';
@@ -215,12 +215,15 @@ export default function PublicTwinClient({
   ]);
   const [chatInput, setChatInput] = React.useState(() => initialPrompt?.trim() || '');
   const [isStreaming, setIsStreaming] = React.useState(false);
+  const [chatPhase, setChatPhase] = React.useState<ChatPhase>('idle');
+  const [starterPrompts, setStarterPrompts] = React.useState<string[]>([]);
   const [chatError, setChatError] = React.useState<string | null>(null);
   const [sessionId, setSessionId] = React.useState<string | null>(null);
   const [isTyping, setIsTyping] = React.useState(false);
   const [speakReplies, setSpeakReplies] = React.useState(true);
   const hasInteractedRef = React.useRef(false);
   const sseAbortRef = React.useRef<AbortController | null>(null);
+  const lastVoiceFinalRef = React.useRef<string>('');
 
   // Captions
   const [captionText, setCaptionText] = React.useState('');
@@ -467,6 +470,44 @@ export default function PublicTwinClient({
     }
     markVisitorSeen(handle);
   }, [handle]);
+
+  // Fetch persona-seeded starter prompts and hydrate persisted TurnLedger thread on reload
+  React.useEffect(() => {
+    if (notFound) {
+      return;
+    }
+    let active = true;
+    void api.getStarters?.(handle)?.then((items) => {
+      if (active && Array.isArray(items) && items.length > 0) {
+        setStarterPrompts(items);
+      }
+    });
+    void api.getTwinSession?.(handle)?.then((sess) => {
+      if (!active || !sess) {
+        return;
+      }
+      if (sess.session_id) {
+        setSessionId((prev) => prev || sess.session_id);
+      }
+      if (Array.isArray(sess.messages) && sess.messages.length > 0) {
+        setMessages((prev) => {
+          const alreadyHasUser = prev.some((m) => m.sender === 'user');
+          if (alreadyHasUser) {
+            return prev;
+          }
+          return sess.messages.map((m) => ({
+            id: m.id,
+            sender: m.sender,
+            text: m.text,
+            source: m.channel === 'voice' ? 'voice' : 'text',
+          }));
+        });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [handle, notFound]);
 
   // Lazily initialize twin-core WASM Animator
   React.useEffect(() => {
@@ -841,7 +882,24 @@ export default function PublicTwinClient({
           if (combined) {
             setCaptionSpeaker(speaker);
             setCaptionText(combined);
-            setCaptionInterim(ordered.some((seg) => !seg.final));
+            const hasInterim = ordered.some((seg) => !seg.final);
+            setCaptionInterim(hasInterim);
+            if (!hasInterim) {
+              const dedupeKey = `${speaker}:${combined}`;
+              if (lastVoiceFinalRef.current !== dedupeKey) {
+                lastVoiceFinalRef.current = dedupeKey;
+                const mappedSender = speaker === 'visitor' ? 'user' : 'twin';
+                setMessages((prev) => [
+                  ...prev,
+                  {
+                    id: `v-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    sender: mappedSender,
+                    text: combined,
+                    source: 'voice',
+                  },
+                ]);
+              }
+            }
           }
         }
       );
@@ -1030,10 +1088,12 @@ export default function PublicTwinClient({
         { id: twinMsgId, sender: 'twin', text: '', streaming: true },
       ]);
       setIsStreaming(true);
+      setChatPhase('recalling');
 
       const controller = new AbortController();
       sseAbortRef.current = controller;
       let streamedReply = '';
+      const turnMemories: MemoryRecord[] = [];
 
       if (speakReplies) {
         void voiceBusRef.current?.unlock().catch(() => {
@@ -1052,7 +1112,9 @@ export default function PublicTwinClient({
             speak: speakReplies,
           },
           (ev) => {
-            if (ev.type === 'mood') {
+            if (ev.type === 'meta') {
+              setChatPhase('thinking');
+            } else if (ev.type === 'mood') {
               setMood(ev.mood);
               setMoodIntensity(ev.intensity);
               animatorProxyRef.current?.set_mood?.(ev.mood, ev.intensity);
@@ -1064,11 +1126,20 @@ export default function PublicTwinClient({
                 date: ev.date,
               };
               setMemories((prev) => upsertMemory(prev, mem));
+              if (!turnMemories.some((existing) => existing.id === mem.id)) {
+                turnMemories.push(mem);
+              }
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === twinMsgId ? { ...m, memories: turnMemories.slice() } : m
+                )
+              );
               if (mem.image_url) {
                 setActiveMemoryCard(mem);
               }
             } else if (ev.type === 'token') {
               streamedReply += ev.t;
+              setChatPhase('thinking');
               setCaptionSpeaker('twin');
               setCaptionText(streamedReply);
               setCaptionInterim(false);
@@ -1079,6 +1150,9 @@ export default function PublicTwinClient({
                 )
               );
             } else if (ev.type === 'sentence') {
+              if (speakReplies && ev.audio_b64) {
+                setChatPhase('speaking');
+              }
               if (speakReplies && ev.tts_error) {
                 setChatError(ev.tts_error);
               }
@@ -1120,6 +1194,7 @@ export default function PublicTwinClient({
           sseAbortRef.current = null;
         }
         setIsStreaming(false);
+        setChatPhase('idle');
         setCaptionInterim(false);
         setMessages((prev) =>
           prev.map((m) =>
@@ -1700,9 +1775,57 @@ export default function PublicTwinClient({
               onStop={handleStop}
               onTypingChange={setIsTyping}
               isStreaming={isStreaming}
+              phase={chatPhase}
               speakReplies={speakReplies}
               onToggleSpeakReplies={() => setSpeakReplies((prev) => !prev)}
+              starterPrompts={starterPrompts}
               showIdleNudge={showIdleNudge}
+              onSelectMemory={(mem) => {
+                setActiveMemoryCard(mem);
+                setActivePanel('memories');
+              }}
+              onFeedback={(msg, verdict) => {
+                setMessages((prev) =>
+                  prev.map((item) =>
+                    item.id === msg.id ? { ...item, feedback: verdict } : item
+                  )
+                );
+                void api.sendMessageFeedback?.({
+                  persona_handle: handle,
+                  session_id: sessionId,
+                  verdict,
+                  message_excerpt: msg.text.slice(0, 500),
+                });
+              }}
+              onResetSession={() => {
+                handleStop();
+                const oldSid = sessionId;
+                setSessionId(null);
+                setChatError(null);
+                setMessages([
+                  {
+                    id: 'welcome',
+                    sender: 'twin',
+                    text:
+                      initialGreeting?.trim() ||
+                      `Hey, I'm ${displayName}'s AI twin. Tap Talk for a live voice call, or type a message below.`,
+                  },
+                ]);
+                void api.resetTwinSession?.(handle, { sessionId: oldSid });
+              }}
+              onForgetVisitor={() => {
+                handleStop();
+                setSessionId(null);
+                setChatError(null);
+                setMessages([
+                  {
+                    id: 'welcome',
+                    sender: 'twin',
+                    text: `Cleared your session history. Say hi anytime to start fresh with ${displayName}'s AI twin.`,
+                  },
+                ]);
+                void api.resetTwinSession?.(handle, { forgetAll: true });
+              }}
               error={chatError}
               onClose={() => setActivePanel('none')}
             />
