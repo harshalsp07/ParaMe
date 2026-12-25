@@ -953,8 +953,23 @@ export default function PublicTwinClient({
                 streamSeq === captionStreamSeqRef.current &&
                 acc.trim()
               ) {
-                setCaptionText(acc.trim());
+                const finalText = acc.trim();
+                setCaptionText(finalText);
                 setCaptionInterim(false);
+                const dedupeKey = `${speaker}:${finalText}`;
+                if (lastVoiceFinalRef.current !== dedupeKey) {
+                  lastVoiceFinalRef.current = dedupeKey;
+                  const mappedSender = speaker === 'visitor' ? 'user' : 'twin';
+                  setMessages((prev) => [
+                    ...prev,
+                    {
+                      id: `vs-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      sender: mappedSender,
+                      text: finalText,
+                      source: 'voice',
+                    },
+                  ]);
+                }
               }
             } catch {
               // Ignore closed stream errors.
