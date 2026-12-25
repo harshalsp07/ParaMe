@@ -79,8 +79,3 @@ test-results/
 frontend/public/wasm/
 frontend/public/headaudio/
 !frontend/lib/
-frontend/lib/*
-!frontend/lib/api.ts
-!frontend/lib/twin/
-!frontend/lib/audio/
-!frontend/lib/telemetry/
