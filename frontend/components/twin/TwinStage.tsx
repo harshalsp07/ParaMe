@@ -169,17 +169,26 @@ export function TwinStage({
       setEngineActivated(true);
       cleanup();
     };
+    const onPointerMove = (ev: Event) => {
+      const pe = ev as PointerEvent;
+      if (pe.movementX === 0 && pe.movementY === 0) {
+        return;
+      }
+      activate();
+    };
     const events: Array<keyof WindowEventMap> = [
       'pointerdown',
-      'pointermove',
       'touchstart',
       'keydown',
       'scroll',
     ];
     const onLoad = () => {
-      fallbackTimer = window.setTimeout(activate, 6000);
+      // Give initial paint/network-quiet plenty of room on slower devices/networks
+      // before opportunistically warming the multi-MB 3D engine for motionless viewers.
+      fallbackTimer = window.setTimeout(activate, 10_000);
     };
     const cleanup = () => {
+      window.removeEventListener('pointermove', onPointerMove);
       for (const ev of events) {
         window.removeEventListener(ev, activate);
       }
@@ -189,6 +198,7 @@ export function TwinStage({
         fallbackTimer = null;
       }
     };
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
     for (const ev of events) {
       window.addEventListener(ev, activate, { passive: true, once: true });
     }

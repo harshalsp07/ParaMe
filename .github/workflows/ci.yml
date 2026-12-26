@@ -181,4 +181,16 @@ jobs:
             cat /tmp/next-lhci.log >&2 || true
             exit 1
           fi
-          npx --yes @lhci/cli@0.14.x autorun --config=./lighthouserc.json
+          if ! npx --yes @lhci/cli@0.14.x autorun --config=./lighthouserc.json; then
+            python3 - <<'PY'
+          import glob, json
+          files = sorted(glob.glob(".lighthouseci/lhr-*.json"))
+          if files:
+              d = json.load(open(files[-1]))
+              print("SCORE:", d["categories"]["performance"]["score"], "LCP:", d["audits"]["largest-contentful-paint"]["numericValue"])
+              reqs = [r for r in d["audits"]["network-requests"]["details"]["items"] if r.get("resourceType") == "Script"]
+              for r in sorted(reqs, key=lambda x: x.get("transferSize", 0), reverse=True)[:15]:
+                  print("%8d  %s" % (r.get("transferSize", 0), r.get("url", "")))
+          PY
+            exit 1
+          fi
