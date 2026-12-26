@@ -25,17 +25,23 @@ import {
 /** Obsidian Matte void background matching `--bg-void: #0B0B0A` (LAM requires `0x` prefix for parseInt). */
 const LAM_BACKGROUND_HEX = '0x0b0b0a';
 /** Portrait video-call camera framing with comfortable headroom and aspect-aware mobile pull-back. */
-const PORTRAIT_CAM_Y = 1.72;
-const PORTRAIT_BASE_Z = 0.72;
-const PORTRAIT_MAX_Z = 1.42;
-const PORTRAIT_TARGET_Y = 1.66;
+const PORTRAIT_CAM_Y = 1.68;
+const PORTRAIT_BASE_Z = 0.68;
+const PORTRAIT_MAX_Z = 1.32;
+const PORTRAIT_TARGET_Y = 1.64;
 const PORTRAIT_CAM_FOV = 38;
+/** Upstream `SceneRevealMode.Instant` constant — avoids creepy progressive half-head wipe. */
+const LAM_SCENE_REVEAL_INSTANT = 2;
 
 export type LamChatState = 'Idle' | 'Listening' | 'Responding' | 'Thinking';
 
 export interface SplatViewerLike {
   gaussianSplatCount?: number;
   selfDrivenModeRunning?: boolean;
+  sceneRevealMode?: number;
+  splatRenderCount?: number;
+  lastSplatSortCount?: number;
+  sortRunning?: boolean;
   splatMesh?: {
     getSplatCount?: () => number;
   };
@@ -178,6 +184,7 @@ export class SplatFaceRenderer implements FaceRenderer {
   private irisOcclusion: unknown = null;
   private activeLoadController: AbortController | null = null;
   private sceneReady = false;
+  private firstSortedFrameReady = false;
   private contextLost = false;
   private disposed = false;
   private boundCanvas: HTMLCanvasElement | null = null;
@@ -230,6 +237,7 @@ export class SplatFaceRenderer implements FaceRenderer {
 
     const combinedSignal = internalAbort.signal;
     this.sceneReady = false;
+    this.firstSortedFrameReady = false;
 
     try {
       // Optional iris_occlusion.json fetch (Task 13 ruling).
@@ -284,6 +292,9 @@ export class SplatFaceRenderer implements FaceRenderer {
         }
 
         this.instance = nextInstance;
+        if (nextInstance.viewer && typeof nextInstance.viewer.sceneRevealMode === 'number') {
+          nextInstance.viewer.sceneRevealMode = LAM_SCENE_REVEAL_INSTANT;
+        }
         this.bindContextListeners();
         const initAspect =
           this.container.clientWidth > 0 && this.container.clientHeight > 0
@@ -425,7 +436,24 @@ export class SplatFaceRenderer implements FaceRenderer {
   }
 
   isReady(): boolean {
-    return !this.disposed && !this.contextLost && this.instance !== null && this.sceneReady;
+    if (this.disposed || this.contextLost || this.instance === null || !this.sceneReady) {
+      return false;
+    }
+    const viewer = this.instance.viewer;
+    // Wait until upstream LAM actually sorts splats before cross-fading off preview.webp.
+    if (viewer && typeof viewer.splatRenderCount === 'number') {
+      if (this.firstSortedFrameReady) {
+        return true;
+      }
+      const sortReady =
+        viewer.splatRenderCount > 0 &&
+        (typeof viewer.lastSplatSortCount !== 'number' || viewer.lastSplatSortCount > 0);
+      if (sortReady) {
+        this.firstSortedFrameReady = true;
+      }
+      return this.firstSortedFrameReady;
+    }
+    return true;
   }
 
   private bindContextListeners(): void {
@@ -452,6 +480,7 @@ export class SplatFaceRenderer implements FaceRenderer {
     }
     this.disposed = true;
     this.sceneReady = false;
+    this.firstSortedFrameReady = false;
     this.unbindContextListeners();
     this.activeLoadController?.abort();
     this.activeLoadController = null;

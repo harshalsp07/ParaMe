@@ -1547,6 +1547,47 @@ export const api = {
     }
   },
 
+  async listFeedback(
+    handle: string,
+    token: string,
+    limit = 20
+  ): Promise<{
+    data: {
+      counts: { like_me: number; ai_slop: number };
+      items: Array<{
+        id: string;
+        session_id: string | null;
+        verdict: 'like_me' | 'ai_slop';
+        message_excerpt: string;
+        note: string | null;
+        created_at: string | null;
+      }>;
+    } | null;
+    error: string | null;
+  }> {
+    return request(
+      `/api/twin/feedback?persona_handle=${encodeURIComponent(handle)}&limit=${limit}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+  },
+
+  async promoteFeedback(
+    feedbackId: string,
+    payload: { persona_handle: string; question?: string },
+    token: string
+  ): Promise<{
+    data: { status: string; exemplar_count: number } | null;
+    error: string | null;
+  }> {
+    return request(`/api/twin/feedback/${encodeURIComponent(feedbackId)}/promote`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify(payload),
+    });
+  },
+
   async chatStream(
     req: ChatStreamRequest,
     onEvent: (ev: StreamEvent) => void,

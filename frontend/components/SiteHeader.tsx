@@ -34,13 +34,14 @@ export function SiteHeader({ active = 'home', featuredHandle = 'harshal' }: Site
 
   return (
     <header className="sticky top-0 z-50 px-3 pt-3 sm:px-6 pointer-events-none">
-      <div className="pointer-events-auto mx-auto max-w-6xl">
+      <div className="pointer-events-auto mx-auto max-w-7xl">
         <div
           className={cn(
             'flex items-center justify-between gap-3 rounded-full border border-strong',
-            'bg-[color-mix(in_srgb,var(--bg-chassis)_88%,transparent)] px-3 py-2 sm:px-4',
-            'shadow-[0_14px_40px_rgba(0,0,0,0.22)] backdrop-blur-xl'
+            'bg-[color-mix(in_srgb,var(--bg-chassis)_90%,transparent)] px-3 py-2 sm:px-4',
+            'backdrop-blur-xl'
           )}
+          style={{ boxShadow: 'var(--shadow-floating)' }}
         >
           {/* Twin-echo mark + wordmark */}
           <Link

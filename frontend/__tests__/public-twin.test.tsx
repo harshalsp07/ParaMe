@@ -452,7 +452,7 @@ describe('PublicTwin experience (/u/[username])', () => {
 
     // Open chat panel and send a message
     fireEvent.click(screen.getByRole('button', { name: /type/i }));
-    const input = screen.getByPlaceholderText(/ask harshal/i);
+    const input = await screen.findByPlaceholderText(/ask harshal/i);
     fireEvent.change(input, { target: { value: 'Tell me about your work' } });
     fireEvent.submit(input.closest('form')!);
 
@@ -507,7 +507,7 @@ describe('PublicTwin experience (/u/[username])', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /sing/i }));
-    const topicInput = screen.getByPlaceholderText(/late-night coding/i);
+    const topicInput = await screen.findByPlaceholderText(/late-night coding/i);
     fireEvent.change(topicInput, { target: { value: 'shipping clean code' } });
     fireEvent.click(screen.getByRole('button', { name: /compose song/i }));
 

@@ -20,10 +20,27 @@ export const viewport: Viewport = {
   themeColor: '#131311',
 };
 
+const APP_URL = process.env.NEXT_PUBLIC_APP_URL || 'https://parame.harshalsp.com';
+
 export const metadata: Metadata = {
+  metadataBase: new URL(APP_URL),
   title: 'ParaMe — Your Interactive 3D Digital Twin',
   description:
     'Turn a portrait and consented voice recordings into a live 3D digital twin that speaks, remembers, and sings in the browser.',
+  openGraph: {
+    type: 'website',
+    siteName: 'ParaMe',
+    title: 'ParaMe — Your Interactive 3D Digital Twin',
+    description:
+      'Turn a portrait and consented voice recordings into a live 3D digital twin that speaks, remembers, and sings in the browser.',
+    url: APP_URL,
+  },
+  twitter: {
+    card: 'summary_large_image',
+    title: 'ParaMe — Your Interactive 3D Digital Twin',
+    description:
+      'Turn a portrait and consented voice recordings into a live 3D digital twin that speaks, remembers, and sings in the browser.',
+  },
   icons: {
     icon: [{ url: '/favicon.svg?v=2', type: 'image/svg+xml' }],
     shortcut: [{ url: '/favicon.svg?v=2', type: 'image/svg+xml' }],

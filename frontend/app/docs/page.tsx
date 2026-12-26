@@ -89,7 +89,7 @@ const API_ENDPOINTS = [
   },
 ];
 
-const QUICKSTART_CODE = `git clone https://github.com/harshalsp746/ParaMe.git
+const QUICKSTART_CODE = `git clone https://github.com/harshalsp07/ParaMe.git
 cd ParaMe
 cp .env.example .env
 
@@ -291,7 +291,7 @@ export default function DocsPage() {
             </h2>
             <p className="max-w-[65ch] text-sm leading-relaxed text-ink-secondary">
               <code className="font-mono text-ink-primary">POST /api/twin/chat/stream</code> routes
-              primary generation to Groq (<code className="font-mono text-ink-primary">openai/gpt-oss-120b</code>)
+              primary generation to Groq (<code className="font-mono text-ink-primary">llama-3.3-70b-versatile</code>)
               with Gemini fallback, injects top <code className="font-mono text-ink-primary">pgvector</code> +
               FTS memories, synthesizes per-sentence audio when <code className="font-mono text-ink-primary">speak: true</code>,
               and writes conversation logs asynchronously after emitting <code className="font-mono text-ink-primary">done</code>.

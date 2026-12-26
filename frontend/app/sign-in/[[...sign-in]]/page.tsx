@@ -72,7 +72,7 @@ function SignInForm() {
           value={email}
           onChange={(e) => setEmail(e.target.value)}
           placeholder="you@domain.com"
-          className="w-full rounded-control border border-hairline bg-chassis px-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
+          className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
         />
       </div>
 
@@ -92,7 +92,7 @@ function SignInForm() {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Enter your password"
-            className="w-full rounded-control border border-hairline bg-chassis px-3.5 py-2.5 pr-10 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
+            className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 pr-10 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
           />
           <button
             type="button"
@@ -135,7 +135,7 @@ function SignInForm() {
 
 export default function SignInPage() {
   return (
-    <div className="min-h-screen bg-void text-ink-primary flex flex-col justify-between px-6 py-8">
+    <div className="min-h-screen bg-void caliper-dot-grid text-ink-primary flex flex-col justify-between px-6 py-8">
       <header className="mx-auto flex w-full max-w-5xl items-center justify-between">
         <Link href="/" className="inline-flex items-center">
           <BrandWordmark markSize={26} />
@@ -148,8 +148,8 @@ export default function SignInPage() {
         </Link>
       </header>
 
-      <main className="mx-auto my-12 w-full max-w-[400px]">
-        <div className="space-y-2 mb-8">
+      <main className="mx-auto my-12 w-full max-w-[420px] rounded-[var(--radius-card)] border border-strong bg-chassis p-8 shadow-[var(--shadow-floating)]">
+        <div className="space-y-2 mb-7">
           <h1 className="text-2xl font-semibold tracking-tight text-ink-primary">
             Sign in to ParaMe
           </h1>

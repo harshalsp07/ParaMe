@@ -44,7 +44,7 @@ export function InteractiveStageControls({
     >
       <div className="space-y-1.5">
         <span className="caliper-label block">Backdrop</span>
-        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-1.5">
           {SCENES.map((scene) => {
             const active = scene.id === sceneId;
             return (

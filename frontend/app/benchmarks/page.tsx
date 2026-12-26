@@ -146,6 +146,57 @@ export default async function BenchmarksPage() {
             byte. Run <code className="font-mono text-ink-primary">tools/latency_bench.py --turns 20</code>{' '}
             against a live deployment to populate rolling samples.
           </p>
+
+          {!hasMeasuredLatency && (
+            <div className="space-y-2 border-t border-hairline pt-4">
+              <div className="flex items-center justify-between font-mono text-[11px] text-ink-secondary">
+                <span>Collection progress to unlock public p50 / p95</span>
+                <span className="tabular-nums text-state-warn">
+                  {sampleCount} / {MIN_BENCHMARK_SAMPLES}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-well">
+                <div
+                  className="h-full rounded-full bg-state-warn"
+                  style={{
+                    width: `${Math.min(100, Math.round((sampleCount / MIN_BENCHMARK_SAMPLES) * 100))}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Target voice turn budget waterfall */}
+          <div className="space-y-2.5 border-t border-hairline pt-4">
+            <div className="flex items-center justify-between">
+              <span className="caliper-label">Target p50 turn budget</span>
+              <span className="font-mono text-[11px] tabular-nums text-oxide">1,200 ms envelope</span>
+            </div>
+            <div className="flex h-3 w-full overflow-hidden rounded-full bg-well">
+              <div className="h-full bg-oxide" style={{ width: '25%' }} title="Streaming STT endpoint (~300 ms)" />
+              <div className="h-full bg-state-live" style={{ width: '10%' }} title="Hybrid RAG + Redis hot cache (~120 ms)" />
+              <div className="h-full bg-signal" style={{ width: '29%' }} title="LLM TTFT via Groq (~350 ms)" />
+              <div className="h-full bg-state-warn" style={{ width: '36%' }} title="Streaming TTS TTFB (~430 ms)" />
+            </div>
+            <div className="grid grid-cols-2 gap-2 pt-1 font-mono text-[10px] text-ink-secondary sm:grid-cols-4">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-sm bg-oxide" aria-hidden="true" />
+                STT ~300 ms
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-sm bg-state-live" aria-hidden="true" />
+                RAG ~120 ms
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-sm bg-signal" aria-hidden="true" />
+                LLM ~350 ms
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-sm bg-state-warn" aria-hidden="true" />
+                TTS ~430 ms
+              </span>
+            </div>
+          </div>
         </section>
 
         <section className="space-y-4">

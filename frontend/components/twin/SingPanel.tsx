@@ -18,6 +18,11 @@ export interface SingPanelProps {
 
 const MOODS = ['warm', 'hopeful', 'wistful', 'playful', 'electric'] as const;
 const GENRES = ['indie pop', 'acoustic', 'lo-fi', 'synthwave', 'folk'] as const;
+const TOPIC_IDEAS = [
+  'Late-night coffee & rain',
+  'Chasing moonshots from home',
+  'Golden hour terrace breeze',
+] as const;
 
 const STAGE_STEPS: Array<{ key: string; label: string }> = [
   { key: 'writing_lyrics', label: 'writing lyrics' },
@@ -80,6 +85,7 @@ export function SingPanel({
 
   const [activeSong, setActiveSong] = React.useState<SongRecord | null>(null);
   const [gallery, setGallery] = React.useState<SongRecord[]>([]);
+  const [galleryLoading, setGalleryLoading] = React.useState(true);
   const [refreshingGallery, setRefreshingGallery] = React.useState(false);
   const abortRef = React.useRef<AbortController | null>(null);
   const mountedRef = React.useRef(true);
@@ -177,10 +183,12 @@ export function SingPanel({
 
   React.useEffect(() => {
     let active = true;
+    setGalleryLoading(true);
     void api.songs.list(username, 12, 'newest').then(async ({ data }) => {
       if (!active || !mountedRef.current) {
         return;
       }
+      setGalleryLoading(false);
       const list = data?.songs ?? [];
       if (list.length > 0) {
         setGallery(list);
@@ -381,6 +389,18 @@ export function SingPanel({
               placeholder="Late-night coding with rain on the window"
               className="h-10 w-full rounded-[var(--radius-control)] border border-hairline bg-well px-3 text-[13px] text-ink-primary placeholder:text-ink-muted focus:border-signal focus:outline-none"
             />
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {TOPIC_IDEAS.map((idea) => (
+                <button
+                  key={idea}
+                  type="button"
+                  onClick={() => setTopic(idea)}
+                  className="rounded-[var(--radius-badge)] border border-hairline bg-well px-2 py-0.5 text-[11px] text-ink-muted transition-colors hover:border-strong hover:text-ink-primary"
+                >
+                  {idea}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="space-y-1.5">
@@ -407,7 +427,7 @@ export function SingPanel({
           <button
             type="submit"
             disabled={submitting || !topic.trim()}
-            className="caliper-btn-signal w-full"
+            className="caliper-btn-signal w-full disabled:border-hairline disabled:bg-well disabled:text-ink-muted disabled:opacity-100"
           >
             {submitting ? (
               <>
@@ -491,7 +511,12 @@ export function SingPanel({
               <span>Refresh</span>
             </button>
           </div>
-          {gallery.length > 0 ? (
+          {galleryLoading ? (
+            <div className="space-y-2 py-1" aria-label="Loading tracks">
+              <div className="h-9 animate-pulse rounded-[var(--radius-badge)] bg-well" />
+              <div className="h-9 animate-pulse rounded-[var(--radius-badge)] bg-well opacity-70" />
+            </div>
+          ) : gallery.length > 0 ? (
             <ul className="space-y-1.5">
               {gallery.map((item) => (
                 <li key={item.id}>

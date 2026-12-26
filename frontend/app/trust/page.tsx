@@ -46,7 +46,22 @@ export default function TrustPage() {
           </p>
         </div>
 
-        <section className="mt-10 space-y-4">
+        <section className="mt-8 grid gap-4 sm:grid-cols-3 font-mono">
+          <div className="rounded-[var(--radius-card)] border border-hairline bg-chassis px-5 py-4">
+            <div className="text-[10px] uppercase tracking-[0.08em] text-ink-muted">Disclosure</div>
+            <div className="mt-1.5 text-sm font-semibold text-state-live">Visual + Spoken</div>
+          </div>
+          <div className="rounded-[var(--radius-card)] border border-hairline bg-chassis px-5 py-4">
+            <div className="text-[10px] uppercase tracking-[0.08em] text-ink-muted">Voice Consent Gate</div>
+            <div className="mt-1.5 text-sm font-semibold text-oxide tabular-nums">ECAPA ≥ 0.65</div>
+          </div>
+          <div className="rounded-[var(--radius-card)] border border-hairline bg-chassis px-5 py-4">
+            <div className="text-[10px] uppercase tracking-[0.08em] text-ink-muted">Kill-Switch Scope</div>
+            <div className="mt-1.5 text-sm font-semibold text-ink-primary">DB + Redis + LiveKit</div>
+          </div>
+        </section>
+
+        <section className="mt-8 space-y-4">
           <h2 className="text-lg font-semibold">Per-tier audio watermarking status</h2>
           <div className="overflow-x-auto rounded-[var(--radius-card)] border border-hairline bg-chassis">
             <table className="w-full min-w-[600px] text-left text-[13px]">

@@ -783,4 +783,55 @@ describe('FaceRenderer implementations', () => {
 
     renderer.dispose();
   });
+
+  test('test_splat_renderer_forces_instant_reveal_and_waits_for_sorted_splats', async () => {
+    const viewer = {
+      gaussianSplatCount: 20018,
+      sceneRevealMode: 0,
+      splatRenderCount: 0,
+      lastSplatSortCount: 0,
+      renderer: { setPixelRatio: jest.fn(), setSize: jest.fn() },
+      camera: {
+        aspect: 1,
+        fov: 45,
+        position: { set: jest.fn() },
+        lookAt: jest.fn(),
+        updateProjectionMatrix: jest.fn(),
+      },
+      controls: { target: { set: jest.fn() }, update: jest.fn() },
+      render: jest.fn(),
+      dispose: jest.fn(),
+    };
+    const fakeInstance: SplatRendererInstance = {
+      viewer,
+      render: jest.fn(),
+      dispose: jest.fn(),
+    };
+    const mockMod: GaussianSplatRendererModule = {
+      GaussianSplatRenderer: {
+        getInstance: jest.fn(async (_container, _url, opts) => {
+          opts?.loadProgress?.(1);
+          return fakeInstance;
+        }),
+      },
+    };
+    const renderer = new SplatFaceRenderer(document.createElement('div'), {
+      loadModule: async () => mockMod,
+    });
+
+    await renderer.load({ kind: 'splat', url: 'https://cdn.example.com/head-v2.zip' }, new AbortController().signal);
+    expect(viewer.sceneRevealMode).toBe(2);
+    // Still holds poster visible while zero splats have been sorted.
+    expect(renderer.isReady()).toBe(false);
+
+    // Once upstream LAM finishes sorting splats, renderer becomes ready and stays latched.
+    viewer.splatRenderCount = 18000;
+    viewer.lastSplatSortCount = 1;
+    expect(renderer.isReady()).toBe(true);
+
+    viewer.splatRenderCount = 0;
+    expect(renderer.isReady()).toBe(true);
+
+    renderer.dispose();
+  });
 });

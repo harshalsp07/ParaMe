@@ -107,6 +107,12 @@ export async function generateMetadata({
   return {
     title: `${ogTitle} | ParaMe`,
     description,
+    twitter: {
+      card: previewImage ? 'summary_large_image' : 'summary',
+      title: ogTitle,
+      description,
+      ...(previewImage ? { images: [previewImage] } : {}),
+    },
     openGraph: {
       type: 'music.song',
       title: ogTitle,

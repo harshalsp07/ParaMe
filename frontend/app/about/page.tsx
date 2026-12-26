@@ -43,7 +43,7 @@ const STACK_LEDGER: StackRow[] = [
   {
     component: 'Fast Conversation LLM',
     role: 'Primary streaming replies & song lyrics',
-    upstream: 'Groq openai/gpt-oss-120b (Gemini fallback)',
+    upstream: 'Groq llama-3.3-70b-versatile (Gemini fallback)',
     license: 'Hosted API',
     isolation: 'FastAPI streaming SSE',
   },

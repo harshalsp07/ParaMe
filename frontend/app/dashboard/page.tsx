@@ -28,6 +28,7 @@ import { LaunchReadinessStrip } from '@/components/dashboard/LaunchReadinessStri
 import { VisitorInsightsCard } from '@/components/dashboard/VisitorInsightsCard';
 import { SafetyControlsCard } from '@/components/dashboard/SafetyControlsCard';
 import { ConsentAndBillingPanel } from '@/components/dashboard/ConsentAndBillingPanel';
+import { VoiceFeedbackCard } from '@/components/dashboard/VoiceFeedbackCard';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -831,6 +832,8 @@ function DashboardInner() {
                   )}
                 </CardContent>
               </Card>
+
+              {handle && <VoiceFeedbackCard handle={handle} />}
             </div>
           )}
 

@@ -24,7 +24,14 @@ const PUBLIC_PREFIXES = [
   '/worklets/',
 ];
 
-const PUBLIC_EXACT = new Set(['/', '/widget.js', '/favicon.svg', '/icon.svg']);
+const PUBLIC_EXACT = new Set([
+  '/',
+  '/widget.js',
+  '/favicon.svg',
+  '/icon.svg',
+  '/robots.txt',
+  '/sitemap.xml',
+]);
 
 function isPublicPath(pathname) {
   if (PUBLIC_EXACT.has(pathname)) {

@@ -133,6 +133,7 @@ export class VoiceBus {
   private audioCtx: AudioContext | null = null;
   private delayNode: DelayNode | null = null;
   private analyser: AnalyserNode | null = null;
+  private recordDest: MediaStreamAudioDestinationNode | null = null;
   private analyserBuf: Float32Array<ArrayBuffer> = new Float32Array(256);
   private headAudio: HeadAudioNodeLike | null = null;
   private initPromise: Promise<void> | null = null;
@@ -215,6 +216,16 @@ export class VoiceBus {
           this.analyser = analyser;
           this.analyserBuf = new Float32Array(analyser.fftSize);
           delayNode.connect(analyser);
+
+          if (typeof ctx.createMediaStreamDestination === 'function') {
+            try {
+              const dest = ctx.createMediaStreamDestination();
+              delayNode.connect(dest);
+              this.recordDest = dest;
+            } catch {
+              this.recordDest = null;
+            }
+          }
         }
 
         if (this.enableWorkletLipSync) {
@@ -264,6 +275,23 @@ export class VoiceBus {
    */
   getActiveEpoch(): number {
     return this.activeGenerationEpoch;
+  }
+
+  /**
+   * Returns a live audio MediaStream mixing active WebRTC call audio or Web Audio
+   * TTS/song playback so ClipRecorder can export video clips with real sound.
+   */
+  getActiveAudioStream(): MediaStream | null {
+    const remoteSrc = this.remoteAudioEl?.srcObject;
+    if (
+      remoteSrc &&
+      typeof MediaStream !== 'undefined' &&
+      remoteSrc instanceof MediaStream &&
+      remoteSrc.getAudioTracks().length > 0
+    ) {
+      return remoteSrc;
+    }
+    return this.recordDest?.stream ?? null;
   }
 
   handleEpochFlush(epoch: number): void {

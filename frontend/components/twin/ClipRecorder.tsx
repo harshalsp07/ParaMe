@@ -18,14 +18,20 @@ export function ClipRecorder({
   className,
 }: ClipRecorderProps) {
   const [recording, setRecording] = React.useState(false);
+  const [elapsedS, setElapsedS] = React.useState(0);
   const [clipUrl, setClipUrl] = React.useState<string | null>(null);
   const recorderRef = React.useRef<MediaRecorder | null>(null);
   const stopTimerRef = React.useRef<number | null>(null);
+  const tickTimerRef = React.useRef<number | null>(null);
+  const startMsRef = React.useRef<number>(0);
 
   React.useEffect(() => {
     return () => {
       if (stopTimerRef.current !== null) {
         window.clearTimeout(stopTimerRef.current);
+      }
+      if (tickTimerRef.current !== null) {
+        window.clearInterval(tickTimerRef.current);
       }
       if (clipUrl) {
         URL.revokeObjectURL(clipUrl);
@@ -37,6 +43,10 @@ export function ClipRecorder({
     if (stopTimerRef.current !== null) {
       window.clearTimeout(stopTimerRef.current);
       stopTimerRef.current = null;
+    }
+    if (tickTimerRef.current !== null) {
+      window.clearInterval(tickTimerRef.current);
+      tickTimerRef.current = null;
     }
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       recorderRef.current.stop();
@@ -83,34 +93,46 @@ export function ClipRecorder({
     };
     recorderRef.current = recorder;
     recorder.start(250);
+    startMsRef.current = Date.now();
+    setElapsedS(0);
     setRecording(true);
+    tickTimerRef.current = window.setInterval(() => {
+      setElapsedS(Math.floor((Date.now() - startMsRef.current) / 1000));
+    }, 250);
     stopTimerRef.current = window.setTimeout(stop, maxDurationMs);
   }, [getAudioStream, getCanvas, maxDurationMs, stop]);
+
+  const maxSec = Math.round(maxDurationMs / 1000);
+  const fmt = (s: number) => `0:${String(Math.min(maxSec, s)).padStart(2, '0')}`;
 
   return (
     <div className={cn('inline-flex items-center gap-2', className)}>
       <button
         type="button"
         onClick={recording ? stop : start}
+        aria-pressed={recording}
+        title="Record a short video clip with live twin audio"
         className={cn(
-          'inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] transition-colors duration-150 ease-detent',
+          'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] backdrop-blur-md transition-colors duration-150 ease-detent',
           recording
             ? 'border-signal bg-signal text-signal-ink'
-            : 'border-strong bg-chassis text-ink-primary hover:border-signal'
+            : 'border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] text-ink-secondary hover:border-strong hover:text-ink-primary'
         )}
       >
         {recording ? (
-          <Square className="h-3 w-3" aria-hidden="true" />
+          <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
         ) : (
-          <Circle className="h-3 w-3 fill-current" aria-hidden="true" />
+          <Circle className="h-2.5 w-2.5 text-signal" strokeWidth={2.2} aria-hidden="true" />
         )}
-        <span>{recording ? 'Stop Clip' : 'Record Clip'}</span>
+        <span className="tabular-nums">
+          {recording ? `Stop ${fmt(elapsedS)}` : 'Record Clip'}
+        </span>
       </button>
       {clipUrl && (
         <a
           href={clipUrl}
           download="parame-ai-twin-clip.webm"
-          className="rounded-full border border-hairline bg-well px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-secondary hover:text-ink-primary"
+          className="rounded-full border border-strong bg-chassis px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.06em] text-state-live hover:border-state-live"
         >
           Save Clip · AI Twin
         </a>

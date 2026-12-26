@@ -17,6 +17,7 @@ export type ActivePanel = 'none' | 'chat' | 'sing' | 'memories';
 
 export interface DockProps {
   callState: 'idle' | 'connecting' | 'connected';
+  callDurationS?: number;
   muted: boolean;
   canStop: boolean;
   activePanel: ActivePanel;
@@ -30,6 +31,13 @@ export interface DockProps {
   className?: string;
 }
 
+function formatCallDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
 function KeyCap({ label }: { label: string }) {
   return (
     <kbd className="hidden sm:inline-flex items-center justify-center rounded-[4px] border border-hairline bg-void px-1 py-px font-mono text-[9px] uppercase tracking-[0.06em] text-ink-muted">
@@ -40,6 +48,7 @@ function KeyCap({ label }: { label: string }) {
 
 export function Dock({
   callState,
+  callDurationS = 0,
   muted,
   canStop,
   activePanel,
@@ -77,7 +86,7 @@ export function Dock({
         aria-pressed={isLive}
         aria-label={isLive ? 'End call' : isConnecting ? 'Connecting call' : 'Talk'}
         className={cn(
-          'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-colors duration-150 ease-detent sm:px-5',
+          'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-all duration-150 ease-detent active:scale-[0.97] sm:px-5',
           isLive
             ? 'border border-[color-mix(in_srgb,var(--state-error)_55%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_18%,transparent)] text-state-error hover:bg-[color-mix(in_srgb,var(--state-error)_28%,transparent)]'
             : 'bg-signal text-signal-ink hover:bg-signal-hover',
@@ -87,7 +96,9 @@ export function Dock({
         {isLive ? (
           <>
             <PhoneOff className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>End</span>
+            <span className="tabular-nums">
+              {callDurationS > 0 ? `End ${formatCallDuration(callDurationS)}` : 'End'}
+            </span>
           </>
         ) : (
           <>

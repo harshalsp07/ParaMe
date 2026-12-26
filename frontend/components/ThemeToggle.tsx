@@ -12,10 +12,19 @@ export function applyCaliperTheme(theme: CaliperTheme): void {
   if (typeof document === 'undefined') {
     return;
   }
+  const root = document.documentElement;
+  root.classList.add('theme-switching');
   if (theme === 'ceramic') {
-    document.documentElement.setAttribute('data-theme', 'ceramic');
+    root.setAttribute('data-theme', 'ceramic');
   } else {
-    document.documentElement.removeAttribute('data-theme');
+    root.removeAttribute('data-theme');
+  }
+  // Force style recalc before removing the transition suppressor so all tokens snap cleanly.
+  void root.offsetHeight;
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(() => root.classList.remove('theme-switching'));
+  } else {
+    root.classList.remove('theme-switching');
   }
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);

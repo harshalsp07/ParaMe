@@ -25,6 +25,7 @@
   --radius-control: 10px;
   --radius-card: 14px;
   --radius-full: 9999px;
+  --shadow-floating: 0 14px 40px rgba(0, 0, 0, 0.36);
 }
 
 [data-theme="ceramic"] {
@@ -46,6 +47,7 @@
   --state-warn: #8C5E00;
   --state-error: #B42318;
   --accent-oxide: #7A5634;
+  --shadow-floating: 0 10px 28px rgba(22, 22, 20, 0.08);
 }
 
 html {
@@ -226,4 +228,10 @@ a {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
 }

@@ -61,10 +61,10 @@ export default async function HomePage() {
       <main className="flex-1">
         {/* Hero */}
         <section className="border-b border-hairline">
-          <div className="mx-auto grid max-w-7xl gap-12 px-6 py-14 lg:grid-cols-12 lg:items-center lg:gap-16 lg:py-20">
-            <div className="space-y-8 lg:col-span-6">
-              <div className="space-y-5">
-                <h1 className="text-4xl font-semibold tracking-[-0.03em] text-ink-primary leading-[1.06] sm:text-5xl lg:text-[3.5rem]">
+          <div className="mx-auto grid max-w-7xl gap-8 px-6 py-8 lg:grid-cols-12 lg:items-center lg:gap-12 lg:py-10">
+            <div className="space-y-6 lg:col-span-6">
+              <div className="space-y-4">
+                <h1 className="text-4xl font-semibold tracking-[-0.03em] text-ink-primary leading-[1.05] sm:text-5xl lg:text-[3.4rem]">
                   A lifelike version of you that talks, remembers, and sings.
                 </h1>
 
@@ -91,8 +91,25 @@ export default async function HomePage() {
                 </Link>
               </div>
 
+              {/* Instant conversation starters deep-linking into /u/harshal */}
+              <div className="flex flex-wrap items-center gap-2">
+                {[
+                  'What are you building right now?',
+                  'Tell me about your GPU stack',
+                  'Walk me through your origin story',
+                ].map((prompt) => (
+                  <Link
+                    key={prompt}
+                    href={`/u/${FEATURED_HANDLE}?prompt=${encodeURIComponent(prompt)}`}
+                    className="rounded-full border border-hairline bg-chassis px-3 py-1 text-xs text-ink-secondary transition-colors duration-150 ease-detent hover:border-signal hover:text-ink-primary"
+                  >
+                    {prompt}
+                  </Link>
+                ))}
+              </div>
+
               {/* Honest live response indicator */}
-              <div className="border-t border-hairline pt-6">
+              <div className="border-t border-hairline pt-5">
                 {hasMeasuredLatency ? (
                   <div className="grid grid-cols-3 gap-6 font-mono">
                     <div>
@@ -124,25 +141,35 @@ export default async function HomePage() {
                     </div>
                   </div>
                 ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div className="flex items-center gap-2.5">
-                      <span
-                        className="h-2 w-2 rounded-full bg-state-warn"
-                        aria-hidden="true"
-                      />
-                      <span className="font-mono text-xs font-medium uppercase tracking-[0.06em] text-state-warn">
-                        Live benchmark collecting
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className="h-2 w-2 rounded-full bg-state-warn"
+                          aria-hidden="true"
+                        />
+                        <span className="font-mono text-xs font-medium uppercase tracking-[0.06em] text-state-warn">
+                          Live benchmark collecting
+                        </span>
+                      </div>
+                      <span className="font-mono text-xs tabular-nums text-ink-secondary">
+                        {sampleCount} / {MIN_BENCHMARK_SAMPLES} samples recorded
                       </span>
                     </div>
-                    <span className="font-mono text-xs tabular-nums text-ink-secondary">
-                      {sampleCount} / {MIN_BENCHMARK_SAMPLES} samples recorded
-                    </span>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-well">
+                      <div
+                        className="h-full rounded-full bg-state-warn transition-[width] duration-300 ease-detent"
+                        style={{
+                          width: `${Math.min(100, Math.round((sampleCount / MIN_BENCHMARK_SAMPLES) * 100))}%`,
+                        }}
+                      />
+                    </div>
                   </div>
                 )}
               </div>
             </div>
 
-            <div className="lg:col-span-6">
+            <div className="mx-auto w-full max-w-[380px] lg:col-span-6 lg:max-w-[400px] lg:justify-self-end">
               <LandingStageClient
                 persona={personaRes}
                 avatar={avatarRes}

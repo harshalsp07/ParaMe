@@ -75,6 +75,8 @@ export interface TwinStageProps {
   alt?: string;
   /** `'framed'` keeps the 4:5 portrait frame with VU bar; `'call'` fills the full call viewport. */
   variant?: 'framed' | 'call';
+  /** Defers heavy 3D WebGL bundle import until user interaction or post-load idle (improves LCP/TBT/JS budget). */
+  deferEngineUntilInteraction?: boolean;
   sceneId?: SceneId | string;
   className?: string;
 }
@@ -115,6 +117,7 @@ export function TwinStage({
   rendererOverride,
   alt,
   variant = 'framed',
+  deferEngineUntilInteraction = false,
   sceneId = 'warm_atelier',
   className,
 }: TwinStageProps) {
@@ -149,6 +152,60 @@ export function TwinStage({
   const [firstFrameReady, setFirstFrameReady] = React.useState(false);
   const [telemetry, setTelemetry] = React.useState<RendererStats | null>(null);
   const [probeResolved, setProbeResolved] = React.useState(false);
+  const [engineActivated, setEngineActivated] = React.useState(!deferEngineUntilInteraction);
+
+  // When deferred, wake the 3D engine immediately on any user intent or after post-load idle.
+  React.useEffect(() => {
+    if (engineActivated || !deferEngineUntilInteraction || typeof window === 'undefined') {
+      return undefined;
+    }
+    let activated = false;
+    let fallbackTimer: number | null = null;
+    const activate = () => {
+      if (activated) {
+        return;
+      }
+      activated = true;
+      setEngineActivated(true);
+      cleanup();
+    };
+    const events: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'pointermove',
+      'touchstart',
+      'keydown',
+      'scroll',
+    ];
+    const onLoad = () => {
+      fallbackTimer = window.setTimeout(activate, 6000);
+    };
+    const cleanup = () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, activate);
+      }
+      window.removeEventListener('load', onLoad);
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+    for (const ev of events) {
+      window.addEventListener(ev, activate, { passive: true, once: true });
+    }
+    if (document.readyState === 'complete') {
+      onLoad();
+    } else {
+      window.addEventListener('load', onLoad, { once: true });
+    }
+    return cleanup;
+  }, [engineActivated, deferEngineUntilInteraction]);
+
+  // Also wake immediately if the twin becomes active (talk/chat/sing/listening).
+  React.useEffect(() => {
+    if (!engineActivated && mode !== 'idle') {
+      setEngineActivated(true);
+    }
+  }, [engineActivated, mode]);
 
   // Resolve client capabilities once per asset kind / override change.
   React.useEffect(() => {
@@ -197,7 +254,7 @@ export function TwinStage({
 
   // Persistent renderer + single requestAnimationFrame loop.
   React.useEffect(() => {
-    if (!probeResolved) {
+    if (!probeResolved || !engineActivated) {
       return;
     }
     const host = canvasHostRef.current;
@@ -405,7 +462,7 @@ export function TwinStage({
       }
       onCanvasReadyRef.current?.(null);
     };
-  }, [probeResolved, activeKind, assetKind, assetUrl, assetIrisUrl, assetPreviewUrl, fallbackGlbUrl]);
+  }, [probeResolved, engineActivated, activeKind, assetKind, assetUrl, assetIrisUrl, assetPreviewUrl, fallbackGlbUrl]);
 
   const handlePointerMove = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -434,6 +491,7 @@ export function TwinStage({
   const isActive = mode === 'speaking' || mode === 'singing' || mode === 'listening';
 
   if (variant === 'call') {
+    const isPortraitStage = true;
     return (
       <div className={cn('relative h-full w-full overflow-hidden bg-void', className)}>
         <div
@@ -454,7 +512,7 @@ export function TwinStage({
             handlePointerLeave();
             setPointerOffset({ x: 0, y: 0 });
           }}
-          className="relative h-full w-full overflow-hidden bg-void"
+          className="relative flex h-full w-full items-center justify-center overflow-hidden bg-void px-4 pb-24 pt-16 sm:px-8 sm:pb-28 sm:pt-20"
           style={
             rimLight
               ? ({
@@ -464,92 +522,130 @@ export function TwinStage({
               : undefined
           }
         >
-          {/* Real layered studio backdrop (Poly Haven CC0 + atmosphere + solar mirror) */}
+          {/* Full-bleed layered studio backdrop (Poly Haven CC0 + atmosphere + solar mirror) */}
           <SceneBackdrop
             sceneId={sceneId}
             pointerOffset={pointerOffset}
             onRimLightingChange={setRimLight}
           />
 
-          {/* Subtle warm edge rim light tint derived from sampled backdrop edges */}
+          {/* Calibrated edge rim light ambience derived from sampled backdrop */}
           {rimLight && (
             <div
               aria-hidden="true"
               className="pointer-events-none absolute inset-0 z-[1]"
               style={{
-                background: `radial-gradient(ellipse 40% 60% at 14% 48%, color-mix(in srgb, ${rimLight.uRimLeftColor} ${Math.round(rimLight.uRimLeftIntensity * 100)}%, transparent) 0%, transparent 70%), radial-gradient(ellipse 40% 60% at 86% 48%, color-mix(in srgb, ${rimLight.uRimRightColor} ${Math.round(rimLight.uRimRightIntensity * 100)}%, transparent) 0%, transparent 70%)`,
+                background: `radial-gradient(ellipse 46% 65% at 14% 48%, color-mix(in srgb, ${rimLight.uRimLeftColor} ${Math.round(rimLight.uRimLeftIntensity * 100)}%, transparent) 0%, transparent 72%), radial-gradient(ellipse 46% 65% at 86% 48%, color-mix(in srgb, ${rimLight.uRimRightColor} ${Math.round(rimLight.uRimRightIntensity * 100)}%, transparent) 0%, transparent 72%)`,
               }}
             />
           )}
-          {/* Subtle cinema portrait reticle corners inset from viewport edges */}
-          <span
-            aria-hidden="true"
-            className={cn(
-              'pointer-events-none absolute left-4 top-16 z-10 h-4 w-4 border-l border-t transition-colors duration-200 ease-detent sm:left-6',
-              isActive ? 'border-signal' : 'border-strong'
-            )}
-          />
-          <span
-            aria-hidden="true"
-            className={cn(
-              'pointer-events-none absolute right-4 top-16 z-10 h-4 w-4 border-r border-t transition-colors duration-200 ease-detent sm:right-6',
-              isActive ? 'border-signal' : 'border-strong'
-            )}
-          />
-          <span
-            aria-hidden="true"
-            className={cn(
-              'pointer-events-none absolute bottom-24 left-4 z-10 h-4 w-4 border-b border-l transition-colors duration-200 ease-detent sm:left-6',
-              isActive ? 'border-signal' : 'border-strong'
-            )}
-          />
-          <span
-            aria-hidden="true"
-            className={cn(
-              'pointer-events-none absolute bottom-24 right-4 z-10 h-4 w-4 border-b border-r transition-colors duration-200 ease-detent sm:right-6',
-              isActive ? 'border-signal' : 'border-strong'
-            )}
-          />
 
-          {/* Persistent full-bleed WebGL mounting node */}
+          {/* Soft vignette scrims keeping top bar and dock legible */}
           <div
-            ref={canvasHostRef}
-            className="absolute inset-0 z-[2] h-full w-full transition-opacity duration-[220ms] ease-detent"
-            style={{ opacity: firstFrameReady ? 1 : 0 }}
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 z-[2] h-28 bg-gradient-to-b from-[color-mix(in_srgb,var(--bg-void)_82%,transparent)] to-transparent"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-[2] h-40 bg-gradient-to-t from-[color-mix(in_srgb,var(--bg-void)_88%,transparent)] via-[color-mix(in_srgb,var(--bg-void)_52%,transparent)] to-transparent"
           />
 
-          {/* Seamless studio poster WebP matching the live camera crop */}
-          {asset.previewUrl ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={asset.previewUrl}
-              alt={alt ?? ''}
-              fetchPriority="high"
-              loading="eager"
-              decoding="sync"
-              className="pointer-events-none absolute inset-0 z-[2] h-full w-full object-contain object-center transition-opacity duration-[220ms] ease-detent"
-              style={{ opacity: firstFrameReady ? 0 : 1 }}
-            />
-          ) : (
+          {/* Cinema Portrait Aperture: eliminates harsh black vertical cuts and lets live transparent 3D splat sit in the room */}
+          {isPortraitStage && (
             <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-[2] flex items-center justify-center caliper-dot-grid transition-opacity duration-[220ms] ease-detent"
-              style={{ opacity: firstFrameReady ? 0 : 1 }}
+              className={cn(
+                'relative z-[4] flex h-auto w-full max-w-[380px] max-h-full aspect-[4/5] items-center justify-center overflow-hidden rounded-[22px] border transition-[border-color,box-shadow,background-color] duration-300 ease-detent sm:h-full sm:w-auto sm:max-w-full sm:max-h-[680px]',
+                isActive
+                  ? 'border-[color-mix(in_srgb,var(--accent-signal)_58%,transparent)] shadow-[0_28px_80px_rgba(0,0,0,0.45),0_2px_0_rgba(255,255,255,0.06)_inset]'
+                  : firstFrameReady
+                    ? 'border-[rgba(242,239,230,0.06)] shadow-none'
+                    : 'border-strong shadow-[0_24px_72px_rgba(0,0,0,0.44),0_1px_0_rgba(255,255,255,0.05)_inset]'
+              )}
+              style={{
+                backgroundColor: firstFrameReady ? 'transparent' : '#0B0B0A',
+                ...(energy > 0.02
+                  ? {
+                      boxShadow: `0 28px 80px rgba(0,0,0,0.56), 0 0 0 ${Math.min(2, Math.round(energy * 3))}px color-mix(in srgb, var(--accent-signal) ${Math.round(Math.min(55, 22 + energy * 45))}%, transparent)`,
+                    }
+                  : {}),
+              }}
             >
-              <span className="caliper-label">STAGE READY</span>
+              {/* Subtle corner caliper ticks inside portrait frame */}
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute left-3 top-3 z-20 h-3 w-3 border-l border-t transition-colors duration-200 ease-detent',
+                  isActive ? 'border-signal' : 'border-strong'
+                )}
+              />
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute right-3 top-3 z-20 h-3 w-3 border-r border-t transition-colors duration-200 ease-detent',
+                  isActive ? 'border-signal' : 'border-strong'
+                )}
+              />
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute bottom-3 left-3 z-20 h-3 w-3 border-b border-l transition-colors duration-200 ease-detent',
+                  isActive ? 'border-signal' : 'border-strong'
+                )}
+              />
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute bottom-3 right-3 z-20 h-3 w-3 border-b border-r transition-colors duration-200 ease-detent',
+                  isActive ? 'border-signal' : 'border-strong'
+                )}
+              />
+
+              {/* Subtle matching room warmth behind transparent WebGL splat */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-0 transition-opacity duration-300 ease-detent"
+                style={{
+                  opacity: firstFrameReady ? 0 : 0.72,
+                  background: `radial-gradient(ellipse 85% 75% at 50% 35%, color-mix(in srgb, ${rimLight?.uRimLeftColor ?? '#C8A27A'} 18%, #161614) 0%, #0B0B0A 82%)`,
+                }}
+              />
+
+              {/* Persistent WebGL mounting node */}
+              <div
+                ref={canvasHostRef}
+                className="absolute inset-0 z-[2] h-full w-full transition-opacity duration-[220ms] ease-detent"
+                style={{ opacity: firstFrameReady ? 1 : 0 }}
+              />
+
+              {/* Seamless studio poster WebP matching the live camera crop */}
+              {asset.previewUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={asset.previewUrl}
+                  alt={alt ?? ''}
+                  fetchPriority="high"
+                  loading="eager"
+                  decoding="sync"
+                  className="pointer-events-none absolute inset-0 z-[1] h-full w-full object-cover object-top transition-opacity duration-[220ms] ease-detent"
+                  style={{ opacity: firstFrameReady ? 0 : 1 }}
+                />
+              ) : (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 z-[1] flex items-center justify-center caliper-dot-grid transition-opacity duration-[220ms] ease-detent"
+                  style={{ opacity: firstFrameReady ? 0 : 1 }}
+                >
+                  <span className="caliper-label">STAGE READY</span>
+                </div>
+              )}
+
+              {/* Subtle bottom inner scrim to ground shoulders smoothly */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] h-16 bg-gradient-to-t from-[rgba(11,11,10,0.44)] to-transparent"
+              />
             </div>
           )}
-
-          {/* Soft bottom legibility scrim so live captions and call dock sit effortlessly */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] h-48 bg-gradient-to-t from-void via-[color-mix(in_srgb,var(--bg-void)_72%,transparent)] to-transparent"
-          />
-          {/* Subtle top legibility scrim */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 z-[3] h-24 bg-gradient-to-b from-[color-mix(in_srgb,var(--bg-void)_80%,transparent)] to-transparent"
-          />
 
           {showTelemetry && (
             <div className="pointer-events-none absolute right-5 top-20 z-20">
@@ -565,22 +661,64 @@ export function TwinStage({
     <div className={cn('w-full', className)}>
       <ReticleFrame
         active={isActive}
-        className="overflow-hidden border border-hairline bg-void"
+        className="overflow-hidden rounded-[var(--radius-card)] border border-hairline bg-void"
       >
         <div
           ref={stageRef}
-          onPointerMove={handlePointerMove}
-          onPointerLeave={handlePointerLeave}
+          onPointerMove={(e) => {
+            handlePointerMove(e);
+            if (!reducedMotionRef.current && stageRef.current) {
+              const rect = stageRef.current.getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) {
+                setPointerOffset({
+                  x: clampNdc(((e.clientX - rect.left) / rect.width) * 2 - 1),
+                  y: clampNdc(((e.clientY - rect.top) / rect.height) * 2 - 1),
+                });
+              }
+            }
+          }}
+          onPointerLeave={() => {
+            handlePointerLeave();
+            setPointerOffset({ x: 0, y: 0 });
+          }}
           className="relative aspect-[4/5] w-full overflow-hidden bg-well"
         >
+          {/* Real studio backdrop behind the framed twin preview (responds live to sceneId!) */}
+          <SceneBackdrop
+            sceneId={sceneId}
+            pointerOffset={pointerOffset}
+            onRimLightingChange={setRimLight}
+          />
+
+          {/* Subtle dark scrim under poster so lighten blend preserves dark hair against bright windows */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-[1] transition-opacity duration-300 ease-detent"
+            style={{
+              backgroundColor: 'rgba(11, 11, 10, 0.38)',
+              opacity: firstFrameReady ? 0 : 1,
+            }}
+          />
+
+          {/* Subtle warm edge rim light tint derived from sampled scene */}
+          {rimLight && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-[1]"
+              style={{
+                background: `radial-gradient(ellipse 65% 58% at 22% 42%, color-mix(in srgb, ${rimLight.uRimLeftColor} ${Math.round(rimLight.uRimLeftIntensity * 90)}%, transparent) 0%, transparent 72%), radial-gradient(ellipse 65% 58% at 78% 42%, color-mix(in srgb, ${rimLight.uRimRightColor} ${Math.round(rimLight.uRimRightIntensity * 90)}%, transparent) 0%, transparent 72%)`,
+              }}
+            />
+          )}
+
           {/* Persistent WebGL mounting node; cross-fades in once first frame renders */}
           <div
             ref={canvasHostRef}
-            className="absolute inset-0 h-full w-full transition-opacity duration-[180ms] ease-detent"
+            className="absolute inset-0 z-[3] h-full w-full transition-opacity duration-[180ms] ease-detent"
             style={{ opacity: firstFrameReady ? 1 : 0 }}
           />
 
-          {/* Immediate eager LCP poster WebP; cross-fades out over 180ms */}
+          {/* Immediate eager LCP poster WebP; uses lighten blend over dark room until live transparent splat mounts */}
           {asset.previewUrl ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
@@ -589,17 +727,35 @@ export function TwinStage({
               fetchPriority="high"
               loading="eager"
               decoding="sync"
-              className="pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-[180ms] ease-detent"
-              style={{ opacity: firstFrameReady ? 0 : 1 }}
+              className="pointer-events-none absolute inset-0 z-[2] h-full w-full object-cover object-top transition-opacity duration-[180ms] ease-detent"
+              style={{
+                opacity: firstFrameReady ? 0 : 1,
+              }}
             />
           ) : (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 flex items-center justify-center bg-well caliper-dot-grid transition-opacity duration-[180ms] ease-detent"
+              className="pointer-events-none absolute inset-0 z-[2] flex items-center justify-center bg-well/60 caliper-dot-grid transition-opacity duration-[180ms] ease-detent"
               style={{ opacity: firstFrameReady ? 0 : 1 }}
             >
               <span className="caliper-label">STAGE READY</span>
             </div>
+          )}
+
+          {/* Subtle bottom vignette + scene-derived rim wash inside portrait frame */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-[4] h-16 bg-gradient-to-t from-[rgba(11,11,10,0.58)] to-transparent"
+          />
+          {rimLight && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-[4] transition-opacity duration-300 ease-detent"
+              style={{
+                boxShadow: `inset 0 0 64px color-mix(in srgb, ${rimLight.uRimLeftColor} 22%, transparent)`,
+                opacity: firstFrameReady ? 0.35 : 0.65,
+              }}
+            />
           )}
         </div>
       </ReticleFrame>

@@ -1,6 +1,7 @@
 'use client';
 
 import * as React from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import type { Room, RemoteTrack, TranscriptionSegment } from 'livekit-client';
 import { Check, Info, Share2, Sparkles, X } from 'lucide-react';
@@ -23,15 +24,9 @@ import { ErrorBoundary } from '@/components/error-boundary';
 import { TwinStage, type AnimatorHandle, type ModeName } from '@/components/twin/TwinStage';
 import { Captions } from '@/components/twin/Captions';
 import { Dock, type ActivePanel } from '@/components/twin/Dock';
-import { ChatPanel, type ChatMessageItem, type ChatPhase } from '@/components/twin/ChatPanel';
-import { SingPanel } from '@/components/twin/SingPanel';
-import { MemoryCard } from '@/components/twin/MemoryCard';
-import { MemoryDrawer } from '@/components/twin/MemoryDrawer';
-import { NoiseModePill } from '@/components/twin/NoiseModePill';
-import { ScenePicker } from '@/components/twin/ScenePicker';
-import { ClipRecorder } from '@/components/twin/ClipRecorder';
+import type { ChatMessageItem, ChatPhase } from '@/components/twin/ChatPanel';
 import { getSceneById, type SceneId } from '@/lib/twin/scenes';
-import { SpatialRoomAudio } from '@/lib/audio/spatial-room-audio';
+import type { SpatialRoomAudio } from '@/lib/audio/spatial-room-audio';
 import { applyCaliperTheme } from '@/components/ThemeToggle';
 import { parseTwinStateMessage } from '@/lib/twin/protocol';
 import {
@@ -41,6 +36,45 @@ import {
   type NoiseMode,
 } from '@/lib/audio/room-calibration';
 import { cn } from '@/lib/utils';
+
+const PanelLoadingFallback = () => (
+  <div className="flex h-full w-full items-center justify-center bg-chassis p-6">
+    <span className="caliper-label">LOADING</span>
+  </div>
+);
+
+const ChatPanel = dynamic(
+  () => import('@/components/twin/ChatPanel').then((mod) => mod.ChatPanel),
+  { ssr: false, loading: PanelLoadingFallback }
+);
+const SingPanel = dynamic(
+  () => import('@/components/twin/SingPanel').then((mod) => mod.SingPanel),
+  { ssr: false, loading: PanelLoadingFallback }
+);
+const MemoryCard = dynamic(
+  () => import('@/components/twin/MemoryCard').then((mod) => mod.MemoryCard),
+  { ssr: false }
+);
+const MemoryDrawer = dynamic(
+  () => import('@/components/twin/MemoryDrawer').then((mod) => mod.MemoryDrawer),
+  { ssr: false, loading: PanelLoadingFallback }
+);
+const NoiseModePill = dynamic(
+  () => import('@/components/twin/NoiseModePill').then((mod) => mod.NoiseModePill),
+  { ssr: false }
+);
+const ScenePicker = dynamic(
+  () => import('@/components/twin/ScenePicker').then((mod) => mod.ScenePicker),
+  { ssr: false }
+);
+const ClipRecorder = dynamic(
+  () => import('@/components/twin/ClipRecorder').then((mod) => mod.ClipRecorder),
+  { ssr: false }
+);
+const ThemeToggle = dynamic(
+  () => import('@/components/ThemeToggle').then((mod) => mod.ThemeToggle),
+  { ssr: false }
+);
 
 const DEFAULT_FALLBACK_GLB_URL = '/models/default-avatar.glb';
 const IDLE_NUDGE_MS = 20_000;
@@ -172,6 +206,7 @@ export default function PublicTwinClient({
 
   // LiveKit call state
   const [callState, setCallState] = React.useState<'idle' | 'connecting' | 'connected'>('idle');
+  const [callDurationS, setCallDurationS] = React.useState(0);
   const [muted, setMuted] = React.useState(false);
   const [noiseMode, setNoiseMode] = React.useState<NoiseMode>('auto');
   const [ambientDb, setAmbientDb] = React.useState<number | null>(null);
@@ -190,6 +225,10 @@ export default function PublicTwinClient({
   const [showScenePopover, setShowScenePopover] = React.useState(false);
   const stageCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const getStageCanvas = React.useCallback(() => stageCanvasRef.current, []);
+  const getTwinAudioStream = React.useCallback(
+    () => voiceBusRef.current?.getActiveAudioStream() ?? null,
+    []
+  );
   const handleShareTwin = React.useCallback(async () => {
     if (typeof window === 'undefined') return;
     try {
@@ -360,6 +399,15 @@ export default function PublicTwinClient({
     if (callState !== 'idle') {
       setShowTalkReadyPrompt(false);
     }
+    if (callState !== 'connected') {
+      setCallDurationS(0);
+      return;
+    }
+    const started = Date.now();
+    const id = window.setInterval(() => {
+      setCallDurationS(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
   }, [callState]);
 
   // Persist scene choice & honor ?scene= / ?theme= URL parameters
@@ -398,45 +446,55 @@ export default function PublicTwinClient({
     [handle]
   );
 
-  // Opt-in SpatialRoomAudio: loads IR & ambient loop lazily only when toggled on
+  // Opt-in SpatialRoomAudio: loads module, IR & ambient loop lazily only when toggled on
   React.useEffect(() => {
     if (!ambienceEnabled) {
       spatialAudioRef.current?.stopAmbient();
       return;
     }
     let cancelled = false;
-    try {
-      const AudioCtor =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtor) {
-        return;
-      }
-      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-        audioCtxRef.current = new AudioCtor();
-      }
-      const ctx = audioCtxRef.current;
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
-      }
-      if (!spatialAudioRef.current) {
-        spatialAudioRef.current = new SpatialRoomAudio(ctx);
-      }
-      const cfg = getSceneById(sceneId);
-      const bus = spatialAudioRef.current;
-      if (cfg.irUrl) {
-        void bus.loadImpulseResponse(cfg.irUrl).catch(() => {});
-      }
-      if (cfg.ambientLoopUrl) {
-        void bus.loadAmbientLoop(cfg.ambientLoopUrl).catch(() => {
-          if (!cancelled) {
-            setAmbienceEnabled(false);
+    void (async () => {
+      try {
+        const AudioCtor =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtor) {
+          return;
+        }
+        if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+          audioCtxRef.current = new AudioCtor();
+        }
+        const ctx = audioCtxRef.current;
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        if (!spatialAudioRef.current) {
+          const { SpatialRoomAudio: SpatialRoomAudioCtor } = await import(
+            '@/lib/audio/spatial-room-audio'
+          );
+          if (cancelled) {
+            return;
           }
-        });
+          spatialAudioRef.current = new SpatialRoomAudioCtor(ctx);
+        }
+        const cfg = getSceneById(sceneId);
+        const bus = spatialAudioRef.current;
+        if (cfg.irUrl) {
+          void bus.loadImpulseResponse(cfg.irUrl).catch(() => {});
+        }
+        if (cfg.ambientLoopUrl) {
+          void bus.loadAmbientLoop(cfg.ambientLoopUrl).catch(() => {
+            if (!cancelled) {
+              setAmbienceEnabled(false);
+            }
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setAmbienceEnabled(false);
+        }
       }
-    } catch {
-      setAmbienceEnabled(false);
-    }
+    })();
     return () => {
       cancelled = true;
     };
@@ -1192,6 +1250,23 @@ export default function PublicTwinClient({
               if (ev.session_id) {
                 setSessionId(ev.session_id);
               }
+              const totalMs =
+                typeof ev.timings_ms?.total_ms === 'number'
+                  ? ev.timings_ms.total_ms
+                  : typeof ev.timings_ms?.llm_ttft_ms === 'number'
+                    ? ev.timings_ms.llm_ttft_ms
+                    : undefined;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === twinMsgId
+                    ? {
+                        ...m,
+                        ...(ev.provider ? { provider: ev.provider } : {}),
+                        ...(totalMs !== undefined ? { latencyMs: totalMs } : {}),
+                      }
+                    : m
+                )
+              );
             } else if (ev.type === 'error') {
               setChatError(ev.detail);
             }
@@ -1411,6 +1486,7 @@ export default function PublicTwinClient({
           <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
             <Link
               href="/"
+              prefetch={false}
               className="shrink-0 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-muted transition-colors duration-150 ease-detent hover:text-ink-primary"
             >
               ParaMe
@@ -1471,6 +1547,7 @@ export default function PublicTwinClient({
           >
             <TwinStage
               variant="call"
+              deferEngineUntilInteraction
               asset={stageAsset}
               fallbackGlbUrl={fallbackGlbUrl}
               animator={animatorProxyRef.current!}
@@ -1489,16 +1566,17 @@ export default function PublicTwinClient({
         )}
 
         {/* Minimal floating top bar */}
-        <header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4">
-          <div className="pointer-events-auto relative flex min-w-0 items-center gap-2.5 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-3.5 py-1.5 backdrop-blur-md">
+        <header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 px-3 py-3 sm:gap-3 sm:px-6 sm:py-4">
+          <div className="pointer-events-auto relative flex min-w-0 max-w-[58%] shrink items-center gap-2 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_82%,transparent)] px-3 py-1.5 backdrop-blur-md sm:max-w-none sm:gap-2.5 sm:px-3.5">
             <Link
               href="/"
+              prefetch={false}
               className="shrink-0 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-ink-muted transition-colors duration-150 ease-detent hover:text-ink-primary"
             >
               ParaMe
             </Link>
-            <span aria-hidden="true" className="h-3 w-px bg-border-hairline" />
-            <h1 className="truncate text-[13px] font-semibold text-ink-primary">
+            <span aria-hidden="true" className="h-3 w-px shrink-0 bg-border-hairline" />
+            <h1 className="min-w-0 truncate text-[12.5px] font-semibold text-ink-primary sm:text-[13px]">
               {displayName}
             </h1>
             <span className="hidden truncate font-mono text-[11px] text-ink-muted sm:inline">
@@ -1544,15 +1622,18 @@ export default function PublicTwinClient({
                   </button>
                 </div>
                 <p className="mt-2.5 text-[13px] leading-relaxed text-ink-secondary">{bio}</p>
+                <p className="mt-3 border-t border-hairline pt-2.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
+                  Keys: T talk · M mute · Space stop/PTT · Esc close
+                </p>
               </div>
             )}
           </div>
 
-          <div className="pointer-events-auto relative flex shrink-0 items-center gap-2">
+          <div className="pointer-events-auto relative flex shrink-0 items-center gap-1.5 sm:gap-2">
             {(callState === 'connected' || mode !== 'idle') && (
               <span
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] backdrop-blur-md',
+                  'hidden items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] backdrop-blur-md sm:inline-flex',
                   callState === 'connected' || mode === 'speaking' || mode === 'singing'
                     ? 'border-[color-mix(in_srgb,var(--state-live)_45%,transparent)] bg-[color-mix(in_srgb,var(--bg-void)_80%,transparent)] text-state-live'
                     : mode === 'thinking'
@@ -1573,7 +1654,7 @@ export default function PublicTwinClient({
                 />
                 {callState === 'connected' && mode === 'idle' ? 'LIVE' : MODE_BADGE_TEXT[mode]}
                 {energyPct > 0 && (
-                  <span className="hidden tabular-nums opacity-80 sm:inline">
+                  <span className="tabular-nums opacity-80">
                     {String(energyPct).padStart(2, '0')}%
                   </span>
                 )}
@@ -1589,7 +1670,7 @@ export default function PublicTwinClient({
                   setShowAboutPopover(false);
                 }}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] backdrop-blur-md transition-colors',
+                  'inline-flex items-center gap-1.5 rounded-full border px-2 py-1 font-mono text-[10px] uppercase tracking-[0.08em] backdrop-blur-md transition-colors sm:px-2.5',
                   showScenePopover
                     ? 'border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_92%,transparent)] text-ink-primary'
                     : 'border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] text-ink-secondary hover:border-strong hover:text-ink-primary'
@@ -1599,17 +1680,19 @@ export default function PublicTwinClient({
                 <span className="hidden sm:inline">Scene</span>
               </button>
             )}
+            {!isEmbed && !compact && callState === 'connected' && (
+              <ClipRecorder
+                getCanvas={getStageCanvas}
+                getAudioStream={getTwinAudioStream}
+                className="hidden md:inline-flex"
+              />
+            )}
             {!isEmbed && !compact && (
-              <>
-                <ClipRecorder
-                  getCanvas={getStageCanvas}
-                  className="hidden sm:inline-flex"
-                />
-                <button
+              <button
                   type="button"
                   onClick={() => void handleShareTwin()}
                   aria-label="Share twin link"
-                  className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-secondary backdrop-blur-md transition-colors hover:border-strong hover:text-ink-primary"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-secondary backdrop-blur-md transition-colors hover:border-strong hover:text-ink-primary sm:px-2.5"
                 >
                   {shareCopied ? (
                     <>
@@ -1623,7 +1706,6 @@ export default function PublicTwinClient({
                     </>
                   )}
                 </button>
-              </>
             )}
             <span
               title={
@@ -1631,28 +1713,32 @@ export default function PublicTwinClient({
                   ? 'AI Twin · AudioSeal provenance enabled'
                   : 'AI Twin · Spoken & visual disclosure active'
               }
-              className="inline-flex items-center rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary backdrop-blur-md"
+              className="inline-flex items-center rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-void)_78%,transparent)] px-2 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-ink-secondary backdrop-blur-md sm:px-2.5"
             >
-              AI TWIN
+              <span className="sm:hidden">AI</span>
+              <span className="hidden sm:inline">AI TWIN</span>
             </span>
             {showScenePopover && !compact && (
               <div
                 role="dialog"
                 aria-label="Room scene and ambience"
-                className="absolute right-0 top-full mt-2 z-40 rounded-[var(--radius-card)] border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_94%,transparent)] p-2.5 shadow-2xl backdrop-blur-md"
+                className="absolute right-0 top-full mt-2 z-40 w-[290px] rounded-[var(--radius-card)] border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_96%,transparent)] p-3 shadow-2xl backdrop-blur-md sm:w-[320px]"
               >
-                <div className="mb-2 flex items-center justify-between gap-4 px-1">
+                <div className="mb-2.5 flex items-center justify-between gap-4 px-0.5">
                   <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
                     Room &amp; Ambience
                   </span>
-                  <button
-                    type="button"
-                    aria-label="Close scene menu"
-                    onClick={() => setShowScenePopover(false)}
-                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-ink-muted hover:bg-raised hover:text-ink-primary"
-                  >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <ThemeToggle compact />
+                    <button
+                      type="button"
+                      aria-label="Close scene menu"
+                      onClick={() => setShowScenePopover(false)}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-full text-ink-muted hover:bg-raised hover:text-ink-primary"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
                 <ScenePicker
                   activeSceneId={sceneId}
@@ -1662,19 +1748,19 @@ export default function PublicTwinClient({
                     handleSelectScene(next);
                     publishTwinState({ type: 'scene_switch', scene_id: next, transition_ms: 1200 });
                   }}
-                  className="max-w-[280px] rounded-[var(--radius-control)] border-0 bg-transparent p-0 backdrop-blur-none sm:max-w-none"
+                  className="rounded-none border-0 bg-transparent p-0 backdrop-blur-none"
                 />
               </div>
             )}
           </div>
         </header>
 
-        {/* Contextual banners (returning visitor, ?action=talk, call errors) */}
-        <div className="pointer-events-none absolute inset-x-0 top-16 z-20 mx-auto flex max-w-lg flex-col items-center gap-2 px-4">
+        {/* Contextual banners tucked cleanly below the top-left bar (never across the twin's face) */}
+        <div className="pointer-events-none absolute left-3 top-[58px] z-20 flex max-w-[calc(100%-24px)] flex-col items-start gap-2 sm:left-6 sm:top-[64px] sm:max-w-sm">
           {showReturningGreeting && (
             <div
               role="status"
-              className="pointer-events-auto flex w-full items-center justify-between gap-3 rounded-full border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_90%,transparent)] px-4 py-2 text-[12px] text-ink-secondary backdrop-blur-md"
+              className="pointer-events-auto flex items-center justify-between gap-3 rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_92%,transparent)] px-3.5 py-1.5 text-[11.5px] text-ink-secondary shadow-lg backdrop-blur-md"
             >
               <span>{RETURNING_VISITOR_GREETING}</span>
               <button
@@ -1683,7 +1769,7 @@ export default function PublicTwinClient({
                 aria-label="Dismiss greeting"
                 className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-ink-muted hover:text-ink-primary"
               >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <X className="h-3 w-3" aria-hidden="true" />
               </button>
             </div>
           )}
@@ -1691,7 +1777,7 @@ export default function PublicTwinClient({
           {showTalkReadyPrompt && callState === 'idle' && (
             <div
               role="status"
-              className="pointer-events-auto flex w-full items-center justify-between gap-3 rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_90%,transparent)] px-4 py-2 text-[12px] text-ink-primary backdrop-blur-md"
+              className="pointer-events-auto flex items-center justify-between gap-3 rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_92%,transparent)] px-3.5 py-1.5 text-[11.5px] text-ink-primary shadow-lg backdrop-blur-md"
             >
               <span>Ready to talk — press Talk or T</span>
               <button
@@ -1700,7 +1786,7 @@ export default function PublicTwinClient({
                 aria-label="Dismiss talk prompt"
                 className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-ink-muted hover:text-ink-primary"
               >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <X className="h-3 w-3" aria-hidden="true" />
               </button>
             </div>
           )}
@@ -1708,7 +1794,7 @@ export default function PublicTwinClient({
           {callError && (
             <div
               role="alert"
-              className="pointer-events-auto w-full rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_45%,transparent)] bg-[color-mix(in_srgb,var(--bg-void)_88%,transparent)] px-4 py-2 text-center text-[12px] text-state-error backdrop-blur-md"
+              className="pointer-events-auto rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_45%,transparent)] bg-[color-mix(in_srgb,var(--bg-void)_90%,transparent)] px-3.5 py-2 text-[11.5px] text-state-error shadow-lg backdrop-blur-md"
             >
               {callError}
             </div>
@@ -1755,12 +1841,16 @@ export default function PublicTwinClient({
           <div className="pointer-events-auto max-w-full">
             <Dock
               callState={callState}
+              callDurationS={callDurationS}
               muted={muted}
               canStop={canStop}
               activePanel={activePanel}
               memoryCount={memories.length}
               onToggleTalk={() => void handleToggleTalk()}
-              onTalkHover={() => void api.voiceWarm(handle)}
+              onTalkHover={() => {
+                void api.voiceWarm(handle);
+                void import('livekit-client').catch(() => undefined);
+              }}
               onToggleMute={() => void handleToggleMute()}
               onStop={handleStop}
               onSelectPanel={(next) => {
@@ -1788,6 +1878,18 @@ export default function PublicTwinClient({
               }}
               onSend={(text) => void handleSendMessage(text)}
               onStop={handleStop}
+              onRetry={() => {
+                for (let i = messages.length - 1; i >= 0; i -= 1) {
+                  if (messages[i].sender === 'user' && messages[i].text.trim()) {
+                    void handleSendMessage(messages[i].text);
+                    break;
+                  }
+                }
+              }}
+              onEditResend={(msg) => {
+                setChatInput(msg.text);
+                setIsTyping(msg.text.trim().length > 0);
+              }}
               onTypingChange={setIsTyping}
               isStreaming={isStreaming}
               phase={chatPhase}
@@ -1797,7 +1899,6 @@ export default function PublicTwinClient({
               showIdleNudge={showIdleNudge}
               onSelectMemory={(mem) => {
                 setActiveMemoryCard(mem);
-                setActivePanel('memories');
               }}
               onFeedback={(msg, verdict) => {
                 setMessages((prev) =>
@@ -1817,6 +1918,8 @@ export default function PublicTwinClient({
                 const oldSid = sessionId;
                 setSessionId(null);
                 setChatError(null);
+                setCaptionText('');
+                setActiveMemoryCard(null);
                 setMessages([
                   {
                     id: 'welcome',
@@ -1832,6 +1935,8 @@ export default function PublicTwinClient({
                 handleStop();
                 setSessionId(null);
                 setChatError(null);
+                setCaptionText('');
+                setActiveMemoryCard(null);
                 setMessages([
                   {
                     id: 'welcome',

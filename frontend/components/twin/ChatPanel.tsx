@@ -5,6 +5,9 @@ import {
   ArrowDown,
   Check,
   Copy,
+  Mic,
+  MicOff,
+  Pencil,
   RotateCcw,
   Send,
   Square,
@@ -28,6 +31,8 @@ export interface ChatMessageItem {
   memories?: MemoryRecord[];
   source?: 'text' | 'voice';
   feedback?: 'like_me' | 'ai_slop';
+  provider?: string;
+  latencyMs?: number;
 }
 
 export interface ChatPanelProps {
@@ -37,6 +42,8 @@ export interface ChatPanelProps {
   onInputChange: (value: string) => void;
   onSend: (text: string) => void;
   onStop?: () => void;
+  onRetry?: () => void;
+  onEditResend?: (message: ChatMessageItem) => void;
   onTypingChange?: (typing: boolean) => void;
   isStreaming: boolean;
   phase?: ChatPhase;
@@ -61,8 +68,31 @@ const DEFAULT_STARTER_PROMPTS = [
 
 const SCROLL_PIN_THRESHOLD_PX = 48;
 
+type SpeechRecLike = {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+function safeHref(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function renderInlineFormatted(text: string): React.ReactNode {
-  const parts = text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g);
+  const parts = text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g);
   return parts.map((part, idx) => {
     if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
       return (
@@ -81,7 +111,77 @@ function renderInlineFormatted(text: string): React.ReactNode {
         </strong>
       );
     }
+    const linkMatch = part.match(/^\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)$/);
+    if (linkMatch) {
+      const href = safeHref(linkMatch[2]);
+      if (href) {
+        return (
+          <a
+            key={idx}
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            className="text-signal underline underline-offset-2 hover:text-signal-hover"
+          >
+            {linkMatch[1]}
+          </a>
+        );
+      }
+    }
     return part;
+  });
+}
+
+function renderMessageBody(text: string): React.ReactNode {
+  const blocks = text.split(/(```[\s\S]*?```)/g);
+  return blocks.map((block, bIdx) => {
+    if (block.startsWith('```') && block.endsWith('```') && block.length >= 6) {
+      const inner = block.slice(3, -3).replace(/^[a-zA-Z0-9_-]*\n/, '');
+      return (
+        <pre
+          key={bIdx}
+          className="my-2 overflow-x-auto rounded-[8px] border border-hairline bg-void p-2.5 font-mono text-[11.5px] leading-relaxed text-ink-primary"
+        >
+          <code>{inner}</code>
+        </pre>
+      );
+    }
+    const lines = block.split('\n');
+    const out: React.ReactNode[] = [];
+    let listItems: string[] = [];
+    const flushList = (keyPrefix: string) => {
+      if (listItems.length === 0) return;
+      out.push(
+        <ul key={`${keyPrefix}-ul`} className="my-1.5 list-disc space-y-1 pl-4">
+          {listItems.map((li, i) => (
+            <li key={i}>{renderInlineFormatted(li)}</li>
+          ))}
+        </ul>
+      );
+      listItems = [];
+    };
+
+    lines.forEach((line, lIdx) => {
+      const bullet = line.match(/^\s*[-*•]\s+(.*)$/);
+      if (bullet) {
+        listItems.push(bullet[1]);
+        return;
+      }
+      flushList(`${bIdx}-${lIdx}`);
+      if (!line.trim()) {
+        if (lIdx > 0 && lIdx < lines.length - 1) {
+          out.push(<span key={`${bIdx}-${lIdx}-br`} className="block h-2" />);
+        }
+        return;
+      }
+      out.push(
+        <span key={`${bIdx}-${lIdx}-ln`} className="block">
+          {renderInlineFormatted(line)}
+        </span>
+      );
+    });
+    flushList(`${bIdx}-end`);
+    return <React.Fragment key={bIdx}>{out}</React.Fragment>;
   });
 }
 
@@ -99,6 +199,8 @@ export function ChatPanel({
   onInputChange,
   onSend,
   onStop,
+  onRetry,
+  onEditResend,
   onTypingChange,
   isStreaming,
   phase = 'idle',
@@ -116,9 +218,12 @@ export function ChatPanel({
 }: ChatPanelProps) {
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const recognitionRef = React.useRef<SpeechRecLike | null>(null);
   const pinnedToBottomRef = React.useRef(true);
   const [showJumpToLatest, setShowJumpToLatest] = React.useState(false);
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const [dictating, setDictating] = React.useState(false);
+  const [dictateHint, setDictateHint] = React.useState<string | null>(null);
 
   const resolvedStarters =
     starterPrompts && starterPrompts.length > 0
@@ -126,6 +231,12 @@ export function ChatPanel({
       : DEFAULT_STARTER_PROMPTS;
   const hasUserTurn = messages.some((m) => m.sender === 'user');
   const shouldShowStarters = (!hasUserTurn || showIdleNudge) && !isStreaming;
+  const lastUserMsgId = React.useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].sender === 'user') return messages[i].id;
+    }
+    return null;
+  }, [messages]);
 
   const updatePinnedState = React.useCallback(() => {
     const el = scrollRef.current;
@@ -151,6 +262,9 @@ export function ChatPanel({
 
   React.useEffect(() => {
     textareaRef.current?.focus();
+    return () => {
+      recognitionRef.current?.stop();
+    };
   }, []);
 
   // Auto-grow textarea height smoothly up to 140px.
@@ -174,10 +288,14 @@ export function ChatPanel({
     if (!clean || isStreaming) {
       return;
     }
+    if (dictating) {
+      recognitionRef.current?.stop();
+      setDictating(false);
+    }
     pinnedToBottomRef.current = true;
     onTypingChange?.(false);
     onSend(clean);
-  }, [inputValue, isStreaming, onSend, onTypingChange]);
+  }, [inputValue, isStreaming, dictating, onSend, onTypingChange]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -188,6 +306,50 @@ export function ChatPanel({
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       submitCurrent();
+    }
+  };
+
+  const handleToggleDictation = () => {
+    setDictateHint(null);
+    if (dictating) {
+      recognitionRef.current?.stop();
+      setDictating(false);
+      return;
+    }
+    if (typeof window === 'undefined') return;
+    const w = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecLike;
+      webkitSpeechRecognition?: new () => SpeechRecLike;
+    };
+    const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!Ctor) {
+      setDictateHint('Voice dictation needs Chrome/Edge or use Talk for live voice.');
+      return;
+    }
+    const rec = new Ctor();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+    rec.onresult = (ev) => {
+      const parts: string[] = [];
+      for (let i = 0; i < ev.results.length; i += 1) {
+        const piece = ev.results[i]?.[0]?.transcript?.trim();
+        if (piece) parts.push(piece);
+      }
+      if (parts.length > 0) {
+        const joined = parts.join(' ');
+        onInputChange(joined);
+        onTypingChange?.(joined.trim().length > 0);
+      }
+    };
+    rec.onerror = () => setDictating(false);
+    rec.onend = () => setDictating(false);
+    recognitionRef.current = rec;
+    setDictating(true);
+    try {
+      rec.start();
+    } catch {
+      setDictating(false);
     }
   };
 
@@ -214,7 +376,14 @@ export function ChatPanel({
           <span className="caliper-label text-ink-primary">CHAT</span>
           <span
             data-testid="chat-phase-label"
-            className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted"
+            className={cn(
+              'font-mono text-[10px] uppercase tracking-[0.08em]',
+              phase === 'recalling' || phase === 'thinking' || isStreaming
+                ? 'text-state-warn'
+                : phase === 'speaking'
+                  ? 'text-state-live'
+                  : 'text-ink-muted'
+            )}
           >
             {phaseLabel(phase, isStreaming)}
           </span>
@@ -291,7 +460,7 @@ export function ChatPanel({
           >
             <div
               className={cn(
-                'max-w-[85%] rounded-[var(--radius-control)] border px-3.5 py-2.5 text-[13px] leading-relaxed',
+                'max-w-[88%] rounded-[var(--radius-control)] border px-3.5 py-2.5 text-[13px] leading-relaxed',
                 m.sender === 'user'
                   ? 'border-[color-mix(in_srgb,var(--accent-signal)_40%,transparent)] bg-signal-wash text-ink-primary'
                   : 'border-hairline bg-well text-ink-primary'
@@ -301,7 +470,25 @@ export function ChatPanel({
                 <span className="font-mono text-[9px] uppercase tracking-[0.08em] text-ink-muted">
                   {m.sender === 'user' ? 'YOU' : displayName}
                   {m.source === 'voice' ? ' · VOICE' : ''}
+                  {m.sender === 'twin' && typeof m.latencyMs === 'number' && !m.streaming ? (
+                    <span className="ml-1.5 tabular-nums opacity-75">
+                      · {m.provider ? `${m.provider} ` : ''}
+                      {Math.round(m.latencyMs)}ms
+                    </span>
+                  ) : null}
                 </span>
+
+                {m.sender === 'user' && m.id === lastUserMsgId && onEditResend && !isStreaming && (
+                  <button
+                    type="button"
+                    onClick={() => onEditResend(m)}
+                    aria-label="Edit message"
+                    title="Edit & resend"
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] text-ink-muted transition-colors hover:bg-raised hover:text-ink-primary"
+                  >
+                    <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                  </button>
+                )}
 
                 {m.sender === 'twin' && m.id !== 'welcome' && !m.streaming && m.text && (
                   <div className="flex items-center gap-1">
@@ -353,15 +540,15 @@ export function ChatPanel({
                 )}
               </div>
 
-              <p className="whitespace-pre-wrap">
+              <div className="whitespace-pre-wrap break-words">
                 {m.text
-                  ? renderInlineFormatted(m.text)
+                  ? renderMessageBody(m.text)
                   : m.streaming
                     ? phase === 'recalling'
                       ? 'Checking memories…'
                       : 'Thinking…'
                     : ''}
-              </p>
+              </div>
 
               {m.sender === 'twin' && m.memories && m.memories.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-1.5 border-t border-hairline pt-2">
@@ -384,7 +571,7 @@ export function ChatPanel({
         ))}
 
         {shouldShowStarters && (
-          <div className="space-y-2 rounded-[var(--radius-control)] border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_60%,transparent)] p-3">
+          <div className="space-y-2 rounded-[var(--radius-control)] border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_56%,transparent)] p-3">
             <span className="caliper-label block">TRY ASKING</span>
             <div className="flex flex-wrap gap-1.5">
               {resolvedStarters.map((prompt) => (
@@ -395,7 +582,7 @@ export function ChatPanel({
                     pinnedToBottomRef.current = true;
                     onSend(prompt);
                   }}
-                  className="rounded-[var(--radius-badge)] border border-hairline bg-well px-2.5 py-1 text-left text-[11px] text-ink-secondary transition-colors duration-150 ease-detent hover:border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] hover:text-ink-primary"
+                  className="rounded-[var(--radius-badge)] border border-hairline bg-well px-2.5 py-1.5 text-left text-[11.5px] text-ink-secondary transition-colors duration-150 ease-detent hover:border-[color-mix(in_srgb,var(--accent-signal)_60%,transparent)] hover:text-ink-primary"
                 >
                   {prompt}
                 </button>
@@ -407,9 +594,18 @@ export function ChatPanel({
         {error && (
           <div
             role="alert"
-            className="rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_40%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-[12px] text-state-error"
+            className="flex items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--state-error)_40%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-[12px] text-state-error"
           >
-            {error}
+            <span className="min-w-0 flex-1">{error}</span>
+            {onRetry && !isStreaming && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="shrink-0 rounded-[var(--radius-badge)] border border-[color-mix(in_srgb,var(--state-error)_45%,transparent)] px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] hover:bg-[color-mix(in_srgb,var(--state-error)_18%,transparent)]"
+              >
+                Retry
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -426,10 +622,37 @@ export function ChatPanel({
         </button>
       )}
 
+      {dictateHint && (
+        <div className="border-t border-hairline bg-well px-3.5 py-1.5 text-[11px] text-ink-secondary">
+          {dictateHint}
+        </div>
+      )}
+
       <form
         onSubmit={handleSubmit}
-        className="flex items-end gap-2 border-t border-hairline bg-[color-mix(in_srgb,var(--bg-void)_40%,transparent)] p-3"
+        className="flex items-end gap-1.5 border-t border-hairline bg-[color-mix(in_srgb,var(--bg-void)_40%,transparent)] p-3"
       >
+        <button
+          type="button"
+          onClick={handleToggleDictation}
+          disabled={isStreaming}
+          aria-pressed={dictating}
+          aria-label={dictating ? 'Stop dictation' : 'Dictate message'}
+          title={dictating ? 'Stop voice dictation' : 'Dictate with microphone'}
+          className={cn(
+            'inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] border transition-colors duration-150 ease-detent disabled:cursor-not-allowed disabled:opacity-40',
+            dictating
+              ? 'border-signal bg-signal text-signal-ink'
+              : 'border-hairline bg-well text-ink-secondary hover:border-strong hover:text-ink-primary'
+          )}
+        >
+          {dictating ? (
+            <MicOff className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Mic className="h-4 w-4" aria-hidden="true" />
+          )}
+        </button>
+
         <textarea
           ref={textareaRef}
           rows={1}
@@ -439,9 +662,8 @@ export function ChatPanel({
             onTypingChange?.(e.target.value.trim().length > 0);
           }}
           onKeyDown={handleKeyDown}
-          onFocus={() => onTypingChange?.(true)}
           onBlur={() => onTypingChange?.(false)}
-          placeholder={`Ask ${displayName} anything...`}
+          placeholder={dictating ? 'Listening…' : `Ask ${displayName} anything...`}
           className="max-h-[140px] min-h-[40px] flex-1 resize-none rounded-[var(--radius-control)] border border-hairline bg-well px-3 py-2.5 text-[13px] leading-snug text-ink-primary placeholder:text-ink-muted focus:border-signal focus:outline-none"
         />
 
@@ -459,7 +681,7 @@ export function ChatPanel({
             type="submit"
             disabled={!inputValue.trim()}
             aria-label="Send message"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-signal text-signal-ink transition-colors duration-150 ease-detent hover:bg-signal-hover disabled:opacity-40 disabled:cursor-not-allowed"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-signal text-signal-ink transition-colors duration-150 ease-detent hover:bg-signal-hover disabled:border disabled:border-hairline disabled:bg-well disabled:text-ink-muted disabled:cursor-not-allowed"
           >
             <Send className="h-4 w-4" aria-hidden="true" />
           </button>
