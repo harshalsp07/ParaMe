@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -29,9 +30,15 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -41,6 +48,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -85,6 +93,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -113,6 +122,7 @@ import app.parame.capture.capture.CaptureTab
 import app.parame.capture.capture.CapturedBinFrame
 import app.parame.capture.capture.EXPRESSION_MICRO_SCRIPT
 import app.parame.capture.capture.FaceLandmarkAnalyzer
+import app.parame.capture.capture.GaussianSplatCloud
 import app.parame.capture.capture.ImuTracker
 import app.parame.capture.capture.LiveFaceMetrics
 import app.parame.capture.capture.LiveFaceTrackerPip
@@ -128,12 +138,22 @@ import app.parame.capture.livelink.DiscoveredLiveReceiver
 import app.parame.capture.livelink.LiveLinkMdnsBrowser
 import app.parame.capture.livelink.LiveLinkStreamer
 import app.parame.capture.nativebridge.ParameNative
+import app.parame.capture.sfm.SfmNative
 import app.parame.capture.sync.ParameSyncClient
 import app.parame.capture.sync.QrScannerOverlay
 import app.parame.capture.train.SplatTrainingService
 import app.parame.capture.trust.HardwareProvenanceSigner
 import app.parame.capture.trust.ProofVerificationResult
 import app.parame.capture.ui.RealScanCanvas
+import app.parame.capture.ui.RealSplatGlView
+import app.parame.capture.ui.components.CaliperBlendshapeBar
+import app.parame.capture.ui.components.CaliperExportCard
+import app.parame.capture.ui.components.CaliperReticleBrackets
+import app.parame.capture.ui.components.CaliperSegmentedVuMeter
+import app.parame.capture.ui.components.CaliperStatusPill
+import app.parame.capture.ui.components.CaliperTabIcon
+import app.parame.capture.ui.components.CaliperTelemetryPill
+import app.parame.capture.ui.components.formatDurationMs
 import app.parame.capture.ui.theme.CaliperTheme
 import app.parame.capture.ui.theme.DetentEasing
 import app.parame.capture.ui.theme.LocalCaliperColors
@@ -233,6 +253,7 @@ private fun ParaMeCaptureApp(
     var savedScans by remember { mutableStateOf(ScanBuilder.loadAllScans(context)) }
     var activeScan by remember { mutableStateOf(savedScans.firstOrNull()) }
     var activeCloud by remember { mutableStateOf<ScanCloudData?>(null) }
+    var activeSplats by remember { mutableStateOf<GaussianSplatCloud?>(null) }
     var signC2pa by remember { mutableStateOf(true) }
     var keepRawOffline by remember { mutableStateOf(true) }
 
@@ -256,10 +277,30 @@ private fun ParaMeCaptureApp(
         }
     }
 
-    LaunchedEffect(activeScan?.plyFile?.absolutePath, activeScan?.pointCount) {
-        activeCloud = activeScan?.plyFile?.let { ply ->
-            withContext(Dispatchers.IO) { ScanBuilder.loadScanCloud(ply) }
+    LaunchedEffect(activeScan?.scanId, activeScan?.plyFile?.absolutePath, activeScan?.pointCount) {
+        val scan = activeScan
+        if (scan == null) {
+            activeCloud = null
+            activeSplats = null
+            return@LaunchedEffect
         }
+        // Prefer trained Brush `.ply`, then real OpenCV SfM `init.ply`, then `scan.ply`
+        val brushPly = File(scan.dir, ScanBuilder.BRUSH_PLY_NAME).takeIf { scan.plyFile.name == ScanBuilder.BRUSH_PLY_NAME && it.isFile }
+        val initPly = File(scan.dir, ScanBuilder.INIT_PLY_NAME).takeIf { it.isFile }
+        val splatSource = brushPly ?: initPly ?: scan.plyFile
+        val splats = withContext(Dispatchers.IO) { ScanBuilder.loadFullSplats(splatSource) }
+        val cloud = if (splats != null) {
+            withContext(Dispatchers.IO) {
+                val rgb = ByteArray(splats.count * 3) {
+                    (splats.colors[it].coerceIn(0f, 1f) * 255f).toInt().toByte()
+                }
+                ScanCloudData(splats.positions, rgb)
+            }
+        } else {
+            withContext(Dispatchers.IO) { ScanBuilder.loadScanCloud(splatSource) }
+        }
+        activeCloud = cloud
+        activeSplats = splats
     }
 
     val onNewFaceFrame: (LiveFaceMetrics) -> Unit = { metrics ->
@@ -308,6 +349,7 @@ private fun ParaMeCaptureApp(
                 CaptureTab.PREVIEW -> RealPreviewFxScreen(
                     scan = activeScan,
                     cloud = activeCloud,
+                    splats = activeSplats,
                     ceramic = ceramic,
                     onGoCapture = { activeTab = CaptureTab.CAPTURE },
                     onExport = { activeTab = CaptureTab.EXPORT },
@@ -368,37 +410,58 @@ private fun ParaMeCaptureApp(
         }
 
         HorizontalDivider(color = colors.hairline, thickness = 1.dp)
+        val navView = LocalView.current
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.voidBg)
+                .background(colors.chassis)
                 .navigationBarsPadding()
-                .heightIn(min = 58.dp)
-                .padding(horizontal = 8.dp),
+                .heightIn(min = 64.dp)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CaptureTab.entries.forEach { tab ->
                 val selected = tab == activeTab
+                val tint by animateColorAsState(
+                    targetValue = if (selected) colors.signal else colors.inkMuted,
+                    animationSpec = tween(durationMillis = 160, easing = DetentEasing),
+                    label = "tabTint",
+                )
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .clickable { activeTab = tab }
-                        .padding(vertical = 8.dp),
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            if (activeTab != tab) {
+                                navView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            activeTab = tab
+                        }
+                        .padding(vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(if (selected) 8.dp else 5.dp)
                             .clip(CircleShape)
-                            .background(if (selected) colors.signal else colors.inkMuted.copy(alpha = 0.5f)),
-                    )
-                    Spacer(Modifier.height(5.dp))
+                            .background(if (selected) colors.signalWash else Color.Transparent)
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CaliperTabIcon(
+                            tabKey = tab.name,
+                            tint = tint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = tab.label,
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.2.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         color = if (selected) colors.inkPrimary else colors.inkMuted,
                     )
@@ -428,13 +491,17 @@ private fun RealCaptureScreen(
     val scope = rememberCoroutineScope()
     val colors = LocalCaliperColors.current
 
-    var useFront by remember { mutableStateOf(true) }
+    var captureMode by remember { mutableStateOf("orbit") } // "orbit" (rear camera 360°) | "selfie" (front masked head-turn)
+    var useFront by remember { mutableStateOf(false) }
     var lockExposure by remember { mutableStateOf(false) }
     var afLocked by remember { mutableStateOf(false) }
     var softboxOn by remember { mutableStateOf(true) }
     var autoSweep by remember { mutableStateOf(false) }
     var building by remember { mutableStateOf(false) }
+    var buildPct by remember { mutableIntStateOf(0) }
+    var buildStage by remember { mutableStateOf("Preparing neural matting & SfM…") }
     var buildError by remember { mutableStateOf<String?>(null) }
+    var lastOrbitSnapMs by remember { mutableStateOf(0L) }
     var scriptRunning by remember { mutableStateOf(false) }
     var scriptCue by remember { mutableStateOf<String?>(null) }
     var scriptProgress by remember { mutableFloatStateOf(0f) }
@@ -448,6 +515,7 @@ private fun RealCaptureScreen(
     var lastFrameBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var lastMetrics by remember { mutableStateOf<LiveFaceMetrics?>(null) }
     var lastExposure by remember { mutableFloatStateOf(128f) }
+    var cameraFocalPx by remember { mutableStateOf<Float?>(null) }
 
     val capturedBins = remember { mutableStateMapOf<Int, CapturedBinFrame>() }
     val buildingRef = remember { AtomicBoolean(false) }
@@ -538,6 +606,16 @@ private fun RealCaptureScreen(
                         }
 
                         val analysis = ImageAnalysis.Builder()
+                            .setResolutionSelector(
+                                ResolutionSelector.Builder()
+                                    .setResolutionStrategy(
+                                        ResolutionStrategy(
+                                            android.util.Size(960, 1280),
+                                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                        ),
+                                    )
+                                    .build(),
+                            )
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                             .build()
@@ -574,18 +652,24 @@ private fun RealCaptureScreen(
                                 val sym = score.optDouble("lr_symmetry_ratio", 1.0).toFloat()
                                 val lBoost = score.optDouble("suggested_softbox_left_boost", 0.25).toFloat()
                                 val rBoost = score.optDouble("suggested_softbox_right_boost", 0.25).toFloat()
-                                val hint = if (metrics == null) {
-                                    "Move into frame — no face detected"
-                                } else {
-                                    score.optString("hint", "Hold steady")
+                                val hint = when {
+                                    captureMode == "orbit" && autoSweep -> "Orbit slowly around still subject (${capturedBins.size}/36 frames)"
+                                    captureMode == "orbit" -> "Rear Orbit · tap vermilion shutter to sweep 360°"
+                                    metrics == null -> "Move into frame — no face detected"
+                                    else -> score.optString("hint", "Hold steady")
                                 }
 
-                                val frameCopyForUi = if (metrics != null) {
+                                val frameCopyForUi = if (metrics != null || captureMode == "orbit") {
                                     upright.copy(Bitmap.Config.ARGB_8888, false)
                                 } else {
                                     null
                                 }
-                                val binCopyForSweep = if (metrics != null && autoSweep && sharp >= 50f && !buildingRef.get()) {
+                                val isOrbitSnapDue = captureMode == "orbit" && (now - lastOrbitSnapMs >= 260L) && capturedBins.size < 36
+                                val binCopyForSweep = if (
+                                    autoSweep && sharp >= 40f && !buildingRef.get() &&
+                                    ((captureMode == "orbit" && isOrbitSnapDue) || (captureMode == "selfie" && metrics != null))
+                                ) {
+                                    if (captureMode == "orbit") lastOrbitSnapMs = now
                                     upright.copy(Bitmap.Config.ARGB_8888, false)
                                 } else {
                                     null
@@ -600,24 +684,38 @@ private fun RealCaptureScreen(
                                     softboxRight = rBoost.coerceIn(0.12f, 0.92f)
                                     qaHint = hint
                                     lastMetrics = metrics
-                                    if (metrics != null && frameCopyForUi != null) {
-                                        onLiveFace(metrics)
+                                    if (metrics != null) onLiveFace(metrics)
+                                    if (frameCopyForUi != null) {
                                         val prevBmp = lastFrameBitmap
                                         lastFrameBitmap = frameCopyForUi
                                         prevBmp?.recycle()
 
                                         if (binCopyForSweep != null) {
                                             if (autoSweep && !buildingRef.get()) {
-                                                val bin = angleBinIndex(metrics.yawDeg)
-                                                val existing = capturedBins[bin]
-                                                if (existing == null || sharp > existing.sharpness) {
-                                                    capturedBins[bin] = CapturedBinFrame(
-                                                        binIndex = bin,
-                                                        binLabel = "y%+03d_p%+03d".format(metrics.yawDeg.roundToInt(), metrics.pitchDeg.roundToInt()),
+                                                if (captureMode == "orbit") {
+                                                    val nextIdx = capturedBins.size
+                                                    capturedBins[nextIdx] = CapturedBinFrame(
+                                                        binIndex = nextIdx,
+                                                        binLabel = "orbit_%02d".format(nextIdx),
                                                         bitmap = binCopyForSweep,
                                                         metrics = metrics,
                                                         sharpness = sharp,
                                                         exposure = exp,
+                                                        symmetry = sym,
+                                                        imuUp = imuTracker.currentUp(),
+                                                    )
+                                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                                } else if (metrics != null) {
+                                                    val bin = angleBinIndex(metrics.yawDeg)
+                                                    val existing = capturedBins[bin]
+                                                    if (existing == null || sharp > existing.sharpness) {
+                                                        capturedBins[bin] = CapturedBinFrame(
+                                                            binIndex = bin,
+                                                            binLabel = "y%+03d_p%+03d".format(metrics.yawDeg.roundToInt(), metrics.pitchDeg.roundToInt()),
+                                                            bitmap = binCopyForSweep,
+                                                            metrics = metrics,
+                                                            sharpness = sharp,
+                                                            exposure = exp,
                                                         symmetry = sym,
                                                         imuUp = imuTracker.currentUp(),
                                                     )
@@ -627,6 +725,7 @@ private fun RealCaptureScreen(
                                                     }
                                                 } else {
                                                     binCopyForSweep.recycle()
+                                                }
                                                 }
                                             } else {
                                                 binCopyForSweep.recycle()
@@ -646,6 +745,18 @@ private fun RealCaptureScreen(
 
                         val selector = if (useFront) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
                         val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                        // Derive real lens focal length in pixels from Camera2 characteristics
+                        runCatching {
+                            val c2 = Camera2CameraInfo.from(camera.cameraInfo)
+                            val focals = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                            val sensor = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                            if (focals != null && focals.isNotEmpty() && sensor != null && sensor.height > 0f) {
+                                // In portrait upright analysis frames, sensor short edge corresponds to horizontal width
+                                val shortSideMm = minOf(sensor.width, sensor.height)
+                                val wEst = (lastFrameBitmap?.width ?: 960).toFloat()
+                                cameraFocalPx = focals[0] / shortSideMm * wEst
+                            }
+                        }
                         if (lockExposure) {
                             val minFocusDist = runCatching {
                                 Camera2CameraInfo.from(camera.cameraInfo)
@@ -687,8 +798,8 @@ private fun RealCaptureScreen(
                     .background(Brush.verticalGradient(listOf(colors.voidBg.copy(alpha = 0.72f), Color.Transparent))),
             )
             Box(
-                modifier = Modifier.fillMaxWidth().height(210.dp).align(Alignment.BottomCenter)
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, colors.voidBg.copy(alpha = 0.90f)))),
+                modifier = Modifier.fillMaxWidth().height(260.dp).align(Alignment.BottomCenter)
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, colors.voidBg.copy(alpha = 0.92f)))),
             )
 
             // Adaptive asymmetric screen softbox edges driven by real Rust L/R symmetry
@@ -702,6 +813,14 @@ private fun RealCaptureScreen(
                         .background(Brush.horizontalGradient(listOf(Color.Transparent, Color(0xFFFFF9EC).copy(alpha = softboxRight)))),
                 )
             }
+
+            // Subtle corner viewfinder reticle brackets framing the capture stage
+            CaliperReticleBrackets(
+                active = autoSweep || building,
+                inset = 16.dp,
+                tickLength = 18.dp,
+                modifier = Modifier.padding(top = 56.dp, bottom = 152.dp),
+            )
 
             // Real 16-tile elliptical Paint-the-Halo Dome
             Canvas(
@@ -772,7 +891,15 @@ private fun RealCaptureScreen(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChipAction(if (softboxOn) "Softbox" else "Fill off") { softboxOn = !softboxOn }
+                    ChipAction(if (captureMode == "orbit") "Orbit 360°" else "Selfie Masked") {
+                        capturedBins.clear()
+                        autoSweep = false
+                        if (captureMode == "orbit") {
+                            captureMode = "selfie"; useFront = true
+                        } else {
+                            captureMode = "orbit"; useFront = false
+                        }
+                    }
                     ChipAction(if (ceramic) "Ceramic" else "Obsidian", onToggleTheme)
                 }
             }
@@ -785,17 +912,47 @@ private fun RealCaptureScreen(
                     .padding(horizontal = 20.dp, vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(
-                    text = when {
-                        building -> "Building real .ply, .splat, .glb & Keystore proof…"
-                        scriptRunning && scriptCue != null -> scriptCue!!
-                        else -> qaHint
-                    },
-                    color = if (scriptRunning) colors.signal else colors.inkPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                if (scriptRunning) {
+                Surface(
+                    color = colors.voidBg.copy(alpha = 0.78f),
+                    shape = CircleShape,
+                    modifier = Modifier.border(1.dp, colors.hairline, CircleShape),
+                ) {
+                    Text(
+                        text = when {
+                            building -> "$buildStage ($buildPct%)"
+                            scriptRunning && scriptCue != null -> scriptCue!!
+                            else -> qaHint
+                        },
+                        color = if (scriptRunning || building) colors.signal else colors.inkPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                }
+                if (building) {
+                    Spacer(Modifier.height(8.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.chassis.copy(alpha = 0.92f))
+                            .border(1.dp, colors.strong, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(buildStage, color = colors.inkPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                            Text("$buildPct%", color = colors.signal, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                        }
+                        Box(modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape).background(colors.well)) {
+                            Box(modifier = Modifier.fillMaxWidth((buildPct / 100f).coerceIn(0f, 1f)).height(5.dp).clip(CircleShape).background(colors.signal))
+                        }
+                    }
+                } else if (scriptRunning) {
                     Spacer(Modifier.height(6.dp))
                     Box(modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape).background(colors.well)) {
                         Box(modifier = Modifier.fillMaxWidth(scriptProgress).height(5.dp).background(colors.signal))
@@ -804,27 +961,47 @@ private fun RealCaptureScreen(
                     Spacer(Modifier.height(2.dp))
                     Text("${expressionCaptures.size}/${EXPRESSION_MICRO_SCRIPT.size} expression poses ready", color = colors.live, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 }
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = "${capturedBins.size}/$TOTAL_HALO_BINS bins · sharp ${qaSharpness.toInt()} · sym ${(qaSymmetry * 100).toInt()}%${if (!useFront) " · Rear Studio" else ""}",
-                    color = colors.inkSecondary,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CaliperTelemetryPill(
+                        label = "SHP",
+                        value = "${qaSharpness.toInt()}",
+                        accent = if (qaSharpness >= 40f) colors.live else colors.warn,
+                    )
+                    CaliperTelemetryPill(
+                        label = "SYM",
+                        value = "%.2f".format(qaSymmetry),
+                        accent = if (qaSymmetry in 0.72f..1.38f) colors.live else colors.warn,
+                    )
+                    CaliperTelemetryPill(
+                        label = "EXP",
+                        value = "${lastExposure.toInt()}",
+                    )
+                    CaliperTelemetryPill(
+                        label = if (captureMode == "orbit") "FRM" else "BIN",
+                        value = if (captureMode == "orbit") "${capturedBins.size}/36" else "${capturedBins.size}/$TOTAL_HALO_BINS",
+                        accent = if (capturedBins.size >= 3) colors.live else colors.inkPrimary,
+                    )
+                }
                 buildError?.let {
                     Spacer(Modifier.height(4.dp))
                     Text(it, color = colors.signal, fontSize = 11.5.sp)
                 }
                 Spacer(Modifier.height(14.dp))
-                Row(
+                Box(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.align(Alignment.CenterStart),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
                         OutlinedButton(
                             onClick = { useFront = !useFront },
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 0.dp),
+                            modifier = Modifier.heightIn(min = 46.dp),
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Text(if (useFront) "Rear" else "Front", color = colors.inkPrimary, fontSize = 11.5.sp)
@@ -841,7 +1018,8 @@ private fun RealCaptureScreen(
                                     scriptCue = null
                                 }
                             },
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 0.dp),
+                            modifier = Modifier.heightIn(min = 46.dp),
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Text(if (scriptRunning) "Stop" else "Script", color = if (scriptRunning) colors.signal else colors.inkPrimary, fontSize = 11.5.sp)
@@ -849,30 +1027,53 @@ private fun RealCaptureScreen(
                     }
 
                     // Physical vermilion shutter: toggles Auto-Sweep AND force-captures current frame
+                    val pulseTransition = rememberInfiniteTransition(label = "shutterPulse")
+                    val pulseScale by pulseTransition.animateFloat(
+                        initialValue = 1f,
+                        targetValue = if (autoSweep) 1.07f else 1f,
+                        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+                        label = "shutterScale",
+                    )
                     Box(
                         modifier = Modifier
-                            .size(70.dp)
-                            .border(2.dp, colors.inkPrimary, CircleShape)
+                            .align(Alignment.Center)
+                            .size(64.dp)
+                            .scale(if (autoSweep) pulseScale else 1f)
+                            .border(2.dp, if (autoSweep) colors.signal else colors.inkPrimary, CircleShape)
                             .padding(6.dp)
                             .clip(if (autoSweep) RoundedCornerShape(10.dp) else CircleShape)
                             .background(colors.signal)
                             .clickable(enabled = !building) {
                                 val bmp = lastFrameBitmap
                                 val m = lastMetrics
-                                if (bmp != null && m != null) {
-                                    val bin = angleBinIndex(m.yawDeg)
-                                    val existing = capturedBins[bin]
-                                    capturedBins[bin] = CapturedBinFrame(
-                                        binIndex = bin,
-                                        binLabel = "y%+03d_p%+03d".format(m.yawDeg.roundToInt(), m.pitchDeg.roundToInt()),
-                                        bitmap = bmp.copy(Bitmap.Config.ARGB_8888, false),
-                                        metrics = m,
-                                        sharpness = qaSharpness,
-                                        exposure = lastExposure,
-                                        symmetry = qaSymmetry,
-                                        imuUp = imuTracker.currentUp(),
-                                    )
-                                    existing?.bitmap?.recycle()
+                                if (bmp != null && (captureMode == "orbit" || m != null)) {
+                                    if (captureMode == "orbit") {
+                                        val nextIdx = capturedBins.size
+                                        capturedBins[nextIdx] = CapturedBinFrame(
+                                            binIndex = nextIdx,
+                                            binLabel = "orbit_%02d".format(nextIdx),
+                                            bitmap = bmp.copy(Bitmap.Config.ARGB_8888, false),
+                                            metrics = m,
+                                            sharpness = qaSharpness,
+                                            exposure = lastExposure,
+                                            symmetry = qaSymmetry,
+                                            imuUp = imuTracker.currentUp(),
+                                        )
+                                    } else if (m != null) {
+                                        val bin = angleBinIndex(m.yawDeg)
+                                        val existing = capturedBins[bin]
+                                        capturedBins[bin] = CapturedBinFrame(
+                                            binIndex = bin,
+                                            binLabel = "y%+03d_p%+03d".format(m.yawDeg.roundToInt(), m.pitchDeg.roundToInt()),
+                                            bitmap = bmp.copy(Bitmap.Config.ARGB_8888, false),
+                                            metrics = m,
+                                            sharpness = qaSharpness,
+                                            exposure = lastExposure,
+                                            symmetry = qaSymmetry,
+                                            imuUp = imuTracker.currentUp(),
+                                        )
+                                        existing?.bitmap?.recycle()
+                                    }
                                 }
                                 autoSweep = !autoSweep
                                 if (autoSweep && !lockExposure) lockExposure = true
@@ -883,7 +1084,7 @@ private fun RealCaptureScreen(
 
                     if (capturedBins.isNotEmpty()) {
                         Button(
-                            enabled = !building,
+                            enabled = !building && capturedBins.size >= 3,
                             onClick = {
                                 autoSweep = false
                                 building = true
@@ -891,16 +1092,25 @@ private fun RealCaptureScreen(
                                 buildError = null
                                 val snapshot = capturedBins.values.sortedBy { it.binIndex }
                                 val exprSnapshot = expressionCaptures.toMap()
+                                val modeSnapshot = captureMode
+                                val mainH = Handler(Looper.getMainLooper())
+                                buildPct = 2
+                                buildStage = "Starting neural matting & OpenCV SfM…"
                                 scope.launch {
                                     val res = withContext(Dispatchers.IO) {
                                         runCatching {
                                             ScanBuilder.buildFromFrames(
                                                 context = context,
                                                 frames = snapshot,
-                                                lookName = "Scan ${SimpleDateFormat("MMM d HH:mm", Locale.getDefault()).format(Date())}",
+                                                lookName = "${if (modeSnapshot == "orbit") "Orbit" else "Selfie"} ${SimpleDateFormat("MMM d HH:mm", Locale.getDefault()).format(Date())}",
                                                 keepRawOffline = keepRawOffline,
                                                 signC2pa = signC2pa,
+                                                captureMode = modeSnapshot,
                                                 expressionCaptures = exprSnapshot,
+                                                focalLengthHintPx = cameraFocalPx,
+                                                onProgress = { pct, stage ->
+                                                    mainH.post { buildPct = pct; buildStage = stage }
+                                                },
                                             )
                                         }
                                     }
@@ -918,7 +1128,7 @@ private fun RealCaptureScreen(
                                     }
                                 }
                             },
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            modifier = Modifier.align(Alignment.CenterEnd).heightIn(min = 48.dp),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = colors.live, contentColor = Color(0xFF0B0B0A)),
                         ) {
@@ -928,7 +1138,7 @@ private fun RealCaptureScreen(
                     } else {
                         OutlinedButton(
                             onClick = { capturedBins.clear(); autoSweep = false },
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            modifier = Modifier.align(Alignment.CenterEnd).heightIn(min = 48.dp),
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Text("Reset", color = colors.inkPrimary, fontSize = 12.sp)
@@ -944,6 +1154,7 @@ private fun RealCaptureScreen(
 private fun RealPreviewFxScreen(
     scan: SavedScanSummary?,
     cloud: ScanCloudData?,
+    splats: GaussianSplatCloud?,
     ceramic: Boolean,
     onGoCapture: () -> Unit,
     onExport: () -> Unit,
@@ -952,6 +1163,7 @@ private fun RealPreviewFxScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val colors = LocalCaliperColors.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val modes = ScanMediaExporter.STICKER_STYLES
     var selectedMode by remember { mutableStateOf("Natural") }
     var selectedPreset by remember { mutableStateOf(SceneLightPreset.ATELIER) }
@@ -960,6 +1172,8 @@ private fun RealPreviewFxScreen(
     var eraserPct by remember { mutableFloatStateOf(0f) }
     var savingCrop by remember { mutableStateOf(false) }
     var exportingMedia by remember { mutableStateOf(false) }
+    var rebuildingSfm by remember { mutableStateOf(false) }
+    var sfmPct by remember { mutableIntStateOf(0) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
     // Real Rust EraserSession handle lifecycle bound to active scan cloud
@@ -994,28 +1208,31 @@ private fun RealPreviewFxScreen(
         modifier = Modifier.fillMaxSize().padding(18.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = scan?.let { "${it.name} · Grade ${it.grade}" } ?: "No scan saved yet",
-                color = colors.inkPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = when {
-                    activeIndices != null -> "${activeIndices!!.size} pts"
-                    scan != null -> "${scan.pointCount} pts"
-                    else -> "0 pts"
-                },
-                color = if (erasedCount > 0) colors.signal else colors.inkSecondary,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-            )
-        }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = scan?.let { "${it.name} · Grade ${it.grade}" } ?: "No scan saved yet",
+                    color = colors.inkPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = when {
+                        activeIndices != null -> "${activeIndices!!.size} splats"
+                        splats != null && scan != null && scan.sfmRegisteredFrames > 0 ->
+                            "${splats.count} · ${scan.sfmRegisteredFrames}/${scan.frameCount} cams · ${"%.2f".format(scan.sfmReprojErrPx)}px"
+                        splats != null -> "${splats.count} splats"
+                        scan != null -> "${scan.pointCount} pts"
+                        else -> "0 pts"
+                    },
+                    color = if (erasedCount > 0) colors.signal else colors.inkSecondary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
+            }
 
         Box(
             modifier = Modifier
@@ -1027,7 +1244,65 @@ private fun RealPreviewFxScreen(
                 .border(1.dp, colors.hairline, RoundedCornerShape(14.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            if (cloud != null) {
+            if (rebuildingSfm) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(24.dp),
+                ) {
+                    CircularProgressIndicator(color = colors.signal, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+                    Text(statusMsg ?: "Running neural matting & OpenCV SfM…", color = colors.inkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Box(modifier = Modifier.fillMaxWidth(0.8f).height(5.dp).clip(CircleShape).background(colors.well)) {
+                        Box(modifier = Modifier.fillMaxWidth((sfmPct / 100f).coerceIn(0f, 1f)).height(5.dp).background(colors.signal))
+                    }
+                }
+            } else if (splats != null) {
+                RealSplatGlView(
+                    splats = splats,
+                    modifier = Modifier.fillMaxSize(),
+                    fxMode = selectedMode,
+                    preset = selectedPreset,
+                    ceramic = ceramic,
+                    autoOrbit = false,
+                    eraserFraction = eraserPct,
+                    activeIndices = activeIndices,
+                    toolMode = toolMode,
+                    onEraseSphere = { center, radius ->
+                        if (eraserSessionId > 0L) {
+                            val removed = ParameNative.eraserApplySphere(eraserSessionId, center, radius)
+                            if (removed > 0) {
+                                val kept = ParameNative.eraserActiveIndices(eraserSessionId)
+                                activeIndices = kept
+                                erasedCount = (splats.count - kept.size).coerceAtLeast(0)
+                                statusMsg = "Erased $removed splats (tap Undo to revert)"
+                            }
+                        }
+                    },
+                )
+                if (compareBefore && beforeThumb != null) {
+                    Image(
+                        bitmap = beforeThumb.asImageBitmap(),
+                        contentDescription = "Original frontal capture",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
+                            .size(width = 96.dp, height = 124.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.5.dp, colors.signal, RoundedCornerShape(10.dp)),
+                    )
+                }
+                Text(
+                    text = when (toolMode) {
+                        "erase" -> "Tap floaters to erase (Rust 3D sphere)"
+                        "poke" -> "Tap face to trigger spring ripple"
+                        else -> "3D Gaussian Splats (${splats.count}) · Drag · Pinch · Double-tap reset"
+                    },
+                    color = colors.inkSecondary,
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
+                )
+            } else if (cloud != null) {
                 RealScanCanvas(
                     cloud = cloud,
                     modifier = Modifier.fillMaxSize(),
@@ -1050,25 +1325,8 @@ private fun RealPreviewFxScreen(
                     ceramic = ceramic,
                     autoOrbit = true,
                 )
-                if (compareBefore && beforeThumb != null) {
-                    Image(
-                        bitmap = beforeThumb.asImageBitmap(),
-                        contentDescription = "Original frontal capture",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(10.dp)
-                            .size(width = 96.dp, height = 124.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .border(1.5.dp, colors.signal, RoundedCornerShape(10.dp)),
-                    )
-                }
                 Text(
-                    text = when (toolMode) {
-                        "erase" -> "Tap floaters to erase (Rust 3D sphere)"
-                        "poke" -> "Tap face to trigger spring ripple"
-                        else -> "Drag to orbit · Pinch to zoom"
-                    },
+                    text = "Drag to orbit · Pinch to zoom",
                     color = colors.inkSecondary,
                     fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
@@ -1093,8 +1351,8 @@ private fun RealPreviewFxScreen(
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            // Tool switch: Orbit / Erase / Poke / Compare
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Tool switch: Orbit / Erase / Poke / 2D / Rebuild SfM
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 listOf("orbit" to "Orbit", "erase" to "Erase", "poke" to "Poke").forEach { (id, label) ->
                     val active = toolMode == id
                     Box(
@@ -1107,20 +1365,62 @@ private fun RealPreviewFxScreen(
                             .clickable { toolMode = id },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(label, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = if (active) colors.signalInk else colors.inkSecondary)
+                        Text(label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (active) colors.signalInk else colors.inkSecondary)
                     }
                 }
                 Box(
                     modifier = Modifier
-                        .weight(1f)
+                        .weight(0.9f)
                         .heightIn(min = 36.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (compareBefore) colors.raised else colors.chassis)
-                        .border(1.dp, if (compareBefore) colors.live else colors.hairline, RoundedCornerShape(8.dp))
+                        .border(1.dp, if (compareBefore) colors.oxide else colors.hairline, RoundedCornerShape(8.dp))
                         .clickable { compareBefore = !compareBefore },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(if (compareBefore) "Hide 2D" else "Before", fontSize = 11.5.sp, color = if (compareBefore) colors.live else colors.inkSecondary)
+                    Text(if (compareBefore) "Hide" else "Photo", fontSize = 11.sp, color = if (compareBefore) colors.oxide else colors.inkSecondary)
+                }
+                if (scan != null && SfmNative.isAvailable) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .heightIn(min = 36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.chassis)
+                            .border(1.dp, colors.live, RoundedCornerShape(8.dp))
+                            .clickable(enabled = !rebuildingSfm) {
+                                rebuildingSfm = true
+                                sfmPct = 2
+                                statusMsg = "Starting neural matting + OpenCV SfM…"
+                                val s = scan
+                                scope.launch {
+                                    val (res, updated) = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            ScanBuilder.runNeuralSfmOnScan(
+                                                context = context,
+                                                scan = s,
+                                                useMasksForSfm = (s.captureMode != "orbit"),
+                                                onProgress = { pct, stage ->
+                                                    mainHandler.post { sfmPct = pct; statusMsg = stage }
+                                                },
+                                            )
+                                        }.getOrElse { err ->
+                                            app.parame.capture.sfm.SfmRunResult(ok = false, error = err.message ?: "SfM failed") to s
+                                        }
+                                    }
+                                    rebuildingSfm = false
+                                    if (res.ok) {
+                                        statusMsg = "SfM OK: ${res.registeredFrames}/${res.totalFrames} cams, ${res.sparsePoints + res.densePoints} real pts (${"%.2f".format(res.meanReprojErrPx)} px)"
+                                        onScanUpdated(updated)
+                                    } else {
+                                        statusMsg = res.error.ifBlank { "SfM failed" }
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(if (scan.sfmRegisteredFrames > 0) "Re-SfM" else "Run SfM", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = colors.live)
+                    }
                 }
             }
 
@@ -1352,6 +1652,23 @@ private fun RealStudioScreen(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var voiceError by remember { mutableStateOf<String?>(null) }
     var voiceTakes by remember { mutableStateOf(ScanBuilder.loadVoiceTakes(context)) }
+    var playingPath by remember { mutableStateOf<String?>(null) }
+    var playingDurMs by remember { mutableStateOf(0L) }
+    val activePlayer = remember { mutableStateOf<MediaPlayer?>(null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { activePlayer.value?.stop() }
+            runCatching { activePlayer.value?.release() }
+            activePlayer.value = null
+        }
+    }
+    val stopPlayback = {
+        runCatching { activePlayer.value?.stop() }
+        runCatching { activePlayer.value?.release() }
+        activePlayer.value = null
+        playingPath = null
+        playingDurMs = 0L
+    }
     var renamingScan by remember { mutableStateOf<SavedScanSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deletingScan by remember { mutableStateOf<SavedScanSummary?>(null) }
@@ -1415,8 +1732,8 @@ private fun RealStudioScreen(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column {
             Text("Twin Closet", color = colors.inkPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -1487,17 +1804,35 @@ private fun RealStudioScreen(
 
         HorizontalDivider(color = colors.hairline)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Pocket Voice Studio", color = colors.inkPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text("Records real 24 kHz mono 16-bit PCM WAV takes.", color = colors.inkSecondary, fontSize = 12.5.sp)
-
-            Box(
-                modifier = Modifier.fillMaxWidth().height(10.dp).clip(CircleShape).background(colors.well),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    modifier = Modifier.fillMaxWidth(micLevel.coerceIn(0f, 1f)).height(10.dp)
-                        .background(if (clipping) colors.signal else colors.live),
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Pocket Voice Studio", color = colors.inkPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("24 kHz mono 16-bit PCM WAV takes · audition inline.", color = colors.inkSecondary, fontSize = 12.sp)
+                }
+                CaliperStatusPill(
+                    label = when {
+                        recording -> "REC"
+                        playingPath != null -> "PLAY"
+                        else -> "READY"
+                    },
+                    dotColor = when {
+                        recording -> colors.signal
+                        playingPath != null -> colors.live
+                        else -> colors.inkMuted
+                    },
                 )
             }
+
+            CaliperSegmentedVuMeter(
+                level = micLevel,
+                clipping = clipping,
+                active = recording,
+                bars = 24,
+            )
 
             voiceError?.let { Text(it, color = colors.signal, fontSize = 11.5.sp) }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1544,19 +1879,80 @@ private fun RealStudioScreen(
             }
             if (voiceTakes.isNotEmpty()) {
                 voiceTakes.take(5).forEach { wav ->
+                    val isPlayingThis = playingPath == wav.absolutePath
                     Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.chassis)
-                            .border(1.dp, colors.hairline, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isPlayingThis) colors.raised else colors.chassis)
+                            .border(1.dp, if (isPlayingThis) colors.live else colors.hairline, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(wav.name, color = colors.inkPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                            Text(formatBytes(wav.length()), color = colors.inkSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(if (isPlayingThis) colors.live else colors.well)
+                                .border(1.dp, if (isPlayingThis) colors.live else colors.strong, CircleShape)
+                                .clickable {
+                                    voiceError = null
+                                    if (isPlayingThis) {
+                                        stopPlayback()
+                                    } else {
+                                        stopPlayback()
+                                        runCatching {
+                                            MediaPlayer().apply {
+                                                setDataSource(wav.absolutePath)
+                                                prepare()
+                                                setOnCompletionListener {
+                                                    mainHandler.post { stopPlayback() }
+                                                }
+                                                setOnErrorListener { _, _, _ ->
+                                                    mainHandler.post {
+                                                        voiceError = "Playback failed for ${wav.name}"
+                                                        stopPlayback()
+                                                    }
+                                                    true
+                                                }
+                                                playingDurMs = duration.toLong().coerceAtLeast(0L)
+                                                playingPath = wav.absolutePath
+                                                start()
+                                            }
+                                        }.onSuccess { mp ->
+                                            activePlayer.value = mp
+                                        }.onFailure { err ->
+                                            voiceError = err.message ?: "Could not play WAV take."
+                                            stopPlayback()
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (isPlayingThis) "■" else "▶",
+                                color = if (isPlayingThis) Color(0xFF0B0B0A) else colors.inkPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(wav.name, color = colors.inkPrimary, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                            Text(
+                                text = if (isPlayingThis && playingDurMs > 0L) {
+                                    "Playing · ${formatDurationMs(playingDurMs)} · ${formatBytes(wav.length())}"
+                                } else {
+                                    formatBytes(wav.length())
+                                },
+                                color = if (isPlayingThis) colors.live else colors.inkSecondary,
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (activeScan != null) {
-                                Text("3D Card", color = colors.oxide, fontSize = 11.5.sp, modifier = Modifier.clickable {
+                                Text("Card", color = colors.oxide, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.clickable {
                                     voiceError = null
                                     scope.launch {
                                         val res = withContext(Dispatchers.IO) {
@@ -1567,8 +1963,9 @@ private fun RealStudioScreen(
                                     }
                                 })
                             }
-                            Text("Share", color = colors.live, fontSize = 11.5.sp, modifier = Modifier.clickable { shareFile(context, wav, "audio/wav") })
-                            Text("Delete", color = colors.signal, fontSize = 11.5.sp, modifier = Modifier.clickable {
+                            Text("Share", color = colors.live, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.clickable { shareFile(context, wav, "audio/wav") })
+                            Text("Del", color = colors.signal, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.clickable {
+                                if (isPlayingThis) stopPlayback()
                                 wav.delete()
                                 if (lastWav?.absolutePath == wav.absolutePath) lastWav = null
                                 voiceTakes = ScanBuilder.loadVoiceTakes(context)
@@ -1613,17 +2010,26 @@ private fun RealLiveLinkScreen(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Top,
         ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                Text("Live Link (Real UDP)", color = colors.inkPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Text("Streams live MediaPipe 52-ARKit tracking smoothed by Rust twin-core right from this tab.", color = colors.inkSecondary, fontSize = 13.sp)
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Live Link", color = colors.inkPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    CaliperStatusPill(
+                        label = if (streaming) "LIVE UDP" else "IDLE",
+                        dotColor = if (streaming) colors.live else colors.inkMuted,
+                    )
+                }
+                Text("Streams MediaPipe ARKit-52 tracking smoothed by Rust twin-core.", color = colors.inkSecondary, fontSize = 12.5.sp)
             }
             LiveFaceTrackerPip(
                 hasCameraPerm = hasCameraPerm,
@@ -1690,18 +2096,28 @@ private fun RealLiveLinkScreen(
 
         ToggleRow("60 Hz twin-core smoothing", "Reduces landmark jitter before UDP send", smoothing, onToggleSmoothing)
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(
-                onClick = { liveMetrics?.let { ParameNative.zeroNeutral(it.arkit52) } },
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                shape = RoundedCornerShape(10.dp),
-            ) {
-                Text("Zero neutral", color = colors.inkPrimary)
+        // Live ARKit-52 telemetry micro-bars (indices verified against FaceLandmarkAnalyzer.ARKIT_52_NAMES)
+        val bs = liveMetrics?.arkit52
+        val jawVal = bs?.getOrNull(24) ?: 0f
+        val smileVal = if (bs != null && bs.size > 44) (bs[43] + bs[44]) * 0.5f else 0f
+        val blinkVal = if (bs != null && bs.size > 9) (bs[8] + bs[9]) * 0.5f else 0f
+        val browVal = bs?.getOrNull(2) ?: 0f
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CaliperBlendshapeBar("jawOpen", jawVal, Modifier.weight(1f))
+                CaliperBlendshapeBar("smile", smileVal, Modifier.weight(1f))
             }
-            SettingRowMini(
-                "jaw ${"%.2f".format(liveMetrics?.arkit52?.getOrNull(24) ?: 0f)}",
-                "smile ${"%.2f".format(liveMetrics?.arkit52?.getOrNull(43) ?: 0f)}",
-            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CaliperBlendshapeBar("blink", blinkVal, Modifier.weight(1f))
+                CaliperBlendshapeBar("browInnerUp", browVal, Modifier.weight(1f))
+            }
+        }
+        OutlinedButton(
+            onClick = { liveMetrics?.let { ParameNative.zeroNeutral(it.arkit52) } },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            Text("Zero neutral pose", color = colors.inkPrimary, fontSize = 12.5.sp)
         }
 
         if (!hasCameraPerm) {
@@ -1709,11 +2125,10 @@ private fun RealLiveLinkScreen(
         }
         (errorMsg ?: liveLink.lastError)?.let { Text(it, color = colors.signal, fontSize = 12.sp) }
 
-        Spacer(Modifier.weight(1f))
         Text(
-            text = if (streaming) "Streaming · $packetsSent packets sent" else "Idle · Tap Start UDP stream to broadcast live tracking",
+            text = if (streaming) "Streaming · $packetsSent packets sent" else "Idle · Tap Start UDP stream to broadcast",
             color = if (streaming) colors.live else colors.inkSecondary,
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace,
         )
         Button(
@@ -1848,21 +2263,23 @@ private fun RealExportTrustScreen(
                 Text("Share 3D Postcard (.html · ${formatBytes(scan.postcardFile.length())})", fontWeight = FontWeight.SemiBold)
             }
 
-            ShareRow("Rigged head mesh (.glb)", "52 ARKit morph targets · Textured with your portrait", formatBytes(scan.glbFile.length())) {
-                shareFile(context, scan.glbFile, "model/gltf-binary")
+            if (scan.glbFile.isFile) {
+                CaliperExportCard("GLB", colors.inkSecondary, "Legacy head mesh (.glb)", "From earlier capture", formatBytes(scan.glbFile.length())) {
+                    shareFile(context, scan.glbFile, "model/gltf-binary")
+                }
             }
-            ShareRow("Gaussian cloud (.ply)", "Blender / MeshLab / SuperSplat ready", formatBytes(scan.plyFile.length())) {
+            CaliperExportCard("PLY", colors.live, "Gaussian cloud (.ply)", "OpenCV SfM / Brush 3DGS (SuperSplat/Blender)", formatBytes(scan.plyFile.length())) {
                 shareFile(context, scan.plyFile, "application/octet-stream")
             }
-            ShareRow("Compact splat (.splat)", "Gravity-leveled 32-byte Rust export", formatBytes(scan.splatFile.length())) {
+            CaliperExportCard("SPLT", colors.signal, "Compact splat (.splat)", "Gravity-leveled 32-byte Rust export", formatBytes(scan.splatFile.length())) {
                 shareFile(context, scan.splatFile, "application/octet-stream")
             }
-            ShareRow("Capture dataset (.zip)", "Frames + guided hair mask + light probe + transforms.json (OpenSplat/Brush)", formatBytes(scan.bundleZipFile.length())) {
+            CaliperExportCard("ZIP", colors.oxide, "Capture dataset (.zip)", "Frames + masks + SfM transforms.json + init.ply", formatBytes(scan.bundleZipFile.length())) {
                 shareFile(context, scan.bundleZipFile, "application/zip")
             }
             val voiceTake = remember(scan.scanId) { ScanBuilder.loadVoiceTakes(context).firstOrNull() }
             if (voiceTake != null) {
-                ShareRow("Talking 3D Postcard (.html)", "Embeds latest voice note (${voiceTake.name}) offline", formatBytes(voiceTake.length())) {
+                CaliperExportCard("CARD", colors.warn, "Talking 3D Postcard (.html)", "Embeds latest voice note (${voiceTake.name})", formatBytes(voiceTake.length())) {
                     scope.launch {
                         val res = withContext(Dispatchers.IO) {
                             runCatching { ScanBuilder.buildTalkingPostcard(scan, voiceTake) }
@@ -1872,7 +2289,7 @@ private fun RealExportTrustScreen(
                     }
                 }
             }
-            ShareRow("Provenance proof (.c2pa.json)", "Keystore ES256 + SHA-256 parame.liveness.v1", formatBytes(scan.c2paFile.length())) {
+            CaliperExportCard("C2PA", colors.live, "Provenance proof (.c2pa.json)", "Keystore ES256 + SHA-256 parame.liveness.v1", formatBytes(scan.c2paFile.length())) {
                 shareFile(context, scan.c2paFile, "application/json")
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1980,8 +2397,28 @@ private fun RealExportTrustScreen(
                             SplatTrainingService.startForBuild(context, scan.scanId, "Vulkan 3DGS training ($steps steps)…")
                             scope.launch {
                                 val res = withContext(Dispatchers.IO) {
+                                    // Guarantee real neural masks + OpenCV SfM poses + init.ply exist before training Brush!
+                                    val readyScan = if (scan.sfmRegisteredFrames == 0 && SfmNative.isAvailable) {
+                                        val (sfmOut, upgraded) = ScanBuilder.runNeuralSfmOnScan(
+                                            context = context,
+                                            scan = scan,
+                                            useMasksForSfm = (scan.captureMode != "orbit"),
+                                            onProgress = { pct, stage ->
+                                                mainHandler.post { trainStatus = "SfM $pct%: $stage" }
+                                            },
+                                        )
+                                        if (!sfmOut.ok) {
+                                            return@withContext app.parame.capture.brush.BrushTrainResult(
+                                                ok = false,
+                                                error = "SfM failed: ${sfmOut.error}",
+                                            )
+                                        }
+                                        upgraded
+                                    } else {
+                                        scan
+                                    }
                                     BrushNative.train(
-                                        datasetPath = scan.bundleZipFile.absolutePath,
+                                        datasetPath = readyScan.bundleZipFile.absolutePath,
                                         outDir = outDir.absolutePath,
                                         totalSteps = steps,
                                         maxResolution = maxRes,

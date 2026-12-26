@@ -50,6 +50,7 @@ data class LiveFaceMetrics(
     val cropTop: Float,
     val cropRight: Float,
     val cropBottom: Float,
+    val facialMatrix4x4: FloatArray? = null, // column-major 4x4 head-to-camera OpenGL matrix from MediaPipe
 )
 
 /**
@@ -115,6 +116,9 @@ class FaceLandmarkAnalyzer(context: Context) {
         val eyeOpen = (1f - max(blinkL, blinkR)).coerceIn(0f, 1f)
 
         val (yaw, pitch, roll) = extractPoseDeg(result)
+        val matrixCopy = result.facialTransformationMatrixes()
+            .takeIf { it.isPresent && it.get().isNotEmpty() && it.get()[0].size >= 16 }
+            ?.get()?.get(0)?.copyOf(16)
         val eyeLYaw = (arkit[ARKIT_INDEX.getValue("eyeLookOutLeft")] - arkit[ARKIT_INDEX.getValue("eyeLookInLeft")]) * 0.45f
         val eyeLPitch = (arkit[ARKIT_INDEX.getValue("eyeLookUpLeft")] - arkit[ARKIT_INDEX.getValue("eyeLookDownLeft")]) * 0.35f
         val eyeRYaw = (arkit[ARKIT_INDEX.getValue("eyeLookInRight")] - arkit[ARKIT_INDEX.getValue("eyeLookOutRight")]) * 0.45f
@@ -134,6 +138,7 @@ class FaceLandmarkAnalyzer(context: Context) {
             cropTop = max(0f, minY - padY),
             cropRight = min(1f, maxX + padX),
             cropBottom = min(1f, maxY + padY),
+            facialMatrix4x4 = matrixCopy,
         )
     }
 

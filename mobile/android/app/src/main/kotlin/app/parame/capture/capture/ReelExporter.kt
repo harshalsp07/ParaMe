@@ -17,7 +17,7 @@ import kotlin.math.sin
 
 /**
  * Renders a real 9:16 H.264 `.mp4` 3D orbit reel (720x1280, 30 fps, 4s = 120 frames)
- * straight on-device using Android's `MediaCodec` + `MediaMuxer` (zero external dependencies).
+ * straight on-device using Android's `MediaCodec` + `MediaMuxer` from soft Gaussian splats.
  */
 object ReelExporter {
 

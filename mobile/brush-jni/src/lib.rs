@@ -199,9 +199,14 @@ pub extern "system" fn Java_app_parame_capture_brush_BrushNative_trainDatasetVul
             cfg.train_config.max_splats = cap_splats;
             cfg.train_config.refine_every = refine;
             cfg.train_config.growth_stop_iter = (steps as f32 * 0.75) as u32;
-            // Randomized background noise eliminates baked wall halos on masked portraits.
-            cfg.train_config.background_noise_strength = 0.25;
+            // Start cleanly from masked portraits + seeded `init.ply` without dissolving opacity into fog.
+            cfg.train_config.background_color = vec![0.05, 0.05, 0.05];
+            cfg.train_config.background_noise_strength = 0.35;
+            cfg.train_config.ssim_weight = 0.25;
+            cfg.train_config.opac_decay = 0.002;
+            cfg.train_config.growth_grad_threshold = 0.0018;
             cfg.model_config.sh_degree = 1; // crisp mobile speed + low VRAM
+            cfg.load_config.alpha_mode = None; // defaults to AlphaMode::Masked (white=keep, black=ignore)
             cfg.load_config.max_resolution = max_res;
             // Cap mobile RAM cache to 256 MiB to stay safely under Android lmkd limits.
             cfg.load_config.max_scene_batch_cache_size = 256 * 1024 * 1024;

@@ -12,8 +12,8 @@ android {
         applicationId = "app.parame.capture"
         minSdk = 31
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.1.0"
+        versionCode = 9
+        versionName = "2.0.0"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -31,7 +31,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("task", "glb")
+        noCompress += listOf("task", "tflite", "glb")
     }
 
     packaging {
