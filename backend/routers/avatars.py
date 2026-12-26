@@ -48,7 +48,7 @@ BUILD_FACE_EST_COST_CENTS = round(
     2,
 )
 DEFAULT_MODAL_BUILD_FACE_FN = "parame-voice:build_face"
-PUBLIC_AVATAR_CACHE_CONTROL = "public, max-age=60, s-maxage=60"
+PUBLIC_AVATAR_CACHE_CONTROL = "public, max-age=60, s-maxage=60, stale-while-revalidate=300"
 
 ALLOWED_IMAGE_CONTENT_TYPES: dict[str, str] = {
     "image/jpeg": "jpg",

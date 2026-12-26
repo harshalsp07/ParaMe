@@ -678,6 +678,38 @@ def _format_style_exemplars(persona: Any) -> str:
     return "\n".join(lines)
 
 
+def _extract_recent_openers(history: list[dict[str, str]] | None, *, limit: int = 3) -> list[str]:
+    """Extract the opening 2-4 words of recent assistant replies to reduce repetitive phrasing."""
+    if not history:
+        return []
+    openers: list[str] = []
+    seen: set[str] = set()
+    for item in reversed(history):
+        role = str(item.get("role", "")).strip().lower()
+        if role not in ("assistant", "model", "persona"):
+            continue
+        words = str(item.get("content", "")).strip().split()
+        if len(words) < 2:
+            continue
+        snippet = " ".join(re.sub(r"[^\w\s']", "", w).lower() for w in words[:3]).strip()
+        snippet = " ".join(snippet.split())
+        if snippet and snippet not in seen:
+            seen.add(snippet)
+            openers.append(snippet)
+        if len(openers) >= limit:
+            break
+    return openers
+
+
+def _max_tokens_for_mode(length_mode: str, channel: str) -> int:
+    norm_ch = (channel or "web").strip().lower()
+    if length_mode == "snappy":
+        return 110 if norm_ch == "voice" else 140
+    if length_mode == "deep_dive":
+        return 750 if norm_ch == "voice" else 950
+    return 240 if norm_ch == "voice" else 320
+
+
 def build_system_prompt(
     persona: Any,
     memories: list[MemoryHit],
@@ -686,6 +718,7 @@ def build_system_prompt(
     length_mode: str = "natural",
     rolling_summary: str | None = None,
     identity_block: str | None = None,
+    avoid_openers: list[str] | None = None,
 ) -> str:
     """Build the static-prefix-first system instruction shared by web chat, SSE, and voice."""
     display_name = str(_persona_field(persona, "display_name", "Twin"))
@@ -705,7 +738,7 @@ def build_system_prompt(
     }.get(length_mode, "Keep it conversational and grounded (35-110 words).")
 
     voice_rule = (
-        "\n6. VOICE MODE: Speak naturally with no markdown, bullet lists, or emojis. "
+        "\n6. VOICE MODE: Speak naturally with no markdown, bullet lists, raw URLs, backticks, asterisks, or emojis. "
         "Keep simple greetings concise (1-2 short spoken sentences), and give clear, complete "
         "multi-sentence explanations whenever the user asks a detailed question. "
         "Sound like someone talking out loud, not reading an article."
@@ -721,6 +754,13 @@ def build_system_prompt(
     exemplar_block = (
         f"\nVoice & Cadence Examples (mirror rhythm, contractions, and directness — do not copy verbatim):\n{exemplars_str}\n"
         if exemplars_str
+        else ""
+    )
+    anti_repeat_block = (
+        "\nVary your opening phrasing; do NOT start this reply with: "
+        + ", ".join(f'"{o}"' for o in avoid_openers[:3])
+        + ".\n"
+        if avoid_openers
         else ""
     )
     summary_block = (
@@ -747,6 +787,7 @@ def build_system_prompt(
         'intensity="0.0-1.0" /> followed immediately by your reply.'
         f"{voice_rule}"
         f"{exemplar_block}"
+        f"{anti_repeat_block}"
         f"{pinned_identity}\n"
         f"Retrieved Personal Memories:\n{memories_str}\n"
         f"{summary_block}"
@@ -824,7 +865,7 @@ def _to_groq_messages(
     return messages
 
 
-def _make_default_gemini_stream(model_name: str) -> ProviderStreamFn:
+def _make_default_gemini_stream(model_name: str, *, max_output_tokens: int | None = None) -> ProviderStreamFn:
     async def _stream(
         system_prompt: str,
         history: list[dict[str, str]],
@@ -842,13 +883,16 @@ def _make_default_gemini_stream(model_name: str) -> ProviderStreamFn:
             client = factory(api_key=api_key)
             _gemini_client_cache[cache_key] = client
         try:
+            cfg_kwargs: dict[str, Any] = {
+                "system_instruction": system_prompt,
+                "temperature": 0.7,
+            }
+            if max_output_tokens is not None:
+                cfg_kwargs["max_output_tokens"] = max_output_tokens
             response_stream = await client.aio.models.generate_content_stream(
                 model=model_name,
                 contents=_to_gemini_contents(history, user_text),
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=0.7,
-                ),
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             async for chunk in response_stream:
                 chunk_text = getattr(chunk, "text", None)
@@ -862,14 +906,17 @@ def _make_default_gemini_stream(model_name: str) -> ProviderStreamFn:
     return _stream
 
 
-def _build_groq_kwargs(model_name: str) -> dict[str, Any]:
+def _build_groq_kwargs(model_name: str, *, max_tokens: int | None = None) -> dict[str, Any]:
     """Return extra Groq request kwargs; clamp reasoning effort for gpt-oss models."""
+    extra: dict[str, Any] = {}
     if model_name.strip().lower().startswith("openai/gpt-oss"):
-        return {"reasoning_effort": "low"}
-    return {}
+        extra["reasoning_effort"] = "low"
+    if max_tokens is not None and max_tokens > 0:
+        extra["max_tokens"] = max_tokens
+    return extra
 
 
-def _make_default_groq_stream(model_name: str) -> ProviderStreamFn:
+def _make_default_groq_stream(model_name: str, *, max_tokens: int | None = None) -> ProviderStreamFn:
     async def _stream(
         system_prompt: str,
         history: list[dict[str, str]],
@@ -892,7 +939,7 @@ def _make_default_groq_stream(model_name: str) -> ProviderStreamFn:
                 messages=_to_groq_messages(system_prompt, history, user_text),
                 temperature=0.7,
                 stream=True,
-                **_build_groq_kwargs(model_name),
+                **_build_groq_kwargs(model_name, max_tokens=max_tokens),
             )
             async for chunk in response_stream:
                 choices = getattr(chunk, "choices", None)
@@ -944,18 +991,18 @@ class TwinBrain:
         )
         self._primary_provider = "gemini" if raw_primary.strip().lower() == "gemini" else "groq"
         self._gemini_stream_fn = gemini_stream_fn or _make_default_gemini_stream(
-            self._gemini_model
+            self._gemini_model,
+            max_output_tokens=950,
         )
         self._groq_stream_fn = groq_stream_fn or _make_default_groq_stream(
-            self._groq_model
+            self._groq_model,
+            max_tokens=360,
         )
         self._voice_groq_stream_fn = (
             groq_stream_fn
             if groq_stream_fn is not None
             else (
-                self._groq_stream_fn
-                if self._voice_groq_model == self._groq_model
-                else _make_default_groq_stream(self._voice_groq_model)
+                _make_default_groq_stream(self._voice_groq_model, max_tokens=240)
             )
         )
         self._first_token_timeout_s = first_token_timeout_s
@@ -1120,6 +1167,7 @@ class TwinBrain:
             length_mode=resolved_mode,
             rolling_summary=rolling_summary,
             identity_block=resolved_identity_block or None,
+            avoid_openers=_extract_recent_openers(effective_history),
         )
 
         active_stream: AsyncIterator[str] | None = None
@@ -1256,17 +1304,23 @@ class TwinBrain:
             sentence_buf = SentenceBuffer(fast_first_chunk=(norm_channel == "voice"))
             sentence_index = 0
             mood_emitted = False
+            emitted_any_text = False
 
             def _emit_safe_text(safe_piece: str) -> list[BrainEvent]:
-                nonlocal sentence_index
+                nonlocal sentence_index, emitted_any_text
                 out: list[BrainEvent] = []
                 if not safe_piece:
                     return out
+                emitted_any_text = True
                 out.append(TokenEvent(t=safe_piece))
                 for sentence in sentence_buf.push(safe_piece):
                     out.append(SentenceEvent(i=sentence_index, text=sentence))
                     sentence_index += 1
                 return out
+
+            def _emit_safety_abort() -> list[BrainEvent]:
+                prefix = "\n\n" if emitted_any_text else ""
+                return _emit_safe_text(prefix + SAFE_ABORT_MESSAGE)
 
             async def _iter_chunks() -> AsyncIterator[str]:
                 if first_chunk is not None:
@@ -1284,7 +1338,7 @@ class TwinBrain:
                 if clean_text:
                     safe_piece, tripped = safety_window.push(clean_text)
                     if tripped:
-                        for ev in _emit_safe_text(SAFE_ABORT_MESSAGE):
+                        for ev in _emit_safety_abort():
                             yield ev
                         break
                     for ev in _emit_safe_text(safe_piece):
@@ -1298,7 +1352,7 @@ class TwinBrain:
                 if tail_text:
                     safe_piece, tripped = safety_window.push(tail_text)
                     if tripped:
-                        for ev in _emit_safe_text(SAFE_ABORT_MESSAGE):
+                        for ev in _emit_safety_abort():
                             yield ev
                     else:
                         for ev in _emit_safe_text(safe_piece):
@@ -1306,7 +1360,7 @@ class TwinBrain:
                 if not safety_window.tripped:
                     flushed_tail, tripped = safety_window.flush()
                     if tripped:
-                        for ev in _emit_safe_text(SAFE_ABORT_MESSAGE):
+                        for ev in _emit_safety_abort():
                             yield ev
                     else:
                         for ev in _emit_safe_text(flushed_tail):

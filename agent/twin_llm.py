@@ -208,12 +208,14 @@ class TwinBrainLLM(llm.LLM):
         publish_data_fn: PublishDataFn | None = None,
         length_mode: str = "auto",
         privacy_tier: str = "public",
+        visitor_id: str | None = None,
     ) -> None:
         super().__init__()
         self._api_base_url = api_base_url.strip().rstrip("/")
         self._internal_secret = internal_secret.strip()
         self._persona_handle = persona_handle.strip().lower()
         self._session_id = session_id
+        self._visitor_id = visitor_id.strip()[:64] if visitor_id else None
         self._room = room
         self._client = client
         self._memory_cache = memory_cache if memory_cache is not None else {}
@@ -293,6 +295,8 @@ class TwinBrainLLMStream(llm.LLMStream):
             "channel": self._brain_llm._channel,
             "session_id": self._brain_llm._session_id,
         }
+        if self._brain_llm._visitor_id:
+            payload["visitor_id"] = self._brain_llm._visitor_id
         if self._brain_llm._length_mode != "auto":
             payload["length_mode"] = self._brain_llm._length_mode
         if self._brain_llm._privacy_tier != "public":

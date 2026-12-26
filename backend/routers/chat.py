@@ -411,10 +411,17 @@ async def chat_stream(
         try:
             # Open a short-lived session for RAG, identity block, and server-owned
             # TurnLedger session state so no DB connection is held across slow LLM/TTS.
+            # Check Redis hot caches in parallel with RAG retrieval where possible.
             identity_block_text = ""
             server_summary = ""
             session_turn_count = 0
             summarized_up_to = 0
+            id_cache_key = f"parame:id_block:{persona.id}:{'owner' if is_owner_chat else 'public'}"
+            sess_cache_key = f"parame:sess:{persona.id}:{visitor_id}:{session_id}"
+            cached_id_block, cached_sess_state = await asyncio.gather(
+                shared_redis.get_json(id_cache_key),
+                shared_redis.get_json(sess_cache_key),
+            )
             async with session_factory() as rag_db:
                 try:
                     memories, rag_ms = await brain.retrieve_memories(
@@ -426,28 +433,36 @@ async def chat_stream(
                         visitor_id=visitor_id,
                         embed_timeout_s=FAST_WEB_EMBED_DEADLINE_S,
                     )
-                    try:
-                        id_block = await load_identity_context_block(
-                            rag_db,
-                            str(persona.id),
-                            include_owner_only=is_owner_chat,
-                        )
-                        identity_block_text = str(id_block.get("text") or "")
-                    except Exception:
-                        logger.debug("Non-fatal identity block load skipped", exc_info=True)
-                    try:
-                        sess_state = await load_session_state(
-                            rag_db,
-                            str(persona.id),
-                            visitor_id,
-                            session_id,
-                        )
-                        if sess_state:
-                            server_summary = str(sess_state.get("rolling_summary") or "")
-                            session_turn_count = int(sess_state.get("turn_count") or 0)
-                            summarized_up_to = int(sess_state.get("summarized_up_to_turn") or 0)
-                    except Exception:
-                        logger.debug("Non-fatal TurnLedger session load skipped", exc_info=True)
+                    if isinstance(cached_id_block, dict) and "text" in cached_id_block:
+                        identity_block_text = str(cached_id_block.get("text") or "")
+                    else:
+                        try:
+                            id_block = await load_identity_context_block(
+                                rag_db,
+                                str(persona.id),
+                                include_owner_only=is_owner_chat,
+                            )
+                            identity_block_text = str(id_block.get("text") or "")
+                        except Exception:
+                            logger.debug("Non-fatal identity block load skipped", exc_info=True)
+                    if isinstance(cached_sess_state, dict) and cached_sess_state.get("session_id") == session_id:
+                        server_summary = str(cached_sess_state.get("rolling_summary") or "")
+                        session_turn_count = int(cached_sess_state.get("turn_count") or 0)
+                        summarized_up_to = int(cached_sess_state.get("summarized_up_to_turn") or 0)
+                    else:
+                        try:
+                            sess_state = await load_session_state(
+                                rag_db,
+                                str(persona.id),
+                                visitor_id,
+                                session_id,
+                            )
+                            if sess_state:
+                                server_summary = str(sess_state.get("rolling_summary") or "")
+                                session_turn_count = int(sess_state.get("turn_count") or 0)
+                                summarized_up_to = int(sess_state.get("summarized_up_to_turn") or 0)
+                        except Exception:
+                            logger.debug("Non-fatal TurnLedger session load skipped", exc_info=True)
                 except Exception:
                     await rag_db.rollback()
                     raise
@@ -709,6 +724,146 @@ async def submit_message_feedback(
     resp = JSONResponse({"status": "recorded", "verdict": req.verdict})
     _set_visitor_cookie(resp, new_cookie)
     return resp
+
+
+class PromoteFeedbackRequest(BaseModel):
+    persona_handle: str
+    question: str = Field(default="", max_length=140)
+
+
+@router.get("/feedback")
+async def list_message_feedback(
+    persona_handle: str = Query(..., min_length=1),
+    limit: int = Query(default=30, ge=1, le=100),
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner-authenticated inbox of visitor voice-likeness feedback (like_me / ai_slop)."""
+    user = await require_clerk_user(authorization)
+    persona = await require_persona_owner(db, persona_handle, user)
+    res = await db.execute(
+        text(
+            """
+            SELECT id, session_id, verdict, message_excerpt, note, created_at
+            FROM message_feedback
+            WHERE persona_id = :pid
+            ORDER BY created_at DESC
+            LIMIT :lim
+            """
+        ),
+        {"pid": persona.id, "lim": limit},
+    )
+    rows = res.fetchall()
+    counts_res = await db.execute(
+        text(
+            """
+            SELECT verdict, COUNT(*) AS cnt
+            FROM message_feedback
+            WHERE persona_id = :pid
+            GROUP BY verdict
+            """
+        ),
+        {"pid": persona.id},
+    )
+    counts = {"like_me": 0, "ai_slop": 0}
+    for r in counts_res.fetchall():
+        v = str(getattr(r, "verdict", ""))
+        if v in counts:
+            counts[v] = int(getattr(r, "cnt", 0) or 0)
+    return {
+        "counts": counts,
+        "items": [
+            {
+                "id": str(r.id),
+                "session_id": getattr(r, "session_id", None),
+                "verdict": str(r.verdict),
+                "message_excerpt": str(r.message_excerpt or ""),
+                "note": getattr(r, "note", None),
+                "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.post("/feedback/{feedback_id}/promote")
+async def promote_feedback_exemplar(
+    feedback_id: str,
+    req: PromoteFeedbackRequest,
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Promote a liked reply into personas.voice_config.style_exemplars (max 8 kept)."""
+    user = await require_clerk_user(authorization)
+    persona = await require_persona_owner(db, req.persona_handle, user)
+    try:
+        fb_uuid = uuid.UUID(feedback_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid feedback_id") from exc
+
+    fb_res = await db.execute(
+        text(
+            """
+            SELECT id, message_excerpt, verdict
+            FROM message_feedback
+            WHERE id = :fid AND persona_id = :pid
+            LIMIT 1
+            """
+        ),
+        {"fid": fb_uuid, "pid": persona.id},
+    )
+    fb = fb_res.fetchone()
+    if fb is None:
+        raise HTTPException(status_code=404, detail="Feedback entry not found")
+    excerpt = str(fb.message_excerpt or "").strip()[:240]
+    if not excerpt:
+        raise HTTPException(status_code=400, detail="Feedback entry has no message excerpt")
+
+    raw_vc = getattr(persona, "voice_config", None)
+    if isinstance(raw_vc, str):
+        try:
+            voice_cfg = json.loads(raw_vc)
+        except ValueError:
+            voice_cfg = {}
+    elif isinstance(raw_vc, dict):
+        voice_cfg = dict(raw_vc)
+    else:
+        voice_cfg = {}
+
+    exemplars = voice_cfg.get("style_exemplars")
+    if not isinstance(exemplars, list):
+        exemplars = []
+    entry: dict[str, str] = {"a": excerpt}
+    clean_q = req.question.strip()[:140]
+    if clean_q:
+        entry["q"] = clean_q
+    deduped = [
+        item for item in exemplars
+        if not (isinstance(item, dict) and str(item.get("a") or "").strip() == excerpt)
+    ]
+    deduped.insert(0, entry)
+    voice_cfg["style_exemplars"] = deduped[:8]
+
+    await db.execute(
+        text(
+            """
+            UPDATE personas
+            SET voice_config = CAST(:vc AS jsonb),
+                updated_at = NOW()
+            WHERE id = :pid
+            """
+        ),
+        {"vc": json.dumps(voice_cfg), "pid": persona.id},
+    )
+    await db.commit()
+    clean_handle = req.persona_handle.lower().strip()
+    public_cache.invalidate_where(
+        lambda k: isinstance(k, tuple)
+        and len(k) >= 3
+        and k[0] in ("persona_public", "chat_persona", "internal_persona")
+        and k[2] == clean_handle
+    )
+    return {"status": "promoted", "exemplar_count": len(voice_cfg["style_exemplars"]), "entry": entry}
 
 
 @router.post("/chat", response_model=ChatResponse)

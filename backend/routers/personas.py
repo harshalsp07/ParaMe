@@ -396,7 +396,15 @@ async def update_persona(
     public_cache.invalidate_where(
         lambda k: isinstance(k, tuple)
         and len(k) >= 3
-        and k[0] in ("persona_public", "chat_persona", "avatar_public", "internal_persona", "tts_persona")
+        and k[0]
+        in (
+            "persona_public",
+            "persona_starters",
+            "chat_persona",
+            "avatar_public",
+            "internal_persona",
+            "tts_persona",
+        )
         and k[2] == clean_handle
     )
     return {"status": "updated", "id": str(updated.id)}

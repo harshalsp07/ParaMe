@@ -6,7 +6,7 @@ import json
 import os
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from livekit import api
 from pydantic import BaseModel
@@ -14,6 +14,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from routers.songs import (
+    VISITOR_COOKIE_MAX_AGE_S,
+    VISITOR_COOKIE_NAME,
+    _is_production,
+    issue_visitor_cookie,
+    verify_visitor_cookie,
+)
 from services.redis_cache import shared_redis
 from services.turnstile import verify_turnstile_token
 
@@ -73,6 +80,7 @@ def _resolve_livekit_config() -> tuple[str, str, str, str, str]:
 async def generate_livekit_token(
     req: TokenRequest,
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
     """Generate an ephemeral WebRTC token with explicit RoomConfiguration agent dispatch."""
@@ -123,13 +131,30 @@ async def generate_livekit_token(
         (req.participant_name or "").strip() or f"visitor_{uuid.uuid4().hex[:6]}"
     )
 
+    cookies = getattr(request, "cookies", None) or {}
+    visitor_id = verify_visitor_cookie(cookies.get(VISITOR_COOKIE_NAME))
+    new_visitor_cookie: str | None = None
+    if not visitor_id:
+        visitor_id, new_visitor_cookie = issue_visitor_cookie()
+
     dispatch_metadata = json.dumps(
         {
             "persona_handle": handle,
             "persona_id": persona_id,
             "session_id": session_id,
+            "visitor_id": visitor_id,
         }
     )
+    if new_visitor_cookie and hasattr(response, "set_cookie"):
+        response.set_cookie(
+            key=VISITOR_COOKIE_NAME,
+            value=new_visitor_cookie,
+            max_age=VISITOR_COOKIE_MAX_AGE_S,
+            httponly=True,
+            secure=_is_production(),
+            samesite="lax",
+            path="/",
+        )
     room_config = api.RoomConfiguration(
         agents=[
             api.RoomAgentDispatch(

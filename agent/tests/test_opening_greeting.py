@@ -28,3 +28,21 @@ def test_build_opening_greeting_default_is_conversational_and_honest():
     g = build_opening_greeting({"bio": "Building fast 3D tools in Rust."}, "Harshal")
     assert "AI twin" in g
     assert "What would you like to talk about?" not in g
+
+
+def test_parse_dispatch_context_extracts_visitor_id_safely():
+    from agent.main import parse_dispatch_context, parse_dispatch_metadata
+
+    h, sid, vid = parse_dispatch_context(
+        '{"persona_handle":"Harshal","session_id":"s-42","visitor_id":"v-abc"}',
+        default_handle="fallback",
+        default_session_id="def",
+    )
+    assert (h, sid, vid) == ("harshal", "s-42", "v-abc")
+
+    # Legacy 2-tuple wrapper remains compatible
+    assert parse_dispatch_metadata(
+        '{"persona_handle":"Harshal","session_id":"s-42","visitor_id":"v-abc"}',
+        default_handle="fallback",
+        default_session_id="def",
+    ) == ("harshal", "s-42")

@@ -831,7 +831,7 @@ async def test_get_avatars_returns_active_and_fallback_glb(clerk_auth_env):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get("/api/avatars/alice")
     assert resp.status_code == 200
-    assert resp.headers.get("cache-control") == "public, max-age=60, s-maxage=60"
+    assert resp.headers.get("cache-control") == "public, max-age=60, s-maxage=60, stale-while-revalidate=300"
     assert resp.json() == {
         "active": {
             "id": str(v1_id),

@@ -503,43 +503,61 @@ async def load_identity_context_block(
     return payload
 
 
+_memory_http_clients: dict[int, Any] = {}
+
+
+def _get_memory_http_client() -> Any:
+    """Return a loop-scoped pooled httpx.AsyncClient so 220 ms query rewrites skip TLS setup."""
+    import httpx
+
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    client = _memory_http_clients.get(key)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=1.5, read=6.0, write=2.0, pool=1.5),
+            limits=httpx.Limits(max_keepalive_connections=6, max_connections=12),
+        )
+        _memory_http_clients[key] = client
+    return client
+
+
 async def _rewrite_query_once(query: str, scene_titles: list[str]) -> str | None:
-    """Single fast sufficiency rewrite (<= 220 ms cap) using Groq when available."""
+    """Single fast sufficiency rewrite (<= 220 ms cap) using Groq with pooled HTTP keep-alive."""
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
     if not api_key:
         return None
     try:
-        import httpx
-
         hints = f" Known chapters: {', '.join(scene_titles[:6])}." if scene_titles else ""
-        async with httpx.AsyncClient(timeout=0.22) as client:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant"),
-                    "max_tokens": 32,
-                    "temperature": 0.0,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": f"Rewrite the user question into 4-8 crisp search keywords for a personal memory database.{hints} Reply with keywords only.",
-                        },
-                        {"role": "user", "content": query},
-                    ],
-                },
-            )
-            if resp.status_code != 200:
-                return None
-            content = (
-                resp.json()
-                .get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
-                .strip()
-            )
-            if content and content.lower() != query.lower():
-                return content[:160]
+        client = _get_memory_http_client()
+        resp = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=0.28,
+            json={
+                "model": os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant"),
+                "max_tokens": 32,
+                "temperature": 0.0,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": f"Rewrite the user question into 4-8 crisp search keywords for a personal memory database.{hints} Reply with keywords only.",
+                    },
+                    {"role": "user", "content": query},
+                ],
+            },
+        )
+        if resp.status_code != 200:
+            return None
+        content = (
+            resp.json()
+            .get("choices", [{}])[0]
+            .get("message", {})
+            .get("content", "")
+            .strip()
+        )
+        if content and content.lower() != query.lower():
+            return content[:160]
     except Exception:
         return None
     return None
@@ -727,45 +745,44 @@ async def reflect_on_memories(
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
     if api_key:
         try:
-            import httpx
-
             context = "\n".join(
                 f"[{h.id}] ({h.memory_type}{', pinned' if h.is_pinned else ''}): {h.narrative_text}"
                 for h in hits[:8]
             )
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                resp = await client.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
-                        "max_tokens": 260,
-                        "temperature": 0.2,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": "Answer concisely using ONLY the supplied memories. Cite memory IDs inline in square brackets like [id]. Flag any contradictions honestly.",
-                            },
-                            {"role": "user", "content": f"Question: {question}\n\nMemories:\n{context}"},
-                        ],
-                    },
+            client = _get_memory_http_client()
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=6.0,
+                json={
+                    "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                    "max_tokens": 260,
+                    "temperature": 0.2,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "Answer concisely using ONLY the supplied memories. Cite memory IDs inline in square brackets like [id]. Flag any contradictions honestly.",
+                        },
+                        {"role": "user", "content": f"Question: {question}\n\nMemories:\n{context}"},
+                    ],
+                },
+            )
+            if resp.status_code == 200:
+                synth = (
+                    resp.json()
+                    .get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                    .strip()
                 )
-                if resp.status_code == 200:
-                    synth = (
-                        resp.json()
-                        .get("choices", [{}])[0]
-                        .get("message", {})
-                        .get("content", "")
-                        .strip()
-                    )
-                    if synth:
-                        return {
-                            "answer": synth,
-                            "citations": citations,
-                            "conflicts": conflicts,
-                            "confidence": confidence,
-                            "memory_types_used": types_used,
-                        }
+                if synth:
+                    return {
+                        "answer": synth,
+                        "citations": citations,
+                        "conflicts": conflicts,
+                        "confidence": confidence,
+                        "memory_types_used": types_used,
+                    }
         except Exception:
             logger.debug("Reflect LLM call unavailable; using deterministic synthesis", exc_info=True)
 

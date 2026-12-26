@@ -24,7 +24,11 @@ from services.auth import ClerkUser, require_clerk_user
 from services.brain import FAST_VOICE_EMBED_DEADLINE_S, TwinBrain, UnansweredFlagEvent
 from services.memory_os import load_identity_context_block, recall_memories, resolve_persona_tenant_id
 from services.rag import is_trivial_utterance
-from services.turn_ledger import load_session_state, sanitize_untrusted_summary
+from services.turn_ledger import (
+    load_session_state,
+    sanitize_untrusted_summary,
+    upsert_session_turn_count,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +93,7 @@ class InternalLogRequest(BaseModel):
     message_text: str
     is_audio: bool = False
     audio_url: str | None = None
+    visitor_id: str | None = None
 
 
 class InternalLatencyRequest(BaseModel):
@@ -349,6 +354,18 @@ async def internal_insert_log(
     )
     row = result.fetchone()
     await db.commit()
+    if req.visitor_id and req.sender_type == "persona":
+        try:
+            await upsert_session_turn_count(
+                db,
+                persona_id=str(req.persona_id),
+                visitor_id=req.visitor_id.strip()[:64],
+                session_id=req.session_id,
+                delta_turns=1,
+            )
+        except Exception:
+            await db.rollback()
+            logger.debug("Non-fatal voice TurnLedger update skipped", exc_info=True)
     return {"status": "logged", "id": str(row.id) if row is not None else None}
 
 

@@ -90,6 +90,30 @@ def _is_uuid(value: str | None) -> bool:
         return False
 
 
+def parse_dispatch_context(
+    raw_metadata: str | None,
+    *,
+    default_handle: str,
+    default_session_id: str,
+) -> tuple[str, str, str | None]:
+    """Parse persona_handle, session_id, and optional visitor_id from dispatch metadata."""
+    text = (raw_metadata or "").strip()
+    if not text:
+        return default_handle, default_session_id, None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return default_handle, default_session_id, None
+        if isinstance(data, dict):
+            handle = str(data.get("persona_handle") or default_handle).strip().lower()
+            session_id = str(data.get("session_id") or default_session_id).strip()
+            raw_vid = data.get("visitor_id")
+            visitor_id = str(raw_vid).strip()[:64] if isinstance(raw_vid, str) and raw_vid.strip() else None
+            return handle or default_handle, session_id or default_session_id, visitor_id
+    return text.lower(), default_session_id, None
+
+
 def parse_dispatch_metadata(
     raw_metadata: str | None,
     *,
@@ -97,19 +121,12 @@ def parse_dispatch_metadata(
     default_session_id: str,
 ) -> tuple[str, str]:
     """Parse JSON RoomAgentDispatch metadata (or plain handle string) safely."""
-    text = (raw_metadata or "").strip()
-    if not text:
-        return default_handle, default_session_id
-    if text.startswith("{"):
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            return default_handle, default_session_id
-        if isinstance(data, dict):
-            handle = str(data.get("persona_handle") or default_handle).strip().lower()
-            session_id = str(data.get("session_id") or default_session_id).strip()
-            return handle or default_handle, session_id or default_session_id
-    return text.lower(), default_session_id
+    handle, session_id, _visitor_id = parse_dispatch_context(
+        raw_metadata,
+        default_handle=default_handle,
+        default_session_id=default_session_id,
+    )
+    return handle, session_id
 
 
 def _has_livekit_cloud_creds() -> bool:
@@ -348,6 +365,7 @@ async def log_turn(
     channel: str = "voice",
     is_audio: bool = True,
     audio_url: str | None = None,
+    visitor_id: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> bool:
     """Log conversation turns solely via POST /internal/logs (never /api/twin/chat)."""
@@ -357,18 +375,21 @@ async def log_turn(
     owns = client is None
     http_client = client or httpx.AsyncClient(timeout=8.0)
     try:
+        body: dict[str, Any] = {
+            "persona_id": str(persona_id),
+            "channel": channel,
+            "session_id": session_id,
+            "sender_type": sender_type,
+            "message_text": message_text,
+            "is_audio": is_audio,
+            "audio_url": audio_url,
+        }
+        if visitor_id:
+            body["visitor_id"] = visitor_id
         resp = await http_client.post(
             f"{api_base_url.strip().rstrip('/')}/internal/logs",
             headers={"X-Internal-Secret": internal_secret.strip()},
-            json={
-                "persona_id": str(persona_id),
-                "channel": channel,
-                "session_id": session_id,
-                "sender_type": sender_type,
-                "message_text": message_text,
-                "is_audio": is_audio,
-                "audio_url": audio_url,
-            },
+            json=body,
         )
         return resp.status_code == 200
     except Exception as exc:
@@ -497,7 +518,7 @@ def prewarm(proc: JobProcess) -> None:
 async def entrypoint(ctx: JobContext) -> None:
     """Main LiveKit Agents 1.x voice call entrypoint."""
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
-    persona_handle, session_id = parse_dispatch_metadata(
+    persona_handle, session_id, visitor_id = parse_dispatch_context(
         ctx.job.metadata,
         default_handle=DEFAULT_PERSONA_HANDLE,
         default_session_id=ctx.room.name,
@@ -564,6 +585,7 @@ async def entrypoint(ctx: JobContext) -> None:
             internal_secret=INTERNAL_API_SECRET,
             persona_handle=persona_handle,
             session_id=session_id,
+            visitor_id=visitor_id,
             room=ctx.room,
             client=http_client,
             memory_cache=memory_cache,
@@ -753,6 +775,7 @@ async def entrypoint(ctx: JobContext) -> None:
                         message_text=text,
                         channel="voice",
                         is_audio=True,
+                        visitor_id=visitor_id,
                         client=http_client,
                     )
                 )
