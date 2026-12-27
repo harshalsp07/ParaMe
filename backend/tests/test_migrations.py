@@ -416,3 +416,20 @@ def test_schema_sql_matches_all_migrations():
 
     missing = sorted(expected_tables - schema_tables)
     assert not missing, f"backend/db/schema.sql missing tables: {missing}"
+
+    mig_nums = sorted(
+        int(m.group(1))
+        for mig in MIGRATIONS_DIR.glob("*.sql")
+        if (m := re.match(r"^(\d+)_", mig.name))
+    )
+    first_num = f"{mig_nums[0]:04d}"
+    last_num = f"{mig_nums[-1]:04d}"
+    header_match = re.search(
+        r"DATABASE SCHEMA\s*\((\d{4})\s*-\s*(\d{4})\)",
+        schema_sql,
+    )
+    assert header_match is not None, "backend/db/schema.sql missing version range banner"
+    assert (header_match.group(1), header_match.group(2)) == (first_num, last_num), (
+        f"backend/db/schema.sql banner says ({header_match.group(1)} - {header_match.group(2)}), "
+        f"expected ({first_num} - {last_num})"
+    )

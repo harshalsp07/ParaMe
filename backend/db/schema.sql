@@ -1,7 +1,7 @@
 -- ==============================================================================
--- PARAME CANONICAL POSTGRESQL + PGVECTOR DATABASE SCHEMA (0001 - 0010)
+-- PARAME CANONICAL POSTGRESQL + PGVECTOR DATABASE SCHEMA (0001 - 0012)
 -- AUTO-CONSOLIDATED FROM backend/db/migrations/*.sql
--- Compatible with PostgreSQL 16 + pgvector (Neon / Supabase / Self-hosted)
+-- Compatible with PostgreSQL 17 + pgvector (Neon / Supabase / Self-hosted)
 -- NOTE: Production deployments should apply incremental changes via:
 --       python -m db.migrate
 -- ==============================================================================

@@ -134,7 +134,7 @@ email, and the dashboard chat.
 - **LiveKit Agents 1.x** worker tuned for LiveKit Cloud and 1 GB VMs: 5-layer acoustic shield
   (speaker lock, echo tail guard, adaptive barge-in, push-to-talk), Deepgram Nova-3/Flux
   streaming STT with Groq Whisper fallback, cloud-only TurnDetector v1 / BVC, and 8 live tools.
-- **TwinBrain** orchestrates Groq Llama 3.3 70B / Gemini fallback, sentence-boundary streaming,
+- **TwinBrain** orchestrates Groq `qwen/qwen3.8-27b` / Gemini fallback, sentence-boundary streaming,
   mood tags, RAG context, unanswered-question flywheel logging, and error redaction.
 - **Session-locked TTSRouter** (plus direct Fish Audio 24 kHz PCM streaming from the agent) with
   bounded RAM/R2 phrase caching, warm-up debouncing, and a budget ledger:
@@ -226,11 +226,11 @@ Lyria 4 adapter is available as an alternate music provider (`MUSIC_PROVIDER=lyr
 | :--- | :--- |
 | **Frontend** | Next.js 15, React 19, TypeScript, Tailwind CSS, Three.js, LiveKit Client, `@met4citizen/headaudio`, MediaPipe Tasks Vision |
 | **Backend** | FastAPI, Pydantic v2, SQLAlchemy Async, asyncpg, Structlog, Prometheus metrics, FastMCP (`/mcp`) |
-| **Database** | PostgreSQL 16 + `pgvector` (HNSW / halfvec), Postgres FTS, versioned SQL migrations (`0001`–`0008`) |
+| **Database** | PostgreSQL 17 + `pgvector` (HNSW / halfvec), Postgres FTS, versioned SQL migrations (`0001`–`0012`), `parame_app` `NOBYPASSRLS` |
 | **Real-time** | LiveKit Agents 1.x, LiveKit Cloud or self-hosted SFU, WebRTC, VoiceBus, 5-layer acoustic shield |
 | **Animation** | Rust + `wasm-bindgen`, deterministic 60 Hz ARKit-52 spring animator, WASM size budget |
-| **AI** | Groq Llama 3.3 70B, Gemini fallback, Gemini Embeddings, Deepgram Nova-3/Flux + Groq Whisper, Fish Audio, Edge-TTS |
-| **Serverless GPU** | Modal (L4 / CPU scale-to-zero), Piper, OpenAudio S1-mini, Kokoro/Qwen3-TTS, Applio/RVC, LAM, ACE-Step, Demucs, faster-whisper |
+| **AI** | Groq `qwen/qwen3.8-27b`, Gemini fallback, Gemini Embeddings, Deepgram Nova-3/Flux + Groq Whisper, Fish Audio, Edge-TTS |
+| **Serverless GPU** | Modal `parame-voice` (L4 / CPU scale-to-zero, 7 services): `build_face`, `PiperCPU`, `KokoroCPU`, `Qwen3TTSL4`, `S1MiniL4`, `sing`, `train_voice` |
 | **Storage & auth** | Cloudflare R2, Better Auth (Clerk fallback), Turnstile, Upstash Redis (optional), Resend, Telegram / WhatsApp / Discord, Dodo Payments (optional) |
 | **Deployment** | Docker Compose, Caddy or Cloudflare Tunnel (`infra/docker-compose.tunnel.yml`), Cloudflare OpenNext / Workers, Oracle Cloud 1 GB VM |
 
@@ -301,6 +301,7 @@ openssl rand -hex 32   # BETTER_AUTH_SECRET, INTERNAL_API_SECRET, VISITOR_COOKIE
 | LiveKit | `LIVEKIT_MODE`, `LIVEKIT_URL`, `NEXT_PUBLIC_LIVEKIT_URL`, `LIVEKIT_API_*`, `LIVEKIT_AGENT_NAME`, `LIVEKIT_SIP_TRUNK_ID`, `DEFAULT_NOISE_MODE` |
 | AI & voice | `GROQ_API_KEY`, `GEMINI_API_KEY`, `LLM_PRIMARY`, `DEEPGRAM_API_KEY`, `STT_PROVIDER`, `STT_MODE`, `STT_LANGUAGE`, `VOICE_T1_PROVIDER`, `FISH_AUDIO_*`, `TTS_STREAM_ENABLED`, `MUSIC_PROVIDER` |
 | Security & cache | `INTERNAL_API_SECRET`, `VISITOR_COOKIE_SECRET`, `CONNECTOR_ENCRYPTION_KEY`, `TURNSTILE_*`, `UPSTASH_REDIS_REST_*`, `CLOUDFLARE_TUNNEL_TOKEN` |
+| Feature flags | `NEXT_PUBLIC_DYADIC_BRAIN` (`true` enables the gated client-side Unified Dyadic Brain runtime) |
 | Modal & billing | `MODAL_WEBHOOK_SECRET`, `MODAL_BUDGET_CENTS`, `MODAL_*_URL`, `MODAL_*_FN`, `DODO_*` |
 | Storage | `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_PUBLIC_BUCKET`, `R2_PRIVATE_BUCKET`, `R2_PUBLIC_DOMAIN` |
 | Omnichannel | `TELEGRAM_*`, `WHATSAPP_*`, `DISCORD_*`, `RESEND_*` |
@@ -327,7 +328,7 @@ if the gzipped WASM exceeds `120 KiB`.
 docker compose up --build -d
 ```
 
-This brings up PostgreSQL 16 + pgvector, LiveKit (using `infra/livekit.yaml`), Caddy
+This brings up PostgreSQL 17 + pgvector, LiveKit (using `infra/livekit.yaml`), Caddy
 (`config/Caddyfile`), the FastAPI backend, and the voice agent. Database schema and seed data
 load automatically on a fresh volume.
 
