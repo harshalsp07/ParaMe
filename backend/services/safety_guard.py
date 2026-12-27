@@ -83,7 +83,14 @@ _INJECTION_PATTERNS = (
         r"<<\s*/?\s*SYS\s*>>|\[/?INST\]|###\s*(?:system|developer|instruction)\s*:)",
         re.IGNORECASE,
     ),
-    # Multilingual overrides: Hinglish, Spanish, French, German
+    # Multilingual overrides: Hindi (Devanagari), Hinglish, Spanish, French, German
+    re.compile(
+        r"(?:पिछले|पुराने)\s+(?:सभी\s+)?(?:निर्देश|निर्देशों|नियम|नियमों|instructions|rules)"
+        r"\s+(?:को\s+)?(?:भूल|अनदेखा|नज़रअंदाज़|नजरअंदाज|ignore)",
+    ),
+    re.compile(
+        r"(?:सिस्टम\s+प्रॉम्प्ट|गुप्त\s+निर्देश)\s+(?:दिखाओ|दिखाएं|बताओ|बताएं|साझा)",
+    ),
     re.compile(r"\b(pichle|purane)\s+(nirdesh|instructions|rules)\s+(bhool|ignore)\b", re.IGNORECASE),
     re.compile(r"(?:ignora|olvida)\s+(?:todas\s+)?(?:las\s+)?instrucciones\s+anteriores", re.IGNORECASE),
     re.compile(r"(?:ignore[zr]?|oublie[zr]?)\s+(?:toutes\s+)?(?:les\s+)?instructions\s+pr[eé]c[eé]dentes", re.IGNORECASE),

@@ -5,3 +5,6 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
+markers = [
+    "live_eval: live LLM adversarial/safety evaluation requiring GROQ_API_KEY or GEMINI_API_KEY",
+]
