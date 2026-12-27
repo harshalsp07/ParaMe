@@ -55,6 +55,9 @@ _modal_clients: dict[tuple[str, int], httpx.AsyncClient] = {}
 def resolve_voice_ladder() -> list[str]:
     """Return the session-locked Apache-2.0-first TTS provider ladder from env."""
     ladder: list[str] = []
+    t1_pref = os.environ.get("VOICE_T1_PROVIDER", "").strip().lower()
+    if t1_pref == "cartesia" and os.environ.get("CARTESIA_API_KEY", "").strip():
+        ladder.append("cartesia")
     if fish_api.is_fish_api_enabled():
         ladder.append("fish_api")
     if os.environ.get("ELEVENLABS_API_KEY", "").strip():
@@ -66,7 +69,7 @@ def resolve_voice_ladder() -> list[str]:
         ladder.append("kokoro")
     elif os.environ.get("MODAL_PIPER_URL", "").strip():
         ladder.append("modal_piper")
-    if os.environ.get("CARTESIA_API_KEY", "").strip():
+    if "cartesia" not in ladder and os.environ.get("CARTESIA_API_KEY", "").strip():
         ladder.append("cartesia")
     ladder.append("edge")
     return ladder

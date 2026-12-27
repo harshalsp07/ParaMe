@@ -8,7 +8,23 @@ from __future__ import annotations
 
 import math
 import re
+import struct
 from typing import Any
+
+# Canonical ARKit-52 index ordering matching twin-core and ml/configs/rig_schema.json.
+ARKIT_52_ORDER: tuple[str, ...] = (
+    "eyeBlinkLeft", "eyeLookDownLeft", "eyeLookInLeft", "eyeLookOutLeft", "eyeLookUpLeft",
+    "eyeSquintLeft", "eyeWideLeft", "eyeBlinkRight", "eyeLookDownRight", "eyeLookInRight",
+    "eyeLookOutRight", "eyeLookUpRight", "eyeSquintRight", "eyeWideRight", "jawForward",
+    "jawLeft", "jawRight", "jawOpen", "mouthClose", "mouthFunnel", "mouthPucker",
+    "mouthLeft", "mouthRight", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft",
+    "mouthFrownRight", "mouthDimpleLeft", "mouthDimpleRight", "mouthStretchLeft",
+    "mouthStretchRight", "mouthRollLower", "mouthRollUpper", "mouthShrugLower",
+    "mouthShrugUpper", "mouthPressLeft", "mouthPressRight", "mouthLowerDownLeft",
+    "mouthLowerDownRight", "mouthUpperUpLeft", "mouthUpperUpRight", "browDownLeft",
+    "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight", "cheekPuff",
+    "cheekSquintLeft", "cheekSquintRight", "noseSneerLeft", "noseSneerRight", "tongueOut",
+)
 
 # Digraphs matched before single characters for natural English & Hinglish articulation.
 _DIGRAPH_SHAPES: dict[str, tuple[dict[str, float], int]] = {
@@ -171,3 +187,18 @@ def generate_viseme_track(
         "frames": frames,
         "source": "phoneme_fallback",
     }
+
+
+def pack_visemes_float32(track: dict[str, Any]) -> bytes:
+    """Pack a sparse viseme track into dense little-endian Float32 frames (52 ARKit + head_pitch_deg)."""
+    frames = track.get("frames") or []
+    if not frames:
+        return b""
+    out = bytearray()
+    for frame in frames:
+        shapes = frame.get("shapes") if isinstance(frame, dict) else None
+        shapes = shapes if isinstance(shapes, dict) else {}
+        vals = [max(0.0, min(1.0, float(shapes.get(name, 0.0)))) for name in ARKIT_52_ORDER]
+        vals.append(float(frame.get("head_pitch_deg", 0.0)) if isinstance(frame, dict) else 0.0)
+        out.extend(struct.pack("<53f", *vals))
+    return bytes(out)

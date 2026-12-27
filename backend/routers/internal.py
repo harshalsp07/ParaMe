@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import inspect
 import json
@@ -111,6 +112,73 @@ class InternalMemoryRecallRequest(BaseModel):
     persona_id: uuid.UUID
     query: str = Field(..., min_length=1, max_length=1000)
     limit: int = Field(default=4, ge=1, le=10)
+
+
+class InternalPrefetchRequest(BaseModel):
+    persona_handle: str = Field(..., min_length=1, max_length=64)
+    session_id: str = Field(..., min_length=1, max_length=120)
+    partial_transcript: str = Field(..., min_length=1, max_length=600)
+    visitor_id: str | None = None
+
+
+PREFETCH_TTL_S = 8
+MAX_PREFETCH_BYTES = 8192
+
+
+@router.post("/brain/prefetch", dependencies=[Depends(require_internal_secret)])
+async def internal_brain_prefetch(
+    req: InternalPrefetchRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Speculatively prefetch RAG memories, identity block, and Style DNA into Redis (8s TTL)."""
+    clean_handle = req.persona_handle.strip().lower()
+    clean_session = req.session_id.strip()[:64]
+    clean_partial = " ".join(req.partial_transcript.strip().split())
+    sha16 = hashlib.sha256(clean_partial.lower().encode("utf-8")).hexdigest()[:16]
+    cache_key = f"prefetch:{clean_session}:{sha16}"
+
+    res = await db.execute(
+        text(
+            """
+            SELECT id, handle, tenant_id, display_name, style_dna
+            FROM personas
+            WHERE LOWER(handle) = :handle
+            LIMIT 1
+            """
+        ),
+        {"handle": clean_handle},
+    )
+    persona = res.fetchone()
+    if persona is None:
+        raise HTTPException(status_code=404, detail="Persona not found")
+
+    memories = await recall_memories(
+        db,
+        str(getattr(persona, "id")),
+        clean_partial,
+        limit=4,
+    )
+    identity_block = await load_identity_context_block(db, str(getattr(persona, "id")))
+    raw_style = getattr(persona, "style_dna", None)
+    payload: dict[str, Any] = {
+        "persona_handle": clean_handle,
+        "persona_id": str(getattr(persona, "id")),
+        "memories": list(memories)[:4] if isinstance(memories, list) else [],
+        "identity_block": (identity_block or "")[:2400],
+        "style_dna": raw_style if isinstance(raw_style, dict) else {},
+    }
+    encoded = json.dumps(payload, default=str)
+    if len(encoded.encode("utf-8")) > MAX_PREFETCH_BYTES:
+        payload["identity_block"] = payload["identity_block"][:800]
+        payload["memories"] = payload["memories"][:2]
+
+    await shared_redis.set_json(cache_key, payload, ttl_s=PREFETCH_TTL_S)
+    return {
+        "cached": True,
+        "cache_key": cache_key,
+        "ttl_s": PREFETCH_TTL_S,
+        "memory_count": len(payload["memories"]),
+    }
 
 
 async def _persist_unanswered_flag(

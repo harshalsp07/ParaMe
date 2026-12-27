@@ -7,10 +7,25 @@ from dataclasses import dataclass, field
 
 _SENTENCE_END_RE = re.compile(r"[.?!]+(?:\s|$)")
 _CLAUSE_END_RE = re.compile(r"[,;:—](?:\s|$)")
+_DISCOURSE_MARKER_RE = re.compile(r"\b(?:well|honestly|actually|so|look|listen),\s", re.IGNORECASE)
 
 
 class ProsodicClauseChunker:
-    """Flushes the first chunk fast (8-18w / >=12 comma / 20w hard cap), then 16-45w chunks."""
+    """Flushes the first chunk fast (8-18w / >=12 comma / 20w hard cap), then 16-45w chunks.
+
+    Use `ProsodicClauseChunker.fast_start()` for sub-300ms speculative voice mode
+    (5-14w first clause + discourse-marker onset splits).
+    """
+
+    @classmethod
+    def fast_start(cls) -> "ProsodicClauseChunker":
+        return cls(
+            first_min_words=5,
+            first_comma_words=7,
+            first_max_words=14,
+            followup_min_words=14,
+            followup_max_words=38,
+        )
 
     def __init__(
         self,
@@ -71,6 +86,12 @@ class ProsodicClauseChunker:
                     wc = len(prefix.split())
                     if self._first_comma_words <= wc <= self._first_max_words:
                         return m.end()
+            if self._first_min_words <= 5 and word_count >= 5:
+                dm = _DISCOURSE_MARKER_RE.search(text)
+                if dm is not None:
+                    wc = len(text[: dm.end()].split())
+                    if 2 <= wc <= self._first_max_words:
+                        return dm.end()
             if word_count > self._first_max_words:
                 return _end_of_nth_word(text, self._first_max_words)
             return None

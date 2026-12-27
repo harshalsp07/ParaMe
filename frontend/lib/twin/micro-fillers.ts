@@ -1,4 +1,28 @@
 export const THINKING_FILLER_DELAY_MS = 700;
+export const FAST_FILLER_DELAY_MS = 450;
+export const FILLER_DUCK_MS = 35;
+
+/**
+ * Smoothly duck a Web Audio GainNode over 35 ms (exponential ramp) when live TTS
+ * arrives mid-filler so transitions never clip or pop.
+ */
+export function duckGainNode(
+  gainNode: { gain: { value: number; cancelScheduledValues?: (t: number) => void; setValueAtTime?: (v: number, t: number) => void; exponentialRampToValueAtTime?: (v: number, t: number) => void } },
+  currentTimeS: number,
+  targetGain: number = 0.0001,
+  fadeMs: number = FILLER_DUCK_MS
+): void {
+  const safeTarget = Math.max(0.0001, targetGain);
+  const startVal = Math.max(0.0001, gainNode.gain.value || 1.0);
+  const endTime = currentTimeS + Math.max(0.005, fadeMs / 1000);
+  gainNode.gain.cancelScheduledValues?.(currentTimeS);
+  gainNode.gain.setValueAtTime?.(startVal, currentTimeS);
+  if (typeof gainNode.gain.exponentialRampToValueAtTime === 'function') {
+    gainNode.gain.exponentialRampToValueAtTime(safeTarget, endTime);
+  } else {
+    gainNode.gain.value = safeTarget;
+  }
+}
 
 export const DEFAULT_MICRO_FILLERS: readonly string[] = [
   '/fillers/hmm.ogg',
