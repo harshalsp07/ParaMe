@@ -133,6 +133,8 @@ describe('middleware Better Auth session guard', () => {
       '/robots.txt',
       '/sitemap.xml',
       '/embed/harshal',
+      '/p/demo',
+      '/stage/demo',
       '/sign-in',
       '/sign-up',
       '/lab/bench?renderer=mesh',

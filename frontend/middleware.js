@@ -7,6 +7,8 @@ const PUBLIC_PREFIXES = [
   '/benchmarks',
   '/docs',
   '/embed/',
+  '/p/',
+  '/stage/',
   '/trust',
   '/u/',
   '/lab/bench',
