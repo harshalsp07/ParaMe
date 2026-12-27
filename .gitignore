@@ -78,4 +78,10 @@ test-results/
 .lighthouseci/
 frontend/public/wasm/
 frontend/public/headaudio/
+ml/.venv/
+ml/.pytest_cache/
+ml/artifacts/
+ml/data/
+*.onnx.data
+frontend/public/models/*.onnx
 !frontend/lib/
