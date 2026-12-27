@@ -127,15 +127,32 @@ async def test_internal_brain_prefetch_stores_bounded_redis_context(monkeypatch)
         stored[key] = (value, ttl_s)
 
     monkeypatch.setattr(internal_router.shared_redis, "set_json", fake_set_json)
+    from services.rag import MemoryHit
+
     monkeypatch.setattr(
         internal_router,
         "recall_memories",
-        AsyncMock(return_value=[{"id": "m1", "caption": "Built ParaMe in 2026"}]),
+        AsyncMock(
+            return_value={
+                "hits": [
+                    MemoryHit(
+                        id="m1",
+                        narrative_text="Built ParaMe in 2026",
+                        source_type="manual",
+                        media_url=None,
+                        metadata={},
+                        captured_at="2026-12-01",
+                        score=0.9,
+                    )
+                ],
+                "is_low_confidence": False,
+            }
+        ),
     )
     monkeypatch.setattr(
         internal_router,
         "load_identity_context_block",
-        AsyncMock(return_value="Builder from India"),
+        AsyncMock(return_value={"text": "Builder from India", "scene_titles": []}),
     )
 
     class _FakeDB:

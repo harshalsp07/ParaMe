@@ -7,8 +7,29 @@
  * `mountCustomRoomBackdrop()`.
  */
 
+import {
+  DynamicQualityGuard,
+  loadSparkWorldEngine,
+  pickSplatLodBudget,
+} from '@/lib/twin/spark-world-engine';
+
 export const MAX_ROOM_SPLAT_BYTES = 25 * 1024 * 1024;
 export const MAX_ROOM_POINTS = 250_000;
+
+export async function probeRoomRenderBackend(): Promise<{
+  backend: 'spark' | 'three_fallback';
+  pointBudget: number;
+  qualityGuard: DynamicQualityGuard;
+}> {
+  const probed = await loadSparkWorldEngine();
+  const isMobile =
+    typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+  return {
+    backend: probed.backend,
+    pointBudget: pickSplatLodBudget(isMobile ? 'mid_mobile' : 'desktop'),
+    qualityGuard: new DynamicQualityGuard({ initialDpr: isMobile ? 1.5 : 2.0 }),
+  };
+}
 const SPZ_MAGIC_LE = 0x5053474e; // ASCII "NGSP"
 const SH_C0 = 0.28209479177387814;
 const SPZ_COLOR_SCALE = 0.15;

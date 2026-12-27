@@ -23,8 +23,12 @@ from services.redis_cache import shared_redis
 from services.ttl_cache import bind_cache_key, public_cache
 from services.auth import ClerkUser, require_clerk_user
 from services.brain import FAST_VOICE_EMBED_DEADLINE_S, TwinBrain, UnansweredFlagEvent
-from services.memory_os import load_identity_context_block, recall_memories, resolve_persona_tenant_id
-from services.rag import is_trivial_utterance
+from services.memory_os import (
+    load_identity_context_block,
+    recall_memories,
+    resolve_persona_tenant_id,
+)
+from services.rag import MemoryHit, is_trivial_utterance
 from services.turn_ledger import (
     load_session_state,
     sanitize_untrusted_summary,
@@ -84,6 +88,7 @@ class InternalBrainRequest(BaseModel):
     rolling_summary: str | None = None
     tenant_id: str | None = None
     visitor_id: str | None = None
+    as_of: str | None = None
 
 
 class InternalLogRequest(BaseModel):
@@ -125,6 +130,46 @@ PREFETCH_TTL_S = 8
 MAX_PREFETCH_BYTES = 8192
 
 
+def _serialize_memory_hit(hit: Any) -> dict[str, Any]:
+    if isinstance(hit, dict):
+        return {
+            "id": str(hit.get("id", "")),
+            "narrative_text": str(hit.get("narrative_text") or hit.get("caption") or "")[:600],
+            "media_url": hit.get("media_url") or hit.get("image_url"),
+            "captured_at": hit.get("captured_at") or hit.get("date"),
+            "score": float(hit.get("score") or 0.0),
+            "memory_type": str(hit.get("memory_type") or "world_fact"),
+        }
+    return {
+        "id": str(getattr(hit, "id", "")),
+        "narrative_text": str(getattr(hit, "narrative_text", "") or "")[:600],
+        "media_url": getattr(hit, "media_url", None),
+        "captured_at": getattr(hit, "captured_at", None),
+        "score": float(getattr(hit, "score", 0.0) or 0.0),
+        "memory_type": str(getattr(hit, "memory_type", "world_fact") or "world_fact"),
+    }
+
+
+def _deserialize_memory_hit(raw: dict[str, Any]) -> MemoryHit:
+    return MemoryHit(
+        id=str(raw.get("id", "")),
+        narrative_text=str(raw.get("narrative_text", "")),
+        source_type=str(raw.get("source_type") or "memory"),
+        media_url=raw.get("media_url"),
+        metadata=raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {},
+        captured_at=raw.get("captured_at"),
+        score=float(raw.get("score") or 0.0),
+        memory_type=str(raw.get("memory_type") or "world_fact"),
+    )
+
+
+def _prefetch_cache_key(session_id: str, message: str) -> str:
+    clean_session = (session_id or "").strip()[:64]
+    clean_msg = " ".join((message or "").strip().split()).lower()
+    sha16 = hashlib.sha256(clean_msg.encode("utf-8")).hexdigest()[:16]
+    return f"prefetch:{clean_session}:{sha16}"
+
+
 @router.post("/brain/prefetch", dependencies=[Depends(require_internal_secret)])
 async def internal_brain_prefetch(
     req: InternalPrefetchRequest,
@@ -132,10 +177,8 @@ async def internal_brain_prefetch(
 ):
     """Speculatively prefetch RAG memories, identity block, and Style DNA into Redis (8s TTL)."""
     clean_handle = req.persona_handle.strip().lower()
-    clean_session = req.session_id.strip()[:64]
     clean_partial = " ".join(req.partial_transcript.strip().split())
-    sha16 = hashlib.sha256(clean_partial.lower().encode("utf-8")).hexdigest()[:16]
-    cache_key = f"prefetch:{clean_session}:{sha16}"
+    cache_key = _prefetch_cache_key(req.session_id, clean_partial)
 
     res = await db.execute(
         text(
@@ -152,19 +195,30 @@ async def internal_brain_prefetch(
     if persona is None:
         raise HTTPException(status_code=404, detail="Persona not found")
 
-    memories = await recall_memories(
+    recalled = await recall_memories(
         db,
         str(getattr(persona, "id")),
         clean_partial,
         limit=4,
+        visitor_id=req.visitor_id,
     )
-    identity_block = await load_identity_context_block(db, str(getattr(persona, "id")))
+    raw_hits = recalled.get("hits", []) if isinstance(recalled, dict) else (recalled or [])
+    id_block = await load_identity_context_block(
+        db,
+        str(getattr(persona, "id")),
+        include_owner_only=False,
+    )
+    identity_text = (
+        str(id_block.get("text") or "")
+        if isinstance(id_block, dict)
+        else str(id_block or "")
+    )
     raw_style = getattr(persona, "style_dna", None)
     payload: dict[str, Any] = {
         "persona_handle": clean_handle,
         "persona_id": str(getattr(persona, "id")),
-        "memories": list(memories)[:4] if isinstance(memories, list) else [],
-        "identity_block": (identity_block or "")[:2400],
+        "memories": [_serialize_memory_hit(h) for h in list(raw_hits)[:4]],
+        "identity_block": identity_text[:2400],
         "style_dna": raw_style if isinstance(raw_style, dict) else {},
     }
     encoded = json.dumps(payload, default=str)
@@ -260,44 +314,79 @@ async def internal_brain_stream(
     async def _ndjson_generator():
         brain_stream: Any = None
         try:
-            # Open a short-lived session for RAG, identity block, and server-owned
-            # TurnLedger summary so FastAPI closing Depends(get_db) never stalls streams.
+            # Consume speculative Redis prefetch cache when available (eliminates duplicate RAG/identity lookup).
             identity_block_text = ""
             resolved_summary = sanitize_untrusted_summary(req.rolling_summary)
-            async with session_factory() as rag_db:
+            prefetched: Any = None
+            if not req.as_of:
                 try:
-                    memories, rag_ms = await brain.retrieve_memories(
-                        rag_db,
-                        str(persona.id),
-                        req.message,
-                        limit=4,
-                        visitor_id=req.visitor_id,
-                        embed_timeout_s=FAST_VOICE_EMBED_DEADLINE_S,
-                    )
+                    prefetched = await shared_redis.get_json(_prefetch_cache_key(session_id, req.message))
+                except Exception:
+                    prefetched = None
+
+            if isinstance(prefetched, dict) and prefetched.get("persona_id") == str(persona.id):
+                memories = [
+                    _deserialize_memory_hit(m)
+                    for m in (prefetched.get("memories") or [])
+                    if isinstance(m, dict)
+                ]
+                rag_ms = 0.0
+                identity_block_text = str(prefetched.get("identity_block") or "")
+            else:
+                from datetime import datetime as _dt
+
+                parsed_as_of = None
+                if req.as_of:
                     try:
-                        id_block = await load_identity_context_block(
-                            rag_db,
-                            str(persona.id),
-                            include_owner_only=False,
-                        )
-                        identity_block_text = str(id_block.get("text") or "")
-                    except Exception:
-                        logger.debug("Non-fatal identity block load skipped in internal stream", exc_info=True)
-                    if req.visitor_id:
-                        try:
-                            sess_state = await load_session_state(
+                        parsed_as_of = _dt.fromisoformat(req.as_of.replace("Z", "+00:00"))
+                    except ValueError:
+                        parsed_as_of = None
+                async with session_factory() as rag_db:
+                    try:
+                        if parsed_as_of is not None:
+                            recalled_as_of = await recall_memories(
                                 rag_db,
                                 str(persona.id),
-                                req.visitor_id,
-                                session_id,
+                                req.message,
+                                limit=4,
+                                visitor_id=req.visitor_id,
+                                as_of=parsed_as_of,
                             )
-                            if sess_state and sess_state.get("rolling_summary"):
-                                resolved_summary = str(sess_state["rolling_summary"])
+                            memories = list(recalled_as_of.get("hits", [])) if isinstance(recalled_as_of, dict) else []
+                            rag_ms = 0.0
+                        else:
+                            memories, rag_ms = await brain.retrieve_memories(
+                                rag_db,
+                                str(persona.id),
+                                req.message,
+                                limit=4,
+                                visitor_id=req.visitor_id,
+                                embed_timeout_s=FAST_VOICE_EMBED_DEADLINE_S,
+                            )
+                        try:
+                            id_block = await load_identity_context_block(
+                                rag_db,
+                                str(persona.id),
+                                include_owner_only=False,
+                            )
+                            identity_block_text = str(id_block.get("text") or "")
                         except Exception:
-                            logger.debug("Non-fatal internal TurnLedger load skipped", exc_info=True)
-                except Exception:
-                    await rag_db.rollback()
-                    raise
+                            logger.debug("Non-fatal identity block load skipped in internal stream", exc_info=True)
+                        if req.visitor_id:
+                            try:
+                                sess_state = await load_session_state(
+                                    rag_db,
+                                    str(persona.id),
+                                    req.visitor_id,
+                                    session_id,
+                                )
+                                if sess_state and sess_state.get("rolling_summary"):
+                                    resolved_summary = str(sess_state["rolling_summary"])
+                            except Exception:
+                                logger.debug("Non-fatal internal TurnLedger load skipped", exc_info=True)
+                    except Exception:
+                        await rag_db.rollback()
+                        raise
 
             brain_stream = brain.respond(
                 None,

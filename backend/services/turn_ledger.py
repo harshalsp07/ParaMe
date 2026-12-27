@@ -104,13 +104,9 @@ async def summarize_turns_llm(
     existing_summary: str,
     older_turns: list[dict[str, str]],
 ) -> str:
-    """Compact older turns using fast Groq 8B (falls back cleanly when unset/offline)."""
+    """Compact older turns using Cloudflare Workers AI free edge Neurons first, then Groq 8B."""
     if not older_turns:
         return sanitize_untrusted_summary(existing_summary)
-    api_key = os.environ.get("GROQ_API_KEY", "").strip()
-    if not api_key:
-        return _deterministic_compact_fallback(existing_summary, older_turns)
-
     transcript = "\n".join(
         f"{'Visitor' if str(m.get('role', '')).lower() == 'user' else 'Twin'}: "
         f"{str(m.get('content', '')).strip()[:280]}"
@@ -124,6 +120,19 @@ async def summarize_turns_llm(
         f"Previous notes:\n{sanitize_untrusted_summary(existing_summary, max_chars=400)}\n\n"
         f"New turns to fold in:\n{transcript}"
     )
+    try:
+        from services.cf_workers_ai import shared_cf_ai
+
+        if shared_cf_ai.enabled:
+            cf_summary = await shared_cf_ai.summarize(prompt)
+            if cf_summary:
+                return sanitize_untrusted_summary(cf_summary)
+    except Exception as exc:
+        logger.debug("TurnLedger CF Workers AI compaction skipped (%s)", type(exc).__name__)
+
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return _deterministic_compact_fallback(existing_summary, older_turns)
     try:
         client = _get_summary_client()
         resp = await client.post(

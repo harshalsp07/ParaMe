@@ -20,8 +20,11 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
+from services.grounding_gate import evaluate_grounding
+from services.model_router import shared_model_router
 from services.rag import MemoryHit, search_memories
 from services.sentence_splitter import SentenceBuffer
+from services.style_dna import render_style_dna_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +89,14 @@ _ATTR_INTENSITY_RE = re.compile(
     r'\bintensity\s*=\s*["\']?([+-]?(?:\d+(?:\.\d*)?|\.\d+))["\']?',
     re.IGNORECASE,
 )
+_ATTR_PACE_RE = re.compile(
+    r'\bpace\s*=\s*["\']?([+-]?(?:\d+(?:\.\d*)?|\.\d+))["\']?',
+    re.IGNORECASE,
+)
+_ATTR_CUE_RE = re.compile(
+    r'\bcue\s*=\s*["\']?([A-Za-z_-]{1,24})["\']?',
+    re.IGNORECASE,
+)
 _CLOSING_MOOD_RE = re.compile(r"^\s*</mood\s*>", re.IGNORECASE)
 _CLOSING_MOOD_PREFIX_RE = re.compile(
     r"^\s*(?:<(?:/(?:m(?:o(?:o(?:d(?:\s*)?)?)?)?)?)?)?$",
@@ -126,10 +137,21 @@ class SentenceEvent:
 class MoodEvent:
     mood: str
     intensity: float
+    pace: float = 1.0
+    cue: str | None = None
     type: str = "mood"
 
     def to_dict(self) -> dict[str, Any]:
-        return {"type": self.type, "mood": self.mood, "intensity": self.intensity}
+        payload: dict[str, Any] = {
+            "type": self.type,
+            "mood": self.mood,
+            "intensity": self.intensity,
+        }
+        if self.pace != 1.0:
+            payload["pace"] = self.pace
+        if self.cue:
+            payload["cue"] = self.cue
+        return payload
 
 
 @dataclass(slots=True)
@@ -248,6 +270,20 @@ class UnansweredFlagEvent:
         }
 
 
+@dataclass(slots=True)
+class FlywheelOfferEvent:
+    question_draft: str
+    prompt: str
+    type: str = "flywheel_offer"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "question_draft": self.question_draft,
+            "prompt": self.prompt,
+        }
+
+
 BrainEvent = (
     TokenEvent
     | SentenceEvent
@@ -259,6 +295,7 @@ BrainEvent = (
     | CardEvent
     | SceneEvent
     | UnansweredFlagEvent
+    | FlywheelOfferEvent
 )
 
 UNANSWERED_SCORE_THRESHOLD = 0.38
@@ -393,12 +430,23 @@ def clamp_intensity(raw_intensity: Any, default: float = 0.6) -> float:
 def _parse_xml_mood_attrs(attrs: str) -> MoodEvent:
     name_match = _ATTR_NAME_RE.search(attrs)
     intensity_match = _ATTR_INTENSITY_RE.search(attrs)
+    pace_match = _ATTR_PACE_RE.search(attrs)
+    cue_match = _ATTR_CUE_RE.search(attrs)
     mood = validate_mood(name_match.group(1) if name_match else None)
     intensity = clamp_intensity(
         intensity_match.group(1) if intensity_match else None,
         default=0.6,
     )
-    return MoodEvent(mood=mood, intensity=intensity)
+    pace = 1.0
+    if pace_match:
+        try:
+            parsed_pace = float(pace_match.group(1))
+            if math.isfinite(parsed_pace):
+                pace = round(max(0.75, min(1.35, parsed_pace)), 2)
+        except ValueError:
+            pace = 1.0
+    cue = cue_match.group(1).strip().lower() if cue_match else None
+    return MoodEvent(mood=mood, intensity=intensity, pace=pace, cue=cue)
 
 
 class _LeadingMoodParser:
@@ -735,6 +783,14 @@ def build_system_prompt(
         if identity_block and identity_block.strip()
         else ""
     )
+    style_dna_raw = _persona_field(persona, "style_dna")
+    if isinstance(style_dna_raw, str):
+        try:
+            style_dna_raw = json.loads(style_dna_raw)
+        except (TypeError, ValueError):
+            style_dna_raw = None
+    style_dna_block = render_style_dna_prompt(style_dna_raw)
+    style_dna_section = f"\n{style_dna_block}\n" if style_dna_block else ""
     exemplar_block = (
         f"\nVoice & Cadence Examples (mirror rhythm, contractions, and directness — do not copy verbatim):\n{exemplars_str}\n"
         if exemplars_str
@@ -771,6 +827,7 @@ def build_system_prompt(
         'intensity="0.0-1.0" /> followed immediately by your reply.'
         f"{voice_rule}"
         f"{guardrail_block}"
+        f"{style_dna_section}"
         f"{exemplar_block}"
         f"{anti_repeat_block}"
         f"{pinned_identity}\n"
@@ -1177,13 +1234,28 @@ class TwinBrain:
                 )
             ]
         elif resolved_mode == "deep_dive" or self._primary_provider == "gemini":
-            provider_chain = [
+            routed = shared_model_router.route(user_text, channel=norm_channel)
+            provider_chain = []
+            if routed.provider == "openrouter_claude" and os.environ.get("OPENROUTER_API_KEY", "").strip():
+                provider_chain.append(
+                    (
+                        "openrouter_claude",
+                        _make_openai_compat_stream(
+                            env_key="OPENROUTER_API_KEY",
+                            default_base_url="https://openrouter.ai/api/v1",
+                            provider_slug="openrouter",
+                            model_name=routed.model,
+                        ),
+                        routed.timeout_s,
+                    )
+                )
+            provider_chain.append(
                 (
                     "gemini",
                     self._gemini_stream_fn,
                     self._first_token_timeout_s if self._primary_provider == "gemini" else DEFAULT_GEMINI_FALLBACK_TIMEOUT_S,
                 ),
-            ]
+            )
             if os.environ.get("OPENROUTER_API_KEY", "").strip():
                 provider_chain.append(
                     (
@@ -1245,6 +1317,7 @@ class TwinBrain:
                         timeout_s=cand_timeout,
                     )
                     llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000.0, 1)
+                    shared_model_router.record_success(cand_name, ttft_ms=llm_ttft_ms)
                     last_exc = None
                     break
                 except TwinBrainError:
@@ -1252,6 +1325,7 @@ class TwinBrain:
                     active_stream = None
                     raise
                 except Exception as exc:
+                    shared_model_router.record_failure(cand_name)
                     await _maybe_aclose(active_stream)
                     active_stream = None
                     last_exc = exc
@@ -1283,6 +1357,16 @@ class TwinBrain:
             )
             if is_unanswered:
                 yield UnansweredFlagEvent(question=user_text, max_rag_score=round(max_score, 3))
+            grounding = evaluate_grounding(
+                user_text,
+                max_rag_score=max_score,
+                display_name=str(_persona_field(persona, "display_name", "the creator")),
+            )
+            if not grounding.grounded and grounding.flywheel_offer:
+                yield FlywheelOfferEvent(
+                    question_draft=grounding.flywheel_offer["question_draft"],
+                    prompt=grounding.flywheel_offer["prompt"],
+                )
 
             mood_parser = _LeadingMoodParser()
             safety_window = StreamingSafetyWindow()

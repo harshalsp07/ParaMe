@@ -122,3 +122,33 @@ async def get_stage(stage_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
         "status": row.status,
         "stereo_pan": {"host": -0.35, "guest": 0.35},
     }
+
+
+class StageNextTurnRequest(BaseModel):
+    turn_index: int = Field(default=0, ge=0, le=32)
+    last_utterance: str = Field(default="", max_length=1000)
+
+
+@router.post("/{stage_id}/next-turn")
+async def advance_stage_turn(
+    stage_id: uuid.UUID,
+    req: StageNextTurnRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Arbitrate stereo-panned turn order (`±0.35`) for a live multi-twin or Time-Capsule stage."""
+    import sys
+    from pathlib import Path
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from agent.stage_arbitrator import StageArbitrator
+
+    stage = await get_stage(stage_id, db)
+    arb = StageArbitrator(
+        host_handle=str(stage["host_handle"]),
+        guest_handle=str(stage["guest_handle"]),
+        turn_cap=int(stage["turn_cap"]),
+        turn_index=int(req.turn_index),
+    )
+    return arb.next_turn(req.last_utterance)

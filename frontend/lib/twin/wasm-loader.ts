@@ -122,6 +122,14 @@ export interface TwinCoreModeMap {
 export interface TwinAnimator {
   free(): void;
   push_arkit_override(tMs: number, weights52: Float32Array | number[], blend: number): void;
+  push_dyadic_frame?(
+    tMs: number,
+    bs52: Float32Array | number[],
+    neckYxz3: Float32Array | number[],
+    gazeRad2: Float32Array | number[],
+    blink2: Float32Array | number[],
+    blend: number
+  ): void;
   push_prosody(tMs: number, energy: number): void;
   push_visemes(tMs: number, weights15: Float32Array | number[]): void;
   push_visitor_audio_features?(rms: number, pitchSlope: number): void;

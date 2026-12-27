@@ -37,6 +37,7 @@ export default async function StagePage({ params }: StagePageProps) {
       topic={stage?.topic ?? 'Multi-Twin Session'}
       mode={stage?.mode ?? 'conversation'}
       turnCap={stage?.turn_cap ?? 16}
+      apiBaseUrl={process.env.NEXT_PUBLIC_API_URL || ''}
     />
   );
 }

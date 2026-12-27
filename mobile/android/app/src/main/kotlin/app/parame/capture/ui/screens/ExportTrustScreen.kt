@@ -115,7 +115,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import app.parame.capture.brush.BrushModuleLoader
 import app.parame.capture.brush.BrushNative
+import app.parame.capture.trust.PocketHolodeckContract
 import app.parame.capture.brush.BrushProgressCallback
 import app.parame.capture.brush.VulkanGpuInfo
 import app.parame.capture.capture.CaptureTab
@@ -619,7 +621,9 @@ fun RealExportTrustScreen(
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "ParaMe Capture v${BuildConfig.VERSION_NAME} · MIT/Apache-2.0 on-device core",
+            text = "ParaMe Capture v${BuildConfig.VERSION_NAME} · MIT/Apache-2.0 · " +
+                "Brush module=${if (BrushNative.isAvailable) "bundled" else if (BrushModuleLoader.moduleFile(context).isFile) "on-demand" else "missing"} · " +
+                "Offline Dyadic=${PocketHolodeckContract.DEFAULT_BUNDLE.studentModelName}",
             color = colors.inkMuted,
             fontSize = 10.5.sp,
             fontFamily = FontFamily.Monospace,

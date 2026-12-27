@@ -427,11 +427,13 @@ async def stream_whisper_copilot(
     session_id: str,
     emotion: str = "neutral",
     eot_prob: float = 0.0,
+    visitor_id: str | None = None,
     verified_live_human: bool = False,
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Owner-only SSE endpoint surfacing visitor memory, sentiment & live reply suggestions."""
+    from services.memory_os import load_visitor_relationship
     from services.whisper_copilot import build_whisper_payload
 
     session = await _load_owned_session(db, session_id, user)
@@ -448,9 +450,15 @@ async def stream_whisper_copilot(
         {"session_id": session_id, "persona_id": session.persona_id},
     )
     latest = msg_res.fetchone()
+    relationship = await load_visitor_relationship(
+        db,
+        str(session.persona_id),
+        visitor_id or getattr(session, "visitor_id", None),
+    )
     payload = build_whisper_payload(
         session_id=session_id,
         visitor_message=str(latest.message_text) if latest else "",
+        relationship=relationship,
         emotion_label=emotion,
         eot_prob=eot_prob,
         display_name=str(getattr(session, "display_name", "the creator")),

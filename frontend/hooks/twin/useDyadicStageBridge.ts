@@ -4,6 +4,7 @@ import * as React from 'react';
 import { VoiceBus, type LipSyncFrame, type PlaybackState } from '@/lib/twin/voice-bus';
 import { loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-loader';
 import { DYADIC_DEFAULT_MODELS, DYADIC_MODE, isDyadicBrainEnabled } from '@/lib/dyadic-brain/config';
+import { ActiveListeningEngine } from '@/lib/dyadic-brain/active-listening';
 import { DyadicBrainController, type DyadicTelemetry } from '@/lib/dyadic-brain/controller';
 import type { FaceFrame } from '@/lib/twin/renderer';
 import type { AnimatorHandle, ModeName } from '@/components/twin/TwinStage';
@@ -56,6 +57,10 @@ export function useDyadicStageBridge({
   const dyadicEnabled = isDyadicBrainEnabled();
   const dyadicControllerRef = React.useRef<DyadicBrainController | null>(null);
   const dyadicFrameRef = React.useRef<FaceFrame | null>(null);
+  const activeListeningRef = React.useRef<ActiveListeningEngine | null>(null);
+  if (!activeListeningRef.current) {
+    activeListeningRef.current = new ActiveListeningEngine();
+  }
   const [dyadicTelemetry, setDyadicTelemetry] = React.useState<DyadicTelemetry | null>(null);
   const [dyadicMicTrack, setDyadicMicTrack] = React.useState<MediaStreamTrack | null>(null);
   const [dyadicRemoteTrack, setDyadicRemoteTrack] = React.useState<MediaStreamTrack | null>(null);
@@ -139,6 +144,17 @@ export function useDyadicStageBridge({
       enabled: true,
       onFrame: (frame) => {
         dyadicFrameRef.current = frame;
+        const anim = wasmAnimatorRef.current;
+        if (anim?.push_dyadic_frame) {
+          anim.push_dyadic_frame(
+            performance.now(),
+            frame.blendshapes,
+            [frame.head[0] ?? 0, frame.head[1] ?? 0, frame.head[2] ?? 0],
+            [frame.eyeL[0] ?? 0, frame.eyeL[1] ?? 0],
+            [frame.blendshapes[8] ?? 0, frame.blendshapes[9] ?? 0],
+            1.0
+          );
+        }
       },
       onTelemetry: (tel) => {
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();

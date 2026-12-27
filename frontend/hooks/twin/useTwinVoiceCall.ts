@@ -8,6 +8,12 @@ import type { AnimatorHandle, ModeName } from '@/components/twin/TwinStage';
 import type { ChatMessageItem } from '@/components/twin/ChatPanel';
 import { getSceneById, type SceneId } from '@/lib/twin/scenes';
 import { parseTwinStateMessage } from '@/lib/twin/protocol';
+import { normalizeCinemaCue } from '@/lib/twin/living-cinema';
+import {
+  PUPPET_TOPIC,
+  decodePuppetFrame,
+  isAuthorizedPuppetSender,
+} from '@/lib/twin/puppet-bridge';
 import {
   buildMicConstraints,
   probeAmbientNoiseFloor,
@@ -148,7 +154,20 @@ export function useTwinVoiceCall({
   }, []);
 
   const handleTwinStatePayload = React.useCallback(
-    (raw: Uint8Array, topic?: string) => {
+    (raw: Uint8Array, topic?: string, participantIdentity?: string) => {
+      if (topic === PUPPET_TOPIC) {
+        if (!isAuthorizedPuppetSender(participantIdentity)) {
+          return;
+        }
+        const puppet = decodePuppetFrame(raw);
+        if (puppet) {
+          animatorProxyRef.current?.set_gaze_target(
+            Math.max(-1, Math.min(1, puppet.headYxzRad[0])),
+            Math.max(-1, Math.min(1, puppet.headYxzRad[1]))
+          );
+        }
+        return;
+      }
       if (topic && topic !== 'twin.state') {
         return;
       }
@@ -193,7 +212,8 @@ export function useTwinVoiceCall({
         if (parsed?.type === 'audio_epoch_flush') {
           voiceBusRef.current?.handleEpochFlush(parsed.epoch);
         } else if (parsed?.type === 'scene_switch') {
-          handleSelectScene(getSceneById(parsed.scene_id).id);
+          const cue = normalizeCinemaCue({ sceneId: parsed.scene_id });
+          handleSelectScene(getSceneById(cue.sceneId).id);
         } else if (parsed?.type === 'provenance_badge') {
           setWatermarkTier(parsed.watermark_tier);
         } else if (parsed?.type === 'show_card') {
@@ -293,11 +313,11 @@ export function useTwinVoiceCall({
 
       room.on(
         RoomEvent.DataReceived,
-        (payload: Uint8Array, _participant?: unknown, _kind?: unknown, topic?: string) => {
+        (payload: Uint8Array, participant?: { identity?: string }, _kind?: unknown, topic?: string) => {
           if (!mountedRef.current || epoch !== callEpochRef.current) {
             return;
           }
-          handleTwinStatePayload(payload, topic);
+          handleTwinStatePayload(payload, topic, participant?.identity);
         }
       );
 

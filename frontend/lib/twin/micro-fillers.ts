@@ -35,6 +35,7 @@ export interface MicroFillerSchedulerOptions {
   fillers?: readonly string[];
   delayMs?: number;
   onPlay: (fillerUrl: string, epoch: number) => void;
+  getGainTarget?: () => { node: Parameters<typeof duckGainNode>[0]; currentTimeS: number } | null;
 }
 
 /**
@@ -45,6 +46,7 @@ export class MicroFillerScheduler {
   private readonly fillers: readonly string[];
   private readonly delayMs: number;
   private readonly onPlay: (fillerUrl: string, epoch: number) => void;
+  private readonly getGainTarget?: MicroFillerSchedulerOptions['getGainTarget'];
   private timerId: ReturnType<typeof setTimeout> | null = null;
   private scheduledEpoch: number | null = null;
   private cursor = 0;
@@ -53,6 +55,7 @@ export class MicroFillerScheduler {
     this.fillers = options.fillers?.length ? options.fillers : DEFAULT_MICRO_FILLERS;
     this.delayMs = options.delayMs ?? THINKING_FILLER_DELAY_MS;
     this.onPlay = options.onPlay;
+    this.getGainTarget = options.getGainTarget;
   }
 
   scheduleThinking(epoch: number): void {
@@ -77,6 +80,10 @@ export class MicroFillerScheduler {
     if (this.timerId !== null) {
       clearTimeout(this.timerId);
       this.timerId = null;
+    }
+    const target = this.getGainTarget?.();
+    if (target) {
+      duckGainNode(target.node, target.currentTimeS);
     }
     this.scheduledEpoch = null;
   }

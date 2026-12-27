@@ -6,6 +6,11 @@ import type { VoiceBus } from '@/lib/twin/voice-bus';
 import type { AnimatorHandle } from '@/components/twin/TwinStage';
 import type { ActivePanel } from '@/components/twin/Dock';
 import type { ChatMessageItem, ChatPhase } from '@/components/twin/ChatPanel';
+import {
+  readOfflineQueue,
+  removeOfflineMessage,
+  withOfflineFlushLock,
+} from '@/lib/twin/offline-queue';
 
 function decodeBase64ToArrayBuffer(b64: string): ArrayBuffer {
   const binary = window.atob(b64);
@@ -335,8 +340,34 @@ export function useTwinChatStream({
       ]);
       void api.resetTwinSession?.(handle, { sessionId: oldSid });
     },
-    [clearActiveMemoryCard, handle, handleStop, initialGreeting, sessionId, setCaptionText]
+    [
+      clearActiveMemoryCard,
+      handle,
+      handleStop,
+      initialGreeting,
+      sessionId,
+      setCaptionText,
+    ]
   );
+
+  // Automatically flush any queued offline messages on reconnect using Web Locks.
+  React.useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const ownerId = `tab_${Math.random().toString(36).slice(2, 10)}`;
+    const onOnline = () => {
+      void withOfflineFlushLock(handle, ownerId, async () => {
+        const queued = readOfflineQueue(handle);
+        for (const item of queued) {
+          removeOfflineMessage(handle, item.id);
+          await handleSendMessage(item.text);
+        }
+      });
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [handle, handleSendMessage]);
 
   const handleForgetVisitor = React.useCallback(
     (displayName: string) => {

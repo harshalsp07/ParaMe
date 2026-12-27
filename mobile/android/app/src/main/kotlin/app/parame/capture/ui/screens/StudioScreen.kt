@@ -225,6 +225,48 @@ fun RealStudioScreen(
     var renamingScan by remember { mutableStateOf<SavedScanSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deletingScan by remember { mutableStateOf<SavedScanSummary?>(null) }
+    var studioSubTab by remember { mutableStateOf("closet") }
+
+    if (studioSubTab != "closet") {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.chassis)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                listOf(
+                    "closet" to "Closet",
+                    "forge" to "3D Forge",
+                    "body" to "Full Body",
+                    "extras" to "Creative",
+                ).forEach { (id, label) ->
+                    val active = studioSubTab == id
+                    Text(
+                        text = label,
+                        color = if (active) colors.signal else colors.inkSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (active) colors.raised else Color.Transparent)
+                            .clickable { studioSubTab = id }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (studioSubTab) {
+                    "forge" -> AssetForgeScreen()
+                    "body" -> FullBodyStudioScreen()
+                    else -> CreativeStudioExtrasScreen()
+                }
+            }
+        }
+        return
+    }
 
     val hwBudget = remember {
         val am = context.getSystemService(ActivityManager::class.java)
@@ -291,6 +333,15 @@ fun RealStudioScreen(
         Column {
             Text("Twin Closet", color = colors.inkPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
             Text("${scans.size} saved scan(s) on this phone.", color = colors.inkSecondary, fontSize = 13.sp)
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ChipAction("3D Forge") { studioSubTab = "forge" }
+            ChipAction("Full Body (LHM++)") { studioSubTab = "body" }
+            ChipAction("AR / Music / Snap") { studioSubTab = "extras" }
         }
 
         SettingRow(

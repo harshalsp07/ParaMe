@@ -44,6 +44,7 @@ from agent.acoustic_shield import (
     build_turn_handling as _build_shield_turn_handling,
     normalize_noise_mode,
 )
+from agent.speculative_turn import SpeculativeTurnController
 from agent.tts_chunker import GenerationEpochTracker
 from agent.twin_llm import TwinBrainLLM
 from agent.twin_tools import TwinToolContext, build_twin_tools
@@ -640,6 +641,9 @@ async def entrypoint(ctx: JobContext) -> None:
             aec_warmup_duration=0.6,
         )
 
+        speculative_enabled = os.environ.get("ENABLE_SPECULATIVE_TURNS", "true").strip().lower() in ("1", "true", "yes")
+        speculative_ctrl = SpeculativeTurnController() if speculative_enabled else None
+
         @ctx.room.on("data_received")
         def _on_room_data_received(packet: Any) -> None:
             topic = getattr(packet, "topic", None)
@@ -658,6 +662,27 @@ async def entrypoint(ctx: JobContext) -> None:
                 speaker_filter.set_mode(next_mode)
             elif msg_type == "ptt_gate":
                 speaker_filter.set_ptt_active(bool(msg.get("active")))
+            elif msg_type == "eot_hint" and speculative_ctrl is not None:
+                partial = str(msg.get("partial") or "")
+                eot_prob = float(msg.get("eot_prob") or 0.0)
+                if partial and speculative_ctrl.should_prefetch(partial):
+                    asyncio.create_task(
+                        http_client.post(
+                            f"{BACKEND_API_URL}/internal/brain/prefetch",
+                            headers={"X-Internal-Secret": INTERNAL_API_SECRET},
+                            json={
+                                "persona_handle": persona_handle,
+                                "session_id": session_id,
+                                "partial_transcript": partial[:600],
+                                "visitor_id": visitor_id,
+                            },
+                        )
+                    )
+                if partial and speculative_ctrl.should_prestream(partial, eot_prob=eot_prob):
+                    speculative_ctrl.mark_prestream_started(partial)
+            elif msg_type == "barge_in" and speculative_ctrl is not None:
+                flush_event = speculative_ctrl.cancel_on_barge_in()
+                asyncio.create_task(brain_llm.publish_state(flush_event))
 
         logger.info(
             "Voice session started handle=%s stt_provider=%s local_vad=%s tts_tier=%s turn_detector=%s noise_mode=%s",
@@ -747,6 +772,8 @@ async def entrypoint(ctx: JobContext) -> None:
                 return
             if item.role == "user":
                 epoch_tracker.start_turn()
+                if speculative_ctrl is not None:
+                    speculative_ctrl.reset_turn()
                 _spawn(
                     log_turn(
                         BACKEND_API_URL,

@@ -237,7 +237,15 @@ if _modal is not None:
             volume=weights_volume,
         )
 
+    _slim_gpu_image = (
+        _modal.Image.debian_slim(python_version="3.11")
+        .apt_install("ffmpeg")
+        .pip_install("boto3", "httpx")
+        .add_local_python_source("gpu")
+    )
+
     @app.function(
+        image=_slim_gpu_image,
         volumes={WEIGHTS_MOUNT_PATH: weights_volume},
         secrets=[parame_secrets],
         **HRAVATAR_RESOURCE_CONFIG,
@@ -258,6 +266,7 @@ if _modal is not None:
         )
 
     @app.function(
+        image=_slim_gpu_image,
         volumes={WEIGHTS_MOUNT_PATH: weights_volume},
         secrets=[parame_secrets],
         **LHM_RESOURCE_CONFIG,
@@ -278,6 +287,7 @@ if _modal is not None:
         )
 
     @app.function(
+        image=_slim_gpu_image,
         volumes={WEIGHTS_MOUNT_PATH: weights_volume},
         secrets=[parame_secrets],
         **CHATTERBOX_RESOURCE_CONFIG,
@@ -286,6 +296,7 @@ if _modal is not None:
         return run_chatterbox_clip(text=text, exaggeration=exaggeration)
 
     @app.function(
+        image=_slim_gpu_image,
         volumes={WEIGHTS_MOUNT_PATH: weights_volume},
         secrets=[parame_secrets],
         **TRELLIS_RESOURCE_CONFIG,
@@ -308,6 +319,7 @@ if _modal is not None:
         )
 
     @app.function(
+        image=_slim_gpu_image,
         volumes={WEIGHTS_MOUNT_PATH: weights_volume},
         secrets=[parame_secrets],
         **ROOM_GEN_RESOURCE_CONFIG,

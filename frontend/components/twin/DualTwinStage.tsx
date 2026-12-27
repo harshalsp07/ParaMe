@@ -10,6 +10,7 @@ export interface DualTwinStageProps {
   topic: string;
   mode: 'conversation' | 'debate' | 'duet' | 'time_capsule';
   turnCap: number;
+  apiBaseUrl?: string;
 }
 
 export function DualTwinStage({
@@ -19,9 +20,50 @@ export function DualTwinStage({
   topic,
   mode,
   turnCap,
+  apiBaseUrl = '',
 }: DualTwinStageProps) {
   const [activeSlot, setActiveSlot] = React.useState<'host' | 'guest'>('host');
+  const [turnIndex, setTurnIndex] = React.useState(0);
+  const [eraAsOf, setEraAsOf] = React.useState('2026-12-01');
+  const [stageDone, setStageDone] = React.useState(false);
+  const [advancing, setAdvancing] = React.useState(false);
   const isTimeCapsule = mode === 'time_capsule';
+
+  const handleAdvanceTurn = React.useCallback(async () => {
+    setAdvancing(true);
+    try {
+      const base = apiBaseUrl.replace(/\/$/, '');
+      if (base) {
+        const res = await fetch(`${base}/api/stages/${encodeURIComponent(stageId)}/next-turn`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ turn_index: turnIndex, last_utterance: '' }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            done?: boolean;
+            turn_index?: number;
+            speaker?: 'host' | 'guest';
+          };
+          if (data.done) {
+            setStageDone(true);
+            return;
+          }
+          if (data.speaker) setActiveSlot(data.speaker);
+          if (typeof data.turn_index === 'number') setTurnIndex(data.turn_index);
+          return;
+        }
+      }
+      if (turnIndex >= turnCap) {
+        setStageDone(true);
+        return;
+      }
+      setActiveSlot(turnIndex % 2 === 0 ? 'host' : 'guest');
+      setTurnIndex((n) => n + 1);
+    } finally {
+      setAdvancing(false);
+    }
+  }, [apiBaseUrl, stageId, turnCap, turnIndex]);
 
   return (
     <main className="flex min-h-[100dvh] flex-col bg-void text-ink-primary">
@@ -35,14 +77,25 @@ export function DualTwinStage({
           </span>
         </div>
         <span className="font-mono text-[10px] text-ink-muted">
-          MAX {turnCap} TURNS · {stageId.slice(0, 8)}
+          TURN {turnIndex}/{turnCap} · {stageId.slice(0, 8)}
         </span>
       </header>
 
       <section className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 p-6">
-        <div className="space-y-1 text-center">
+        <div className="space-y-2 text-center">
           <div className="caliper-label">STEREO DYADIC STAGE (±0.35 PAN)</div>
           <h1 className="text-2xl font-semibold">{topic}</h1>
+          {isTimeCapsule && (
+            <label className="inline-flex items-center gap-2 font-mono text-[11px] text-ink-secondary">
+              <span>Past-self horizon:</span>
+              <input
+                type="date"
+                value={eraAsOf}
+                onChange={(e) => setEraAsOf(e.target.value)}
+                className="rounded-[var(--radius-control)] border border-strong bg-chassis px-2 py-1 text-ink-primary"
+              />
+            </label>
+          )}
         </div>
 
         <div className="grid flex-1 grid-cols-1 gap-4 md:grid-cols-2">
@@ -78,7 +131,7 @@ export function DualTwinStage({
           >
             <div className="flex items-center justify-between">
               <span className="font-mono text-xs uppercase text-ink-secondary">
-                {isTimeCapsule ? 'PAST SELF · R +0.35' : `GUEST · @${guestHandle} · R +0.35`}
+                {isTimeCapsule ? `PAST SELF (${eraAsOf}) · R +0.35` : `GUEST · @${guestHandle} · R +0.35`}
               </span>
               <span className="font-mono text-[10px] uppercase text-ink-muted">
                 {activeSlot === 'guest' ? 'SPEAKING' : 'LISTENING'}
@@ -95,6 +148,17 @@ export function DualTwinStage({
               Spotlight Right
             </button>
           </div>
+        </div>
+
+        <div className="flex justify-center">
+          <button
+            type="button"
+            disabled={stageDone || advancing}
+            onClick={() => void handleAdvanceTurn()}
+            className="inline-flex items-center rounded-[var(--radius-control)] border border-strong bg-well px-6 py-2.5 font-mono text-xs font-semibold uppercase tracking-[0.08em] text-ink-primary hover:bg-raised disabled:opacity-50"
+          >
+            {stageDone ? 'Turn Cap Reached' : advancing ? 'Arbitrating…' : 'Advance Turn'}
+          </button>
         </div>
       </section>
     </main>

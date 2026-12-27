@@ -1175,3 +1175,99 @@ class PostgresMemoryBackend:
 
 
 default_memory_backend: MemoryBackend = PostgresMemoryBackend()
+
+
+# ------------------------------------------------------------------------------
+# Memory OS v3: Visitor Relationship Tracking & Temporal Belief Revisions
+# ------------------------------------------------------------------------------
+
+async def load_visitor_relationship(
+    db: AsyncSession,
+    persona_id: str,
+    visitor_id: str | None,
+) -> dict[str, Any] | None:
+    """Load isolated per-visitor familiarity metadata (never written to persona_memories)."""
+    clean_vid = (visitor_id or "").strip()[:64]
+    if not clean_vid:
+        return None
+    try:
+        res = await db.execute(
+            text(
+                """
+                SELECT familiarity_score, interaction_count, last_seen_at,
+                       preferred_topics, relationship_notes, consent_granted
+                FROM visitor_relationships
+                WHERE persona_id = :pid AND visitor_id = :vid
+                LIMIT 1
+                """
+            ),
+            {"pid": _coerce_id_param(persona_id), "vid": clean_vid},
+        )
+        row = res.fetchone()
+        if row is None:
+            return None
+        return {
+            "familiarity_score": float(row.familiarity_score or 0.1),
+            "interaction_count": int(row.interaction_count or 1),
+            "last_seen_at": row.last_seen_at.isoformat() if row.last_seen_at else None,
+            "preferred_topics": list(row.preferred_topics or []),
+            "relationship_notes": str(row.relationship_notes or ""),
+            "consent_granted": bool(row.consent_granted),
+        }
+    except Exception:
+        logger.debug("Non-fatal visitor_relationships read skipped", exc_info=True)
+        return None
+
+
+async def record_belief_revision(
+    db: AsyncSession,
+    *,
+    persona_id: str,
+    tenant_id: str,
+    topic_key: str,
+    stance_summary: str,
+    memory_id: str | None = None,
+    previous_memory_id: str | None = None,
+    confidence: float = 0.8,
+    contradiction_reason: str | None = None,
+) -> str:
+    """Record a temporal belief supersession row closing any active revision for `topic_key`."""
+    rev_id = str(uuid.uuid4())
+    clean_topic = " ".join(topic_key.strip().lower().split())[:120] or "general"
+    await db.execute(
+        text(
+            """
+            UPDATE persona_belief_revisions
+            SET valid_until = NOW()
+            WHERE persona_id = :pid
+              AND topic_key = :topic
+              AND valid_until IS NULL
+            """
+        ),
+        {"pid": _coerce_id_param(persona_id), "topic": clean_topic},
+    )
+    await db.execute(
+        text(
+            """
+            INSERT INTO persona_belief_revisions (
+                id, tenant_id, persona_id, topic_key, memory_id, previous_memory_id,
+                stance_summary, confidence, contradiction_reason
+            )
+            VALUES (
+                :id, :tid, :pid, :topic, :mid, :prev_mid, :summary, :conf, :reason
+            )
+            """
+        ),
+        {
+            "id": rev_id,
+            "tid": _coerce_id_param(tenant_id),
+            "pid": _coerce_id_param(persona_id),
+            "topic": clean_topic,
+            "mid": _coerce_id_param(memory_id) if memory_id else None,
+            "prev_mid": _coerce_id_param(previous_memory_id) if previous_memory_id else None,
+            "summary": stance_summary.strip()[:1000],
+            "conf": max(0.0, min(1.0, float(confidence))),
+            "reason": (contradiction_reason or "")[:240] or None,
+        },
+    )
+    return rev_id
