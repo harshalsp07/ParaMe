@@ -20,3 +20,6 @@ serde_json.workspace = true
 log.workspace = true
 android_logger = "0.15.0"
 jni = { version = "0.21", default-features = false }
+
+# Option A LLVM/Vulkan binary diet profile hints (applied at workspace root during build_brush_android.sh)
+# [profile.release] -> opt-level = "z", lto = "fat", codegen-units = 1, panic = "abort", strip = "symbols"

@@ -1,0 +1,7 @@
+{
+  global:
+    Java_app_parame_capture_brush_BrushNative_*;
+    JNI_OnLoad;
+  local:
+    *;
+};
