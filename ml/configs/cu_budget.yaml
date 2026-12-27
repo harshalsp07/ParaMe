@@ -1,0 +1,26 @@
+# Colab Compute Unit (CU) budget caps and GPU billing rate estimates.
+# Conservative rates ensure jobs checkpoint and exit BEFORE exceeding 200 CUs.
+total_budget_cus: 200.0
+reserve_buffer_cus: 15.0
+
+phase_caps_cus:
+  smoke: 0.5
+  phase1_data: 65.0
+  phase2_student: 65.0
+  phase3_companion: 55.0
+
+# Estimated Colab CU/hour per detected accelerator (override if Colab changes pricing).
+gpu_cu_per_hour:
+  CPU: 0.0
+  T4: 1.96
+  L4: 4.82
+  V100: 5.0
+  A100-40GB: 8.0
+  A100-80GB: 11.5
+  H100: 18.0
+  UNKNOWN: 11.5
+
+# Trigger graceful save + HF push + exit when elapsed phase CUs reach (cap - safety_margin).
+safety_margin_cus: 1.5
+poll_interval_seconds: 30
+checkpoint_interval_seconds: 900  # 15 minutes

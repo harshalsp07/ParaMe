@@ -1,0 +1,89 @@
+# Phase 1: Teacher Pseudo-Label Factory (L4/A100 — Budget <= 65 CUs)
+phase: phase1_data
+cu_cap: 65.0
+sample_rate: 16000
+fps: 60
+target_hours_speaking: 10.0
+shard_duration_seconds: 240.0  # 4 min per shard for fine-grained resume & fast HF upload
+max_clip_seconds: 15.0
+min_clip_seconds: 0.8
+
+# Strict license hygiene: Audio2Emotion is permanently blocked in code.
+teacher_arkit:
+  backend: hf_onnx_or_sdk
+  model_name: nvidia/Audio2Face-3D-v3.0
+  use_blendshape_solver: true
+  allow_audio2emotion: false
+  batch_size: 16
+
+teacher_pose_listening:
+  backend: mediapipe_face_landmarker
+  model_asset: face_landmarker.task
+  smoothing: savgol
+  savgol_window: 5
+  savgol_polyorder: 2
+
+emotion_classifier:
+  backend: corpus_label_then_apache2
+  model_id: superb/wav2vec2-base-superb-er
+  allow_audio2emotion: false
+
+corpora:
+  speaking:
+    - name: expresso
+      hf_dataset: ylacombe/expresso
+      config: read
+      split: train
+      streaming: false
+      shuffle_seed: 42
+      license: CC-BY-NC-4.0
+      max_shards: 24
+      weight: 0.35
+    - name: cremad
+      hf_dataset: mteb/crema-d
+      split: train
+      streaming: false
+      shuffle_seed: 42
+      license: ODbL-research
+      max_shards: 15
+      weight: 0.25
+    - name: ravdess
+      source: hf_wav_files
+      hf_dataset: birgermoell/ravdess
+      license: CC-BY-NC-SA-4.0
+      max_shards: 10
+      weight: 0.15
+    - name: indian_en_nptel
+      hf_dataset: skbose/indian-english-nptel-v0
+      split: test
+      streaming: true
+      shuffle_seed: 42
+      shuffle_buffer: 600
+      license: research
+      max_shards: 18
+      weight: 0.25
+  speaking_video_pose:
+    - name: hdtf_pose
+      source: hf_mp4_files
+      hf_dataset: saeed-5959/hdtf
+      license: research
+      max_clips: 650
+      max_shards: 12
+  listening:
+    - name: seamless_dyadic
+      source: hf_webdataset_tar
+      hf_dataset: facebook/seamless-interaction
+      archives:
+        - improvised/dev/0000/0000.tar
+        - improvised/dev/0000/0001.tar
+      license: CC-BY-NC-4.0
+      max_pairs_per_archive: 260
+      max_shards: 16
+
+quality_filters:
+  min_rms_db: -48.0
+  max_silence_ratio: 0.65
+  max_abs_head_yaw_deg: 55.0
+  max_abs_head_pitch_deg: 45.0
+  max_abs_head_roll_deg: 35.0
+  max_tracking_nan_ratio: 0.05

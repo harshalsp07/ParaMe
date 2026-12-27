@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "parame-dyadic-brain"
+version = "0.1.0"
+description = "Unified Dyadic Browser Avatar Brain training, data factory, Colab continuity, and ONNX export pipeline for ParaMe."
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pyyaml>=6.0",
+    "pyarrow>=14.0",
+    "soundfile>=0.12",
+    "huggingface_hub>=0.23",
+    "torch>=2.1",
+    "onnx>=1.15",
+    "onnxruntime>=1.17",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "matplotlib>=3.7",
+]
+colab = [
+    "datasets>=2.19",
+    "librosa>=0.10",
+    "mediapipe>=0.10.14",
+    "opencv-python-headless>=4.9",
+    "onnxscript>=0.1",
+    "wandb>=0.17",
+    "transformers>=4.41",
+    "torchaudio>=2.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".."]
+addopts = "-q"

@@ -1,0 +1,160 @@
+{
+  "schema_version": "1.0.0",
+  "audited_commit": "187149f",
+  "fps": 60,
+  "renderers": {
+    "primary": {
+      "kind": "splat",
+      "package": "gaussian-splat-renderer-for-lam@0.0.9-alpha.2",
+      "adapter": "frontend/lib/twin/splat-renderer.ts",
+      "supports_direct_head_quat": false,
+      "supports_direct_eye_bones": false,
+      "requires_coop_coep": false
+    },
+    "fallback": {
+      "kind": "mesh",
+      "package": "three@0.171.0",
+      "adapter": "frontend/lib/twin/mesh-renderer.ts",
+      "supports_direct_head_quat": true,
+      "supports_direct_eye_bones": true,
+      "neck_quat_share": 0.25,
+      "requires_coop_coep": false
+    }
+  },
+  "coordinate_convention": {
+    "handedness": "right-handed",
+    "up_axis": "+Y",
+    "forward_axis": "+Z",
+    "viewer_right_axis": "+X",
+    "euler_order": "YXZ",
+    "quaternion_order": ["x", "y", "z", "w"],
+    "neck_pose_units": "radians",
+    "neck_pose_order": ["yaw", "pitch", "roll"],
+    "neck_pose_limits_rad": {
+      "yaw": [-0.55, 0.55],
+      "pitch": [-0.45, 0.45],
+      "roll": [-0.35, 0.35]
+    },
+    "gaze_offset_units": "degrees",
+    "gaze_offset_order": ["yawDeg", "pitchDeg"],
+    "gaze_offset_limits_deg": {
+      "yawDeg": [-25.78, 25.78],
+      "pitchDeg": [-20.05, 20.05]
+    }
+  },
+  "arkit_blendshapes": [
+    "browDownLeft",
+    "browDownRight",
+    "browInnerUp",
+    "browOuterUpLeft",
+    "browOuterUpRight",
+    "cheekPuff",
+    "cheekSquintLeft",
+    "cheekSquintRight",
+    "eyeBlinkLeft",
+    "eyeBlinkRight",
+    "eyeLookDownLeft",
+    "eyeLookDownRight",
+    "eyeLookInLeft",
+    "eyeLookInRight",
+    "eyeLookOutLeft",
+    "eyeLookOutRight",
+    "eyeLookUpLeft",
+    "eyeLookUpRight",
+    "eyeSquintLeft",
+    "eyeSquintRight",
+    "eyeWideLeft",
+    "eyeWideRight",
+    "jawForward",
+    "jawLeft",
+    "jawOpen",
+    "jawRight",
+    "mouthClose",
+    "mouthDimpleLeft",
+    "mouthDimpleRight",
+    "mouthFrownLeft",
+    "mouthFrownRight",
+    "mouthFunnel",
+    "mouthLeft",
+    "mouthLowerDownLeft",
+    "mouthLowerDownRight",
+    "mouthPressLeft",
+    "mouthPressRight",
+    "mouthPucker",
+    "mouthRight",
+    "mouthRollLower",
+    "mouthRollUpper",
+    "mouthShrugLower",
+    "mouthShrugUpper",
+    "mouthSmileLeft",
+    "mouthSmileRight",
+    "mouthStretchLeft",
+    "mouthStretchRight",
+    "mouthUpperUpLeft",
+    "mouthUpperUpRight",
+    "noseSneerLeft",
+    "noseSneerRight",
+    "tongueOut"
+  ],
+  "arkit_range": [0.0, 1.0],
+  "mouth_indices": [
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+    37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 51
+  ],
+  "mouth_open_indices": [24, 33, 34, 47, 48, 51],
+  "upper_face_indices": [
+    0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 49, 50
+  ],
+  "blink_indices": [8, 9],
+  "emotions": [
+    "neutral",
+    "happy",
+    "sad",
+    "angry",
+    "surprised",
+    "empathetic"
+  ],
+  "modes": {
+    "speaking": 0,
+    "listening": 1
+  },
+  "output_head_layout": {
+    "total_dims": 59,
+    "arkit_blendshapes": { "offset": 0, "dims": 52, "tensor_name": "blendshapes" },
+    "neck_pose_yxz": { "offset": 52, "dims": 3, "tensor_name": "neck_pose" },
+    "gaze_offset": { "offset": 55, "dims": 2, "tensor_name": "gaze_offset" },
+    "blink_micro": { "offset": 57, "dims": 2, "tensor_name": "blink_micro" }
+  },
+  "onnx_io": {
+    "opset_min": 17,
+    "dtype": "float32",
+    "inputs": {
+      "mel_chunk": ["1", "T", "80"],
+      "emotion": ["1", "6"],
+      "mode": ["1", "1"],
+      "hidden_in": ["L", "1", "H"]
+    },
+    "outputs": {
+      "blendshapes": ["1", "T", "52"],
+      "neck_pose": ["1", "T", "3"],
+      "gaze_offset": ["1", "T", "2"],
+      "blink_micro": ["1", "T", "2"],
+      "hidden_out": ["L", "1", "H"]
+    }
+  },
+  "companion_onnx_io": {
+    "opset_min": 17,
+    "dtype": "float32",
+    "inputs": {
+      "mel_chunk": ["1", "T", "80"],
+      "hidden_in": ["L_c", "1", "H_c"]
+    },
+    "outputs": {
+      "emotion_probs": ["1", "T", "6"],
+      "vad_prob": ["1", "T", "1"],
+      "eot_prob": ["1", "T", "1"],
+      "backchannel_prob": ["1", "T", "1"],
+      "hidden_out": ["L_c", "1", "H_c"]
+    }
+  }
+}

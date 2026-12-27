@@ -30,6 +30,13 @@ const nextConfig = {
       ...(config.resolve.alias || {}),
       '@': path.resolve(__dirname, '.'),
     };
+    // Exclude onnxruntime-web's 28.2 MiB JSEP WASM binary from emitted static assets
+    // (exceeds Cloudflare Workers 25 MiB limit); loaded from pinned jsDelivr CDN in worker.
+    config.module.rules.push({
+      test: /ort-wasm-simd-threaded\.jsep\.wasm$/,
+      type: 'asset/resource',
+      generator: { emit: false },
+    });
     return config;
   }
 };

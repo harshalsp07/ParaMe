@@ -1,0 +1,21 @@
+{
+  "version": "1.0.0",
+  "sample_rate": 16000,
+  "fps": 60,
+  "hop_cycle": [267, 267, 266],
+  "n_fft": 512,
+  "win_length": 400,
+  "n_mels": 80,
+  "f_min": 20.0,
+  "f_max": 7600.0,
+  "window": "hann_periodic",
+  "mel_scale": "htk",
+  "mel_norm": "slaney",
+  "power": 2.0,
+  "log_eps": 1e-6,
+  "log_clip_min": -13.815510557964274,
+  "cmvn_mean": -6.0,
+  "cmvn_std": 3.0,
+  "causal_alignment": "right_end_at_sample_t",
+  "notes": "Each frame i ends at causal sample index t_i (left-padded with zeros before t=0). Repeating hop cycle [267, 267, 266] sums to 800 samples per 3 frames = 50 ms = exact 60.000 FPS with zero drift."
+}

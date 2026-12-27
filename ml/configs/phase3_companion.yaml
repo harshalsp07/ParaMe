@@ -1,0 +1,49 @@
+# Phase 3: Companion Tiny User-Emotion + EoT / Backchannel & Ablations (A100 — Budget <= 55 CUs)
+phase: phase3_companion
+cu_cap: 55.0
+seed: 42
+
+# Optional toggle: allocate ~45 CUs to Qwen3-TTS 1.7B / Orpheus 3B streaming LoRA instead of extended ablations.
+ENABLE_VOICE_LORA: false
+voice_lora:
+  base_model: Qwen/Qwen3-TTS-12Hz-1.7B-Base
+  lora_rank: 16
+  cu_allocation: 45.0
+
+companion:
+  n_mels: 80
+  conv_channels: 96
+  hidden_dim: 128
+  gru_layers: 2
+  emotion_classes: 6
+  dropout: 0.10
+  max_size_mb: 3.0
+  batch_size: 64
+  seq_len_frames: 240
+  epochs: 25
+  max_steps: 25000
+  lr: 5.0e-4
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  cu_allocation: 25.0
+
+ablations:
+  cu_allocation: 25.0
+  eval_steps: 8000
+  experiments:
+    - name: abl_lookahead_40ms
+      lookahead_frames: 2
+      acoustic_shield: true
+    - name: abl_lookahead_80ms
+      lookahead_frames: 5
+      acoustic_shield: true
+    - name: abl_clean_no_shield
+      lookahead_frames: 4
+      acoustic_shield: false
+    - name: abl_shield_on
+      lookahead_frames: 4
+      acoustic_shield: true
+  stress_test:
+    opus_kbps: 16
+    snr_db: 10.0
+    packet_loss_rate: 0.03
