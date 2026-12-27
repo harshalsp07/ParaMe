@@ -130,6 +130,55 @@ export function releaseOfflineFlushLock(handle: string, ownerId: string): void {
   }
 }
 
+export type OfflineFlushLockResult<T> =
+  | { acquired: true; value: T }
+  | { acquired: false };
+
+/**
+ * Run an offline queue flush under Web Locks API (`navigator.locks`) when supported
+ * so tabs never race on localStorage leases; cleanly falls back to the TTL lease lock.
+ */
+export async function withOfflineFlushLock<T>(
+  handle: string,
+  ownerId: string,
+  fn: () => Promise<T>,
+  ttlMs: number = FLUSH_LOCK_TTL_MS
+): Promise<OfflineFlushLockResult<T>> {
+  const lockName = offlineFlushLockKey(handle);
+  const locksApi =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & {
+          locks?: {
+            request?: <R>(
+              name: string,
+              options: { ifAvailable?: boolean },
+              callback: (lock: unknown | null) => Promise<R>
+            ) => Promise<R>;
+          };
+        }).locks
+      : undefined;
+
+  if (typeof locksApi?.request === 'function') {
+    return locksApi.request(lockName, { ifAvailable: true }, async (lock) => {
+      if (!lock) {
+        return { acquired: false } as const;
+      }
+      const value = await fn();
+      return { acquired: true, value } as const;
+    });
+  }
+
+  if (!claimOfflineFlushLock(handle, ownerId, Date.now(), ttlMs)) {
+    return { acquired: false };
+  }
+  try {
+    const value = await fn();
+    return { acquired: true, value };
+  } finally {
+    releaseOfflineFlushLock(handle, ownerId);
+  }
+}
+
 export function readOfflineQueue(handle: string, nowMs: number = Date.now()): QueuedChatMessage[] {
   if (typeof window === 'undefined') return [];
   try {

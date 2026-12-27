@@ -1,0 +1,75 @@
+# ParaMe Horizontal 2-VM Split — Node 1 (API + Caddy + DLQ Worker)
+# Target: Oracle Cloud Always-Free E2.1.Micro (1 OCPU / 1 GB RAM, Mumbai) + 1 GB LZ4 zram.
+# Run: docker compose -f infra/docker-compose.vm1-api.yml up -d --build
+#
+# Memory budget (leaves >400 MB free kernel/page-cache cushion + 1 GB zram):
+#   caddy:    64 MB
+#   backend: 450 MB  (2.25x headroom vs single-VM 200m cap; enables 32 MB RAM TTS cache)
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: parame_caddy
+    restart: always
+    mem_limit: 64m
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+    networks:
+      - parame_vm1_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: parame_backend
+    restart: always
+    mem_limit: 450m
+    ports:
+      # Bind ONLY to the private VCN IP in production so VM-2 reaches backend over <0.4ms private RTT.
+      - "${VM1_PRIVATE_BIND_IP:-127.0.0.1}:8000:8000"
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      - PORT=8000
+      - ENVIRONMENT=production
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-1}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,172.16.0.0/12,10.0.0.0/8}
+      - LIVEKIT_MODE=${LIVEKIT_MODE:-cloud}
+      - LIVEKIT_AGENT_NAME=${LIVEKIT_AGENT_NAME:-parame-twin}
+      - LLM_PRIMARY=${LLM_PRIMARY:-groq}
+      - DLQ_WORKER_ENABLED=${DLQ_WORKER_ENABLED:-true}
+      - VOICE_TTS_RAM_CACHE_MB=${VOICE_TTS_RAM_CACHE_MB:-32}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    networks:
+      - parame_vm1_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  parame_vm1_net:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:

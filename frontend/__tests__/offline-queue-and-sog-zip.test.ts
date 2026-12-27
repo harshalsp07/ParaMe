@@ -9,6 +9,7 @@ import {
   releaseOfflineFlushLock,
   removeOfflineMessage,
   subscribeOfflineQueue,
+  withOfflineFlushLock,
 } from '@/lib/twin/offline-queue';
 import { extractSogZipPreview } from '@/lib/twin/room-splat-loader';
 
@@ -117,5 +118,64 @@ describe('offline-queue and binary .sog ZIP preview extractor', () => {
     );
     expect(seen).toEqual([['Cross-tab msg']]);
     unsubscribe();
+  });
+
+  it('prefers navigator.locks when available and falls back to localStorage lease lock', async () => {
+    const originalLocks = (navigator as Navigator & { locks?: unknown }).locks;
+    const requested: Array<{ name: string; options: unknown }> = [];
+    try {
+      // Available Web Lock executes fn and returns its result.
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        value: {
+          request: async (
+            name: string,
+            options: { ifAvailable?: boolean },
+            cb: (lock: object | null) => Promise<unknown>
+          ) => {
+            requested.push({ name, options });
+            return cb({ name });
+          },
+        },
+      });
+      const result = await withOfflineFlushLock('Harshal', 'tab_1', async () => 'flushed');
+      expect(result).toEqual({ acquired: true, value: 'flushed' });
+      expect(requested[0]).toEqual({
+        name: 'parame:offline-queue-lock:harshal',
+        options: { ifAvailable: true },
+      });
+
+      // Unavailable Web Lock (held by another tab) skips fn cleanly.
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        value: {
+          request: async (
+            _name: string,
+            _options: { ifAvailable?: boolean },
+            cb: (lock: object | null) => Promise<unknown>
+          ) => cb(null),
+        },
+      });
+      let ran = false;
+      const busy = await withOfflineFlushLock('harshal', 'tab_2', async () => {
+        ran = true;
+        return 'nope';
+      });
+      expect(busy).toEqual({ acquired: false });
+      expect(ran).toBe(false);
+
+      // Missing navigator.locks falls back to localStorage lease lock cleanly.
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+      const fallbackOk = await withOfflineFlushLock('harshal', 'tab_3', async () => 42);
+      expect(fallbackOk).toEqual({ acquired: true, value: 42 });
+      // Lease released after completion so another tab acquires immediately.
+      expect(claimOfflineFlushLock('harshal', 'tab_4')).toBe(true);
+      releaseOfflineFlushLock('harshal', 'tab_4');
+    } finally {
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        value: originalLocks,
+      });
+    }
   });
 });

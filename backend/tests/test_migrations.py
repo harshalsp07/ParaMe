@@ -91,6 +91,7 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         "0010_billing_credits_devices_privacy.sql",
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
+        "0013_dead_letter_backoff_and_worker.sql",
     ]
 
     assert (
@@ -224,10 +225,11 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0010_billing_credits_devices_privacy.sql",
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
+        "0013_dead_letter_backoff_and_worker.sql",
     ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 12
-    assert conn.commits == 12
+    assert conn.tx_count == 13
+    assert conn.commits == 13
     assert conn.rollbacks == 0
     assert conn.applied_versions == {
         "0001_init.sql",
@@ -242,14 +244,15 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0010_billing_credits_devices_privacy.sql",
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
+        "0013_dead_letter_backoff_and_worker.sql",
     }
-    assert len(conn.applied_sql) == 12
+    assert len(conn.applied_sql) == 13
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 12
-    assert conn.commits == 12
-    assert len(conn.applied_sql) == 12
+    assert conn.tx_count == 13
+    assert conn.commits == 13
+    assert len(conn.applied_sql) == 13
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
@@ -265,9 +268,10 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0010_billing_credits_devices_privacy.sql",
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
+        "0013_dead_letter_backoff_and_worker.sql",
     ]
-    assert partial_conn.tx_count == 11
-    assert partial_conn.commits == 11
+    assert partial_conn.tx_count == 12
+    assert partial_conn.commits == 12
     assert partial_conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
@@ -281,6 +285,7 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0010_billing_credits_devices_privacy.sql",
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
+        "0013_dead_letter_backoff_and_worker.sql",
     }
 
 

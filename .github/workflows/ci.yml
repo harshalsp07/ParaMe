@@ -66,8 +66,11 @@ jobs:
         working-directory: .
         run: |
           bash -n infra/setup_vm.sh
+          bash -n scripts/setup_zram_mumbai.sh
           docker compose -f infra/docker-compose.yml config --quiet
           docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml config --quiet
+          docker compose -f infra/docker-compose.vm1-api.yml config --quiet
+          docker compose -f infra/docker-compose.vm2-agent.yml config --quiet
           CLOUDFLARE_TUNNEL_TOKEN=ci-placeholder docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml -f infra/docker-compose.tunnel.yml config --quiet
           LIVEKIT_API_KEY=ci-key LIVEKIT_API_SECRET=ci-secret docker compose -f infra/docker-compose.yml -f infra/docker-compose.selfhost-lk.yml config --quiet
           docker compose -f docker-compose.yml config --quiet

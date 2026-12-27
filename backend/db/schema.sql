@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PARAME CANONICAL POSTGRESQL + PGVECTOR DATABASE SCHEMA (0001 - 0012)
+-- PARAME CANONICAL POSTGRESQL + PGVECTOR DATABASE SCHEMA (0001 - 0013)
 -- AUTO-CONSOLIDATED FROM backend/db/migrations/*.sql
 -- Compatible with PostgreSQL 17 + pgvector (Neon / Supabase / Self-hosted)
 -- NOTE: Production deployments should apply incremental changes via:
@@ -1200,6 +1200,42 @@ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parame_app') THEN
         GRANT EXECUTE ON FUNCTION resolve_active_api_key(CHAR(64)) TO parame_app;
         GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE side_effect_dead_letters TO parame_app;
+    END IF;
+END
+$$;
+
+-- ------------------------------------------------------------------------------
+-- Source migration: 0013_dead_letter_backoff_and_worker.sql
+-- ------------------------------------------------------------------------------
+ALTER TABLE side_effect_dead_letters
+    ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 8 CHECK (max_attempts >= 1);
+
+CREATE INDEX IF NOT EXISTS idx_dead_letters_due
+    ON side_effect_dead_letters (next_attempt_at ASC)
+    WHERE status = 'pending';
+
+CREATE OR REPLACE FUNCTION claim_due_dead_letters(p_limit INT DEFAULT 20)
+RETURNS SETOF side_effect_dead_letters
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+    SELECT *
+    FROM side_effect_dead_letters
+    WHERE status = 'pending'
+      AND next_attempt_at <= NOW()
+    ORDER BY next_attempt_at ASC
+    LIMIT LEAST(GREATEST(p_limit, 1), 100)
+    FOR UPDATE SKIP LOCKED;
+$$;
+
+REVOKE ALL ON FUNCTION claim_due_dead_letters(INT) FROM PUBLIC;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parame_app') THEN
+        GRANT EXECUTE ON FUNCTION claim_due_dead_letters(INT) TO parame_app;
     END IF;
 END
 $$;

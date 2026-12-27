@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from db.session import AsyncSessionLocal
 from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover, ingest, flywheel, consent, killswitch, billing, interview, analytics, device_auth, privacy
+from services.dead_letter import prune_dead_letters, replay_due_dead_letters
 from services.env import extract_client_ip, get_env_name, is_production
 from services.redis_cache import shared_redis
 from services.telemetry import current_request_id, telemetry
@@ -46,9 +47,31 @@ async def _axiom_flush_loop() -> None:
             pass
 
 
+async def _dlq_worker_loop() -> None:
+    last_prune = 0.0
+    interval_s = max(10.0, float(os.environ.get("DLQ_WORKER_INTERVAL_S", "60") or "60"))
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            acquired = await shared_redis.acquire_lock("dlq:worker:leader", ttl_s=55)
+            if not acquired:
+                continue
+            async with AsyncSessionLocal() as db:
+                await replay_due_dead_letters(db, limit=20)
+                now = time.monotonic()
+                if now - last_prune >= 86_400.0:
+                    await prune_dead_letters(db, resolved_days=30, abandoned_days=90)
+                    last_prune = now
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("dlq_worker_tick_failed", error=type(exc).__name__)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     flush_task: asyncio.Task[None] | None = None
+    dlq_task: asyncio.Task[None] | None = None
     if os.environ.get("AXIOM_TOKEN", "").strip():
         telemetry.emit_log({
             "event": "backend_startup",
@@ -56,15 +79,19 @@ async def lifespan(_app: FastAPI):
             "environment": get_env_name(),
         })
         flush_task = asyncio.create_task(_axiom_flush_loop())
+    if os.environ.get("DLQ_WORKER_ENABLED", "true").strip().lower() in ("1", "true", "yes"):
+        dlq_task = asyncio.create_task(_dlq_worker_loop())
     try:
         yield
     finally:
+        for task in (dlq_task, flush_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         if flush_task is not None:
-            flush_task.cancel()
-            try:
-                await flush_task
-            except asyncio.CancelledError:
-                pass
             try:
                 await telemetry.flush_once()
             except Exception:
