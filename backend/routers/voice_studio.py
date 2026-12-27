@@ -19,6 +19,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.session import get_db
 from services import budget
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
+from services.billing_providers import CREDIT_COSTS
+from services.credits import (
+    InsufficientCreditsError,
+    refund_credits,
+    reserve_for_tenant_job,
+)
+from services.dead_letter import record_dead_letter
+from services.retry import async_retry_with_backoff
+from services.telemetry import make_traceparent
 from services.jobs import JobDispatchError, JobManager
 from services.storage import R2Storage, _validate_segment
 from services.ttl_cache import public_cache
@@ -700,7 +709,26 @@ async def start_voice_training(
         os.environ.get("MODAL_TRAIN_VOICE_FN", "").strip() or DEFAULT_MODAL_TRAIN_VOICE_FN
     )
 
-    payload = {
+    tenant_id = getattr(persona, "tenant_id", None)
+    credit_cost = int(CREDIT_COSTS.get("voice_train_hd", 150))
+    credit_ref_id = f"voice_{persona.id}_v{next_version}"
+    reserved_credits = 0
+    if tenant_id is not None:
+        try:
+            reserved_credits = await reserve_for_tenant_job(
+                db,
+                tenant_id=tenant_id,
+                credits=credit_cost,
+                job_id=credit_ref_id,
+                description=f"HD voice training (v{next_version})",
+            )
+            await db.commit()
+        except InsufficientCreditsError as exc:
+            await db.rollback()
+            raise HTTPException(status_code=402, detail=str(exc)) from exc
+
+    traceparent, trace_req_id = make_traceparent()
+    payload: dict[str, Any] = {
         "persona_id": str(persona.id),
         "handle": req.handle,
         "version": next_version,
@@ -711,12 +739,55 @@ async def start_voice_training(
         "singing_duration_s": round(singing_duration_s, 2),
         "rvc_eligible": rvc_eligible,
         "webhook_base_url": webhook_base_url,
+        "traceparent": traceparent,
+        "request_id": trace_req_id,
     }
+    if reserved_credits > 0 and tenant_id is not None:
+        payload["tenant_id"] = str(tenant_id)
+        payload["reserved_credits"] = reserved_credits
+        payload["credit_ref_id"] = credit_ref_id
 
     try:
         job_id = await manager.spawn(db, persona.id, "train_voice", payload, modal_fn_ref)
     except JobDispatchError:
         logger.warning("Failed to dispatch train_voice job for handle=%s", req.handle)
+        if reserved_credits > 0 and tenant_id is not None:
+            async def _do_voice_refund() -> None:
+                try:
+                    await refund_credits(
+                        db,
+                        tenant_id=tenant_id,
+                        credits=reserved_credits,
+                        job_id=credit_ref_id,
+                        reason="Auto-refund after voice training dispatch error",
+                    )
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+                    raise
+
+            try:
+                await async_retry_with_backoff(_do_voice_refund, attempts=3, base_delay_s=0.05)
+            except Exception as refund_exc:
+                logger.exception(
+                    "Failed to refund voice credits after retries for ref=%s: %s",
+                    credit_ref_id,
+                    type(refund_exc).__name__,
+                )
+                await record_dead_letter(
+                    db,
+                    kind="credit_refund",
+                    ref_id=credit_ref_id,
+                    payload={
+                        "source": "voice_studio",
+                        "handle": req.handle,
+                        "credits": reserved_credits,
+                        "reason": "Auto-refund after voice training dispatch error",
+                    },
+                    last_error=refund_exc,
+                    tenant_id=str(tenant_id),
+                    attempts=3,
+                )
         raise HTTPException(
             status_code=503,
             detail="Voice training dispatch failed.",
@@ -733,6 +804,8 @@ async def start_voice_training(
         "speech_duration_s": round(speech_duration_s, 2),
         "singing_duration_s": round(singing_duration_s, 2),
         "rvc_eligible": rvc_eligible,
+        "credit_cost": credit_cost,
+        "credits_reserved": reserved_credits,
         "recommended_speech_seconds": RECOMMENDED_MIN_SPEECH_SECONDS,
         "recommendation": recommendation,
     }

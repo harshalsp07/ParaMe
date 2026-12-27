@@ -232,6 +232,26 @@ class R2Storage:
                 return None
             raise
 
+    def delete_object(self, bucket: BucketKind, key: str) -> bool:
+        """Delete an object from R2; returns False when the key is absent."""
+        valid_key = _validate_key(key)
+        try:
+            self._get_client().delete_object(
+                Bucket=self._resolve_bucket(bucket),
+                Key=valid_key,
+            )
+            return True
+        except ClientError as exc:
+            error_info = exc.response.get("Error", {})
+            status_code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status_code == 404 or str(error_info.get("Code")) in (
+                "404",
+                "NoSuchKey",
+                "NotFound",
+            ):
+                return False
+            raise
+
     def public_url(self, key: str) -> str:
         """Return the public CDN URL for an object in the public bucket."""
         valid_key = _validate_key(key)

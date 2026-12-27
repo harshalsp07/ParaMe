@@ -13,6 +13,7 @@ import type { AvatarAsset, FaceFrame, FaceRenderer, FaceRendererStats } from '@/
 import { TelemetryStrip } from './TelemetryStrip';
 import { VuRibbon } from './VuRibbon';
 import { SceneBackdrop } from './SceneBackdrop';
+import type { RoomBackdropMetadata } from '@/lib/api';
 import type { RimLightingUniforms } from '@/lib/twin/relight-sampler';
 import type { SceneId } from '@/lib/twin/scenes';
 
@@ -78,6 +79,7 @@ export interface TwinStageProps {
   /** Defers heavy 3D WebGL bundle import until user interaction or post-load idle (improves LCP/TBT/JS budget). */
   deferEngineUntilInteraction?: boolean;
   sceneId?: SceneId | string;
+  customRoom?: RoomBackdropMetadata | null;
   className?: string;
 }
 
@@ -119,6 +121,7 @@ export function TwinStage({
   variant = 'framed',
   deferEngineUntilInteraction = false,
   sceneId = 'warm_atelier',
+  customRoom = null,
   className,
 }: TwinStageProps) {
   const [pointerOffset, setPointerOffset] = React.useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -535,6 +538,7 @@ export function TwinStage({
           {/* Full-bleed layered studio backdrop (Poly Haven CC0 + atmosphere + solar mirror) */}
           <SceneBackdrop
             sceneId={sceneId}
+            customRoom={customRoom}
             pointerOffset={pointerOffset}
             onRimLightingChange={setRimLight}
           />
@@ -696,6 +700,7 @@ export function TwinStage({
           {/* Real studio backdrop behind the framed twin preview (responds live to sceneId!) */}
           <SceneBackdrop
             sceneId={sceneId}
+            customRoom={customRoom}
             pointerOffset={pointerOffset}
             onRimLightingChange={setRimLight}
           />

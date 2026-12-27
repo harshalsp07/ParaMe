@@ -156,8 +156,8 @@ async def delete_picker_session(
             f"{PICKER_API_BASE}/sessions/{session_id}",
             headers={"Authorization": f"Bearer {access_token}"},
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Google Photos Picker session delete failed (%s)", type(exc).__name__)
     finally:
         if owns:
             await http_client.aclose()

@@ -29,8 +29,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from services import budget
+from services.billing_providers import CREDIT_COSTS
+from services.credits import (
+    InsufficientCreditsError,
+    commit_credits,
+    refund_credits,
+    reserve_for_tenant_job,
+)
+from services.dead_letter import record_dead_letter
+from services.retry import async_retry_with_backoff
+from services.telemetry import make_traceparent, telemetry
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 from services.jobs import JobDispatchError, JobManager, classify_safe_job_error
+from services.env import extract_client_ip, is_production
 from services.redis_cache import shared_redis
 from services.turnstile import verify_turnstile_token
 from services.lyria_api import (
@@ -128,10 +139,7 @@ def _visitor_signing_secret() -> str:
 
 
 def _is_production() -> bool:
-    for var in ("ENVIRONMENT", "ENV"):
-        if os.environ.get(var, "").strip().lower() in ("prod", "production"):
-            return True
-    return os.environ.get("NEXT_PUBLIC_APP_URL", "").strip().lower().startswith("https://")
+    return is_production(fail_closed=False)
 
 
 def _sign_visitor_id(vid: str, secret: str) -> str:
@@ -575,7 +583,7 @@ async def create_song(
     )
     if not is_internal_caller:
         turnstile_token = request.headers.get("X-Turnstile-Token")
-        remote_ip = request.client.host if request.client and request.client.host else None
+        remote_ip = extract_client_ip(request)
         if not await verify_turnstile_token(turnstile_token, remote_ip=remote_ip):
             raise HTTPException(status_code=403, detail="Bot verification failed. Please retry.")
 
@@ -661,6 +669,7 @@ async def create_song(
                 content={
                     "code": "STUDIO_CLOSED",
                     "message": STUDIO_CLOSED_MESSAGE,
+                    "detail": STUDIO_CLOSED_MESSAGE,
                 },
             ),
             new_signed_cookie,
@@ -749,10 +758,75 @@ async def create_song(
             new_signed_cookie,
         )
 
-    await db.commit()
     song_dict = _row_to_dict(song_row)
     song_dict["persona_handle"] = str(persona.handle)
     active_song_id = song_dict["id"]
+
+    tenant_id = getattr(persona, "tenant_id", None)
+    credit_cost = int(CREDIT_COSTS.get("song_generate", 35))
+    credit_ref_id = f"song_{active_song_id}"
+    reserved_credits = 0
+    if tenant_id is not None:
+        try:
+            reserved_credits = await reserve_for_tenant_job(
+                db,
+                tenant_id=tenant_id,
+                credits=credit_cost,
+                job_id=credit_ref_id,
+                description=f"Song generation ({req.genre})",
+            )
+        except InsufficientCreditsError as exc:
+            await db.rollback()
+            return _attach_visitor_cookie(
+                JSONResponse(
+                    status_code=402,
+                    content={"detail": str(exc)},
+                ),
+                new_signed_cookie,
+            )
+
+    await db.commit()
+
+    async def _refund_song_credits(reason: str) -> None:
+        if reserved_credits <= 0 or tenant_id is None:
+            return
+
+        async def _do_refund() -> None:
+            try:
+                await refund_credits(
+                    db,
+                    tenant_id=tenant_id,
+                    credits=reserved_credits,
+                    job_id=credit_ref_id,
+                    reason=reason,
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+        try:
+            await async_retry_with_backoff(_do_refund, attempts=3, base_delay_s=0.05)
+        except Exception as refund_exc:
+            logger.exception(
+                "Failed to refund song credits after retries for ref=%s: %s",
+                credit_ref_id,
+                type(refund_exc).__name__,
+            )
+            await record_dead_letter(
+                db,
+                kind="credit_refund",
+                ref_id=credit_ref_id,
+                payload={
+                    "source": "songs",
+                    "song_id": active_song_id,
+                    "credits": reserved_credits,
+                    "reason": reason,
+                },
+                last_error=refund_exc,
+                tenant_id=str(tenant_id),
+                attempts=3,
+            )
 
     if provider == "lyria_api":
         lyria_prompt = (
@@ -764,6 +838,7 @@ async def create_song(
             lyria_res = await lyria_fn(lyria_prompt, req.duration_s)
         except (LyriaAPIError, Exception) as exc:
             logger.warning("Lyria generation failed for song_id=%s: %s", active_song_id, type(exc).__name__)
+            await _refund_song_credits("Auto-refund after Lyria generation error")
             await _mark_song_failed(db, active_song_id)
             raise HTTPException(status_code=502, detail="Google Lyria 4 generation failed.") from None
 
@@ -779,6 +854,7 @@ async def create_song(
             )
         except (RuntimeError, ClientError) as exc:
             logger.warning("R2 upload failed for lyria song_id=%s: %s", active_song_id, type(exc).__name__)
+            await _refund_song_credits("Auto-refund after Lyria storage upload error")
             await _mark_song_failed(db, active_song_id)
             raise HTTPException(status_code=503, detail="Storage service unavailable.") from None
 
@@ -810,10 +886,18 @@ async def create_song(
                 LYRIA_EST_COST_CENTS,
                 commit=False,
             )
+            if reserved_credits > 0 and tenant_id is not None:
+                await commit_credits(
+                    db,
+                    tenant_id=tenant_id,
+                    job_id=credit_ref_id,
+                    description=f"Song generated ({req.genre})",
+                )
             await db.commit()
         except Exception as exc:
             await db.rollback()
             logger.exception("Failed to persist Lyria song_id=%s", active_song_id)
+            await _refund_song_credits("Auto-refund after Lyria persistence error")
             raise HTTPException(status_code=500, detail="Failed to save generated song.") from exc
 
         final_dict = _row_to_dict(updated_row) if updated_row is not None else song_dict
@@ -832,7 +916,8 @@ async def create_song(
         or None
     )
     modal_fn_ref = os.environ.get("MODAL_SING_FN", "").strip() or DEFAULT_MODAL_SING_FN
-    sing_payload = {
+    traceparent, trace_req_id = make_traceparent()
+    sing_payload: dict[str, Any] = {
         "song_id": str(active_song_id),
         "handle": str(persona.handle),
         "lyrics": lyrics,
@@ -843,11 +928,24 @@ async def create_song(
         "target_median_f0_hz": voice_keys["target_median_f0_hz"],
         "webhook_base_url": webhook_base_url,
     }
+    telemetry.emit_log({
+        "event": "job_trace_linked",
+        "job_type": "sing",
+        "handle": str(persona.handle),
+        "song_id": str(active_song_id),
+        "traceparent": traceparent,
+        "request_id": trace_req_id,
+    })
+    if reserved_credits > 0 and tenant_id is not None:
+        sing_payload["tenant_id"] = str(tenant_id)
+        sing_payload["reserved_credits"] = reserved_credits
+        sing_payload["credit_ref_id"] = credit_ref_id
 
     try:
         job_id = await manager.spawn(db, persona.id, "sing", sing_payload, modal_fn_ref)
     except JobDispatchError:
         logger.warning("Failed to dispatch sing job for song_id=%s", active_song_id)
+        await _refund_song_credits("Auto-refund after song dispatch error")
         await _mark_song_failed(db, active_song_id)
         raise HTTPException(status_code=503, detail="Song generation dispatch failed.") from None
 

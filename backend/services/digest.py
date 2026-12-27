@@ -37,7 +37,7 @@ async def send_resend_digest(
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     api_key = os.environ.get("RESEND_API_KEY", "").strip()
-    from_email = os.environ.get("RESEND_FROM_EMAIL", "twin@parame.harshalsp.com").strip()
+    from_email = os.environ.get("RESEND_FROM_EMAIL", "ParaMe <noreply@noreply.harshalsp.com>").strip()
     if not api_key:
         return {"sent": False, "reason": "not_configured"}
 

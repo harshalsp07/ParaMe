@@ -129,6 +129,11 @@ class _DurableFakeDB:
             }
             return SimpleNamespace(fetchone=lambda: None)
         if "UPDATE device_pair_tickets" in sql:
+            if "owner_user_id" in p and "code_hash" not in p:
+                for ticket in self.tickets.values():
+                    if ticket["owner_user_id"] == p["owner_user_id"] and ticket["used_at"] is None:
+                        ticket["used_at"] = now
+                return SimpleNamespace(fetchone=lambda: None)
             t = self.tickets.get(p["code_hash"])
             if t and t["used_at"] is None and t["expires_at"] > now:
                 t["used_at"] = now
@@ -187,19 +192,26 @@ class _DurableFakeDB:
                 "key_hash": p["khash"],
                 "scopes": json.loads(p["scopes"]),
                 "last_used_at": None,
+                "expires_at": p.get("expires_at"),
                 "revoked_at": None,
                 "created_at": now,
             }
             return SimpleNamespace(fetchone=lambda: None)
-        if "FROM api_keys" in sql and "WHERE key_hash = :khash" in sql:
+        if "resolve_active_api_key(" in sql:
             for k in self.api_keys.values():
-                if k["key_hash"] == p["khash"] and k["revoked_at"] is None:
+                if (
+                    k["key_hash"] == p["khash"]
+                    and k["revoked_at"] is None
+                    and (k.get("expires_at") is None or k["expires_at"] > now)
+                ):
                     return SimpleNamespace(fetchone=lambda: SimpleNamespace(**k))
             return SimpleNamespace(fetchone=lambda: None)
         if "FROM api_keys" in sql and "revoked_at IS NULL" in sql:
             rows = [
                 SimpleNamespace(**k) for k in self.api_keys.values()
-                if k["owner_user_id"] == p["owner"] and k["revoked_at"] is None
+                if k["owner_user_id"] == p["owner"]
+                and k["revoked_at"] is None
+                and (k.get("expires_at") is None or k["expires_at"] > now)
             ]
             return SimpleNamespace(fetchall=lambda: rows)
         if "UPDATE api_keys" in sql and "last_used_at = NOW()" in sql:
@@ -339,14 +351,14 @@ async def test_durable_db_device_pairing_api_keys_entitlements_and_rooms(monkeyp
         s2 = await client.get("/api/billing/summary", headers=headers)
         assert s2.json()["credit_balance"] == 100
 
-        # 3. API key creation respects Free limit (1) and authenticates pmk_ bearer token!
-        k1 = await client.post("/api/privacy/api-keys", json={"label": "Primary", "scopes": ["read:twin"]}, headers=headers)
+        # 3. API key creation respects Free limit (1) and enforces explicit least-privilege scopes!
+        k1 = await client.post("/api/privacy/api-keys", json={"label": "Primary", "scopes": ["avatars:write"]}, headers=headers)
         assert k1.status_code == 201
         raw_pmk = k1.json()["api_key"]
         k2 = await client.post("/api/privacy/api-keys", json={"label": "Overflow", "scopes": ["read:twin"]}, headers=headers)
         assert k2.status_code == 402
 
-        # pmk_ key works on require_clerk_or_device protected routes and updates last_used_at
+        # pmk_ key with avatars:write works on look update and updates last_used_at
         patch_res = await client.patch(
             f"/api/avatars/{db.avatar_id}/look",
             json={"look_name": "Studio Jacket", "c2pa_sha256": "a" * 64},
@@ -373,7 +385,7 @@ async def test_durable_db_device_pairing_api_keys_entitlements_and_rooms(monkeyp
                 "name": "Atelier Room",
                 "format": "sog",
                 "asset_url": "https://cdn.test/rooms/atelier.sog",
-                "storage_key": "rooms/atelier.sog",
+                "storage_key": "scenes/harshal/atelier.sog",
                 "size_bytes": 500_000,
                 "set_active": False,
             },
@@ -387,7 +399,7 @@ async def test_durable_db_device_pairing_api_keys_entitlements_and_rooms(monkeyp
                 "name": "Extra Room",
                 "format": "spz",
                 "asset_url": "https://cdn.test/rooms/extra.spz",
-                "storage_key": "rooms/extra.spz",
+                "storage_key": "scenes/harshal/extra.spz",
                 "size_bytes": 500_000,
             },
             headers=headers,

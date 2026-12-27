@@ -2338,73 +2338,11 @@ private fun RealExportTrustScreen(
         ToggleRow("Sign proof (ES256)", "Android Keystore StrongBox/TEE signature + SHA-256 nonce", signC2pa, onToggleC2pa)
         ToggleRow("Keep raw frames offline", "Marks no-third-party-training policy flag", keepRawOffline, onToggleOfflineRaw)
 
-        // Pocket 3D Director Mode storyboard generator & share
-        var selectedRig by remember { mutableStateOf(app.parame.capture.studio.DirectorRig.ORBIT) }
-        var selectedBackdropIdx by remember { mutableIntStateOf(0) }
         if (scan != null) {
-            HorizontalDivider(color = colors.hairline)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Pocket 3D Director Mode", color = colors.inkPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                Text("Choose a virtual camera rig + starter scene backdrop to export a 30-frame storyboard.", color = colors.inkSecondary, fontSize = 11.5.sp)
-                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    app.parame.capture.studio.DirectorRig.entries.forEach { rig ->
-                        val active = rig == selectedRig
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (active) colors.signal else colors.chassis)
-                                .border(1.dp, if (active) colors.signal else colors.hairline, RoundedCornerShape(8.dp))
-                                .clickable { selectedRig = rig }
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                        ) {
-                            Text(rig.label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (active) colors.signalInk else colors.inkSecondary)
-                        }
-                    }
-                }
-                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    app.parame.capture.studio.DirectorRigEngine.STARTER_BACKDROPS.forEachIndexed { idx, (name, _) ->
-                        val active = idx == selectedBackdropIdx
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (active) colors.raised else colors.chassis)
-                                .border(1.dp, if (active) colors.oxide else colors.hairline, RoundedCornerShape(8.dp))
-                                .clickable { selectedBackdropIdx = idx }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text(name, fontSize = 10.5.sp, color = if (active) colors.inkPrimary else colors.inkSecondary)
-                        }
-                    }
-                }
-                OutlinedButton(
-                    onClick = {
-                        val poses = app.parame.capture.studio.DirectorRigEngine.generateStoryboard(selectedRig, frameCount = 30)
-                        val arr = org.json.JSONArray()
-                        poses.forEach { p ->
-                            arr.put(
-                                JSONObject()
-                                    .put("t", p.tNorm)
-                                    .put("yaw_deg", p.yawDeg)
-                                    .put("pitch_deg", p.pitchDeg)
-                                    .put("dist_m", p.distanceMeters)
-                                    .put("fov_deg", p.fovDeg)
-                                    .put("bokeh", p.bokehBlur)
-                            )
-                        }
-                        val payload = JSONObject()
-                            .put("scan_id", scan.scanId)
-                            .put("rig", selectedRig.name)
-                            .put("backdrop", app.parame.capture.studio.DirectorRigEngine.STARTER_BACKDROPS[selectedBackdropIdx].first)
-                            .put("keyframes", arr)
-                            .toString(2)
-                        val outFile = File(scan.dir, "director_storyboard.json").apply { writeText(payload) }
-                        shareFile(context, outFile, "application/json")
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Export Director Storyboard (${selectedRig.label} · 30f)", fontSize = 12.sp)
-                }
-            }
+            app.parame.capture.studio.DirectorModeSection(
+                scan = scan,
+                onShareFile = { file, mime -> shareFile(context, file, mime) },
+            )
         }
 
         HorizontalDivider(color = colors.hairline)

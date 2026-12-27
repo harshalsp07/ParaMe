@@ -61,6 +61,29 @@ async def _find_by_idempotency_key(db: AsyncSession, idempotency_key: str) -> An
     return res.fetchone()
 
 
+async def lock_tenant_ledger(db: AsyncSession, tenant_id: str | uuid.UUID) -> str | None:
+    """Acquire a transaction-scoped row lock on the tenant to prevent concurrent double-spends.
+
+    Returns the tenant's current `plan_tier` when a tenant row exists, or None otherwise.
+    """
+    res = await db.execute(
+        text(
+            """
+            SELECT id, plan_tier
+            FROM tenants
+            WHERE id = :tid
+            FOR UPDATE
+            """
+        ),
+        {"tid": str(tenant_id)},
+    )
+    row = res.fetchone()
+    if row is None:
+        return None
+    raw_tier = getattr(row, "plan_tier", None)
+    return str(raw_tier).strip().lower() if raw_tier else "free"
+
+
 async def apply_ledger_entry(
     db: AsyncSession,
     *,
@@ -72,10 +95,16 @@ async def apply_ledger_entry(
     ref_job_id: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> LedgerMutationResult:
-    """Append an idempotent entry to the double-entry credit ledger."""
+    """Append an idempotent entry to the double-entry credit ledger.
+
+    Takes a per-tenant `FOR UPDATE` row lock before reading balance so concurrent
+    reservations with distinct idempotency keys cannot double-spend the same balance.
+    """
     clean_key = idempotency_key.strip()
     if not clean_key:
         raise ValueError("idempotency_key is required")
+
+    await lock_tenant_ledger(db, tenant_id)
 
     existing = await _find_by_idempotency_key(db, clean_key)
     if existing is not None:
@@ -251,6 +280,41 @@ async def settle_job_credits(
             reason=f"Auto-refund on GPU job {norm}",
         )
     return None
+
+
+async def reserve_for_tenant_job(
+    db: AsyncSession,
+    *,
+    tenant_id: str | uuid.UUID | None,
+    credits: int,
+    job_id: str,
+    description: str,
+    starter_credits: int = 100,
+) -> int:
+    """Lock the tenant ledger, ensure Free-tier starter credits once, and reserve atomically.
+
+    Returns the reserved credit count (0 only when `tenant_id` is None or `credits <= 0`).
+    Raises `InsufficientCreditsError` if the tenant's balance cannot cover `credits`.
+    """
+    if tenant_id is None or credits <= 0:
+        return 0
+    plan_tier = await lock_tenant_ledger(db, tenant_id) or "free"
+    await ensure_monthly_starter_credits(
+        db,
+        tenant_id=tenant_id,
+        plan_tier=plan_tier,
+        starter_credits=starter_credits,
+    )
+    mut = await reserve_credits(
+        db,
+        tenant_id=tenant_id,
+        credits=credits,
+        job_id=job_id,
+        description=description,
+    )
+    if mut.applied or mut.duplicate:
+        return int(credits)
+    return 0
 
 
 async def ensure_monthly_starter_credits(

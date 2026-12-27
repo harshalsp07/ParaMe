@@ -132,7 +132,6 @@ describe('CALIPER design system tokens and anti-blue/violet guard', () => {
   });
 
   it('configures CALIPER palette, font variables, and detent timing in tailwind.config.js', () => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const config = require(path.join(FRONTEND_ROOT, 'tailwind.config.js'));
     const extend = config.theme?.extend;
 

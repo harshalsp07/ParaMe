@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import hashlib
 import json
 import logging
 import os
+import secrets
 import time
 from typing import Any
 
@@ -15,6 +18,22 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_AXIOM_INGEST_BASE = "https://api.axiom.co/v1/datasets"
 DEFAULT_LANGFUSE_HOST = "https://cloud.langfuse.com"
+
+current_request_id: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "parame_request_id",
+    default="",
+)
+
+
+def make_traceparent(request_id: str | None = None) -> tuple[str, str]:
+    """Build a deterministic W3C traceparent header & trace_id for Modal job propagation."""
+    seed = (request_id or current_request_id.get() or "").strip()
+    if seed:
+        trace_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+    else:
+        trace_id = secrets.token_hex(16)
+    span_id = secrets.token_hex(8)
+    return f"00-{trace_id}-{span_id}-01", seed or trace_id
 
 
 class TelemetryShipper:

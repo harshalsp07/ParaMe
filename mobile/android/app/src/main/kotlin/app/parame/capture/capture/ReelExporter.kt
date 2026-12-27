@@ -11,15 +11,25 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import app.parame.capture.studio.DirectorRig
+import app.parame.capture.studio.DirectorRigEngine
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Renders a real 9:16 H.264 `.mp4` 3D orbit reel (720x1280, 30 fps, 4s = 120 frames)
+ * Renders real 9:16 H.264 `.mp4` 3D orbit and Director Mode camera-rig reels (720x1280, 30 fps)
  * straight on-device using Android's `MediaCodec` + `MediaMuxer` from soft Gaussian splats.
  */
 object ReelExporter {
+
+    private data class FrameCamera(
+        val yawRad: Float,
+        val pitchRad: Float,
+        val zoom: Float,
+        val bokehBlur: Float,
+        val badgeLabel: String,
+    )
 
     fun exportOrbitReelMp4(
         scan: SavedScanSummary,
@@ -27,11 +37,70 @@ object ReelExporter {
         fxMode: String,
         preset: SceneLightPreset,
     ): File {
+        val outFile = File(scan.dir, "reel_${fxMode.lowercase()}.mp4")
+        return encodeFrameSequenceMp4(
+            outFile = outFile,
+            scan = scan,
+            cloud = cloud,
+            fxMode = fxMode,
+            preset = preset,
+            fps = 30,
+            totalFrames = 120,
+        ) { t ->
+            FrameCamera(
+                yawRad = t * 2f * PI.toFloat(),
+                pitchRad = sin(t * 2f * PI.toFloat()) * 0.14f,
+                zoom = 1.02f,
+                bokehBlur = 0.25f,
+                badgeLabel = "PARAME CAPTURE · ${fxMode.uppercase()}",
+            )
+        }
+    }
+
+    fun exportDirectorReelMp4(
+        scan: SavedScanSummary,
+        cloud: ScanCloudData,
+        rig: DirectorRig,
+        fxMode: String,
+        preset: SceneLightPreset,
+        fps: Int = 30,
+        durationSeconds: Int = 4,
+    ): File {
+        val safeFps = fps.coerceIn(15, 60)
+        val totalFrames = (durationSeconds.coerceIn(2, 10) * safeFps)
+        val outFile = File(scan.dir, DirectorRigEngine.directorOutputFileName(rig, preset.label))
+        return encodeFrameSequenceMp4(
+            outFile = outFile,
+            scan = scan,
+            cloud = cloud,
+            fxMode = fxMode,
+            preset = preset,
+            fps = safeFps,
+            totalFrames = totalFrames,
+        ) { t ->
+            val pose = DirectorRigEngine.samplePose(rig, t)
+            FrameCamera(
+                yawRad = pose.yawDeg * (PI.toFloat() / 180f),
+                pitchRad = pose.pitchDeg * (PI.toFloat() / 180f),
+                zoom = DirectorRigEngine.computeDirectorZoom(pose.distanceMeters, pose.fovDeg),
+                bokehBlur = pose.bokehBlur,
+                badgeLabel = "PARAME DIRECTOR · ${rig.label.uppercase()} · ${preset.label.uppercase()}",
+            )
+        }
+    }
+
+    private fun encodeFrameSequenceMp4(
+        outFile: File,
+        scan: SavedScanSummary,
+        cloud: ScanCloudData,
+        fxMode: String,
+        preset: SceneLightPreset,
+        fps: Int,
+        totalFrames: Int,
+        cameraForT: (Float) -> FrameCamera,
+    ): File {
         val width = 720
         val height = 1280
-        val fps = 30
-        val totalFrames = 120 // 4.0 s smooth loop
-        val outFile = File(scan.dir, "reel_${fxMode.lowercase()}.mp4")
         if (outFile.exists()) outFile.delete()
 
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -49,16 +118,20 @@ object ReelExporter {
         val frameBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(frameBmp)
         val pixels = IntArray(width * height)
+        val rimR = ((preset.rimHex shr 16) and 0xFF).toInt()
+        val rimG = ((preset.rimHex shr 8) and 0xFF).toInt()
+        val rimB = (preset.rimHex and 0xFF).toInt()
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
                 width * 0.5f,
                 height * 0.45f,
                 width * 0.72f,
-                intArrayOf(Color.argb(64, ((preset.rimHex shr 16) and 0xFF).toInt(), ((preset.rimHex shr 8) and 0xFF).toInt(), (preset.rimHex and 0xFF).toInt()), Color.parseColor("#0B0B0A")),
+                intArrayOf(Color.argb(68, rimR, rimG, rimB), Color.parseColor("#0B0B0A")),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP,
             )
         }
+        val vignettePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#F2EFE6")
             textSize = 40f
@@ -66,7 +139,7 @@ object ReelExporter {
         }
         val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#A3A096")
-            textSize = 22f
+            textSize = 20f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
         }
         val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF4A1C") }
@@ -86,12 +159,17 @@ object ReelExporter {
                     if (inIdx >= 0) {
                         val inBuf = codec.getInputBuffer(inIdx)
                         if (frameIdx >= totalFrames) {
-                            codec.queueInputBuffer(inIdx, 0, 0, (frameIdx * 1_000_000L) / fps, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            codec.queueInputBuffer(
+                                inIdx,
+                                0,
+                                0,
+                                (frameIdx * 1_000_000L) / fps,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
                             inputDone = true
                         } else {
-                            val t = frameIdx.toFloat() / totalFrames
-                            val yaw = (t * 2f * PI.toFloat())
-                            val pitch = sin(t * 2f * PI.toFloat()) * 0.14f
+                            val t = if (totalFrames <= 1) 0f else frameIdx.toFloat() / (totalFrames - 1).toFloat()
+                            val cam = cameraForT(t)
                             canvas.drawColor(Color.parseColor("#0B0B0A"))
                             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
                             ScanMediaExporter.drawCloudFrame(
@@ -99,16 +177,29 @@ object ReelExporter {
                                 width = width,
                                 height = height,
                                 cloud = cloud,
-                                yaw = yaw,
-                                pitch = pitch,
+                                yaw = cam.yawRad,
+                                pitch = cam.pitchRad,
                                 fxMode = fxMode,
                                 preset = preset,
                                 timeS = frameIdx / fps.toFloat(),
-                                zoom = 1.02f,
+                                zoom = cam.zoom,
                                 verticalBias = 0.45f,
                             )
+                            // Shallow-DOF vignette wash driven by rig bokehBlur keyframe
+                            val vigAlpha = (cam.bokehBlur.coerceIn(0f, 1f) * 145).toInt()
+                            if (vigAlpha > 8) {
+                                vignettePaint.shader = RadialGradient(
+                                    width * 0.5f,
+                                    height * 0.45f,
+                                    width * 0.68f,
+                                    intArrayOf(Color.TRANSPARENT, Color.argb(vigAlpha, 11, 11, 10)),
+                                    floatArrayOf(0.55f, 1f),
+                                    Shader.TileMode.CLAMP,
+                                )
+                                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), vignettePaint)
+                            }
                             canvas.drawCircle(64f, height - 122f, 9f, dotPaint)
-                            canvas.drawText("PARAME CAPTURE · ${fxMode.uppercase()}", 86f, height - 114f, metaPaint)
+                            canvas.drawText(cam.badgeLabel.take(40), 86f, height - 114f, metaPaint)
                             canvas.drawText(scan.name.take(24), 56f, height - 68f, titlePaint)
 
                             frameBmp.getPixels(pixels, 0, width, 0, 0, width, height)
@@ -207,7 +298,7 @@ object ReelExporter {
                 val b = c and 0xFF
                 out[yIdx++] = ((((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255)).toByte()
                 if ((y and 1) == 0 && (x and 1) == 0 && uvIdx + 1 < out.size) {
-                    out[uvIdx++] = (((( -38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255)).toByte()
+                    out[uvIdx++] = ((((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255)).toByte()
                     out[uvIdx++] = ((((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255)).toByte()
                 }
             }

@@ -675,7 +675,11 @@ async def internal_job_complete(
             job_payload = _as_dict(updated.get("payload"))
             reserved_credits = int(job_payload.get("reserved_credits") or 0)
             payload_tenant_id = job_payload.get("tenant_id")
-            credit_ref_id = str(job_payload.get("avatar_id") or job_id)
+            credit_ref_id = str(
+                job_payload.get("credit_ref_id")
+                or job_payload.get("avatar_id")
+                or job_id
+            )
             if reserved_credits > 0 and payload_tenant_id:
                 await settle_job_credits(
                     db,

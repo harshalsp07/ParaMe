@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
+import logging
 import os
 import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -21,8 +24,15 @@ from db.session import get_db
 from db.tenant import set_tenant_local
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 from services.billing_providers import get_entitlements
+from services.dead_letter import record_dead_letter
+from services.env import get_env_name
 from services.memory_os import resolve_persona_tenant_id
+from services.retry import async_retry_with_backoff
+from services.storage import R2Storage
+from services.telemetry import current_request_id, telemetry
 from services.ttl_cache import public_cache
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/privacy", tags=["Privacy & Platform"])
 
@@ -47,6 +57,7 @@ class DeletionReceiptCreate(BaseModel):
 class ApiKeyCreate(BaseModel):
     label: str = Field(..., min_length=1, max_length=80)
     scopes: list[str] = Field(default_factory=lambda: ["read:twin", "chat:twin"])
+    expires_in_days: int | None = Field(default=None, ge=1, le=365)
 
     @field_validator("scopes")
     @classmethod
@@ -58,6 +69,40 @@ class ApiKeyCreate(BaseModel):
         if invalid:
             raise ValueError(f"Unsupported scopes: {', '.join(invalid)}")
         return sorted(set(cleaned))
+
+
+def _validate_public_asset_url(raw: str) -> str:
+    clean = raw.strip()
+    parts = urlsplit(clean)
+    env = get_env_name()
+    allowed_schemes = ("https",) if env in ("prod", "production") else ("http", "https")
+    if parts.scheme.lower() not in allowed_schemes or not parts.netloc:
+        raise ValueError(
+            "asset_url must be a valid https URL"
+            if env == "production"
+            else "asset_url must be a valid http or https URL"
+        )
+    if parts.username or parts.password:
+        raise ValueError("asset_url must not contain embedded credentials")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("asset_url must specify a valid hostname")
+    if host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError("asset_url must not point to a local or internal hostname")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise ValueError("asset_url must not point to a private, loopback, or link-local IP")
+    return clean
 
 
 class RoomBackdropCreate(BaseModel):
@@ -72,10 +117,15 @@ class RoomBackdropCreate(BaseModel):
     @field_validator("asset_url")
     @classmethod
     def _validate_url(cls, v: str) -> str:
-        parts = urlsplit(v.strip())
-        if parts.scheme not in ("http", "https") or not parts.netloc:
-            raise ValueError("asset_url must be http or https")
-        return v.strip()
+        return _validate_public_asset_url(v)
+
+    @field_validator("storage_key")
+    @classmethod
+    def _validate_storage_key(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean or ".." in clean or "\\" in clean or clean.startswith("/"):
+            raise ValueError("storage_key contains invalid path characters")
+        return clean
 
 
 class AccountDeleteRequest(BaseModel):
@@ -185,12 +235,21 @@ async def list_api_keys(
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
+    t_res = await db.execute(
+        text("SELECT id FROM tenants WHERE owner_user_id = :owner LIMIT 1"),
+        {"owner": user.sub},
+    )
+    t_row = t_res.fetchone()
+    if t_row is not None and getattr(t_row, "id", None) is not None:
+        await set_tenant_local(db, str(t_row.id))
     res = await db.execute(
         text(
             """
-            SELECT id, label, key_prefix, scopes, last_used_at, created_at
+            SELECT id, label, key_prefix, scopes, last_used_at, expires_at, created_at
             FROM api_keys
-            WHERE owner_user_id = :owner AND revoked_at IS NULL
+            WHERE owner_user_id = :owner
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > NOW())
             ORDER BY created_at DESC
             """
         ),
@@ -207,6 +266,7 @@ async def list_api_keys(
                 "key_prefix": str(r.key_prefix),
                 "scopes": scopes,
                 "last_used_at": _safe_iso(getattr(r, "last_used_at", None)),
+                "expires_at": _safe_iso(getattr(r, "expires_at", None)),
                 "created_at": _safe_iso(getattr(r, "created_at", None)),
             }
         )
@@ -247,7 +307,9 @@ async def create_api_key(
             """
             SELECT id
             FROM api_keys
-            WHERE owner_user_id = :owner AND revoked_at IS NULL
+            WHERE owner_user_id = :owner
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > NOW())
             """
         ),
         {"owner": user.sub},
@@ -262,12 +324,17 @@ async def create_api_key(
     prefix = raw_key[:12]
     key_hash = _hash_key(raw_key)
     key_id = str(uuid.uuid4())
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(days=req.expires_in_days)
+        if req.expires_in_days is not None
+        else None
+    )
 
     await db.execute(
         text(
             """
-            INSERT INTO api_keys (id, tenant_id, owner_user_id, label, key_prefix, key_hash, scopes)
-            VALUES (:id, :tid, :owner, :label, :prefix, :khash, CAST(:scopes AS jsonb))
+            INSERT INTO api_keys (id, tenant_id, owner_user_id, label, key_prefix, key_hash, scopes, expires_at)
+            VALUES (:id, :tid, :owner, :label, :prefix, :khash, CAST(:scopes AS jsonb), :expires_at)
             """
         ),
         {
@@ -278,14 +345,26 @@ async def create_api_key(
             "prefix": prefix,
             "khash": key_hash,
             "scopes": json.dumps(req.scopes),
+            "expires_at": expires_at,
         },
     )
     await db.commit()
+    telemetry.emit_log({
+        "event": "security_audit",
+        "action": "api_key.created",
+        "actor_user_id": user.sub,
+        "resource_id": key_id,
+        "key_prefix": prefix,
+        "scopes": req.scopes,
+        "expires_at": _safe_iso(expires_at),
+        "request_id": current_request_id.get(),
+    })
     return {
         "id": key_id,
         "label": req.label.strip(),
         "key_prefix": prefix,
         "scopes": req.scopes,
+        "expires_at": _safe_iso(expires_at),
         "api_key": raw_key,
         "warning": "Store this key safely — it will never be shown again.",
     }
@@ -293,10 +372,18 @@ async def create_api_key(
 
 @router.delete("/api-keys/{key_id}")
 async def revoke_api_key(
-    key_id: str,
+    key_id: uuid.UUID,
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
+    key_id_str = str(key_id)
+    t_res = await db.execute(
+        text("SELECT id FROM tenants WHERE owner_user_id = :owner LIMIT 1"),
+        {"owner": user.sub},
+    )
+    t_row = t_res.fetchone()
+    if t_row is not None and getattr(t_row, "id", None) is not None:
+        await set_tenant_local(db, str(t_row.id))
     res = await db.execute(
         text(
             """
@@ -306,12 +393,19 @@ async def revoke_api_key(
             RETURNING id
             """
         ),
-        {"id": key_id, "owner": user.sub},
+        {"id": key_id_str, "owner": user.sub},
     )
     if res.fetchone() is None:
         raise HTTPException(status_code=404, detail="API key not found")
     await db.commit()
-    return {"id": key_id, "revoked": True}
+    telemetry.emit_log({
+        "event": "security_audit",
+        "action": "api_key.revoked",
+        "actor_user_id": user.sub,
+        "resource_id": key_id_str,
+        "request_id": current_request_id.get(),
+    })
+    return {"id": key_id_str, "revoked": True}
 
 
 @router.get("/rooms")
@@ -356,7 +450,19 @@ async def create_room_backdrop(
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
-    persona = await require_persona_owner(db, req.handle.strip().lower(), user)
+    clean_handle = req.handle.strip().lower()
+    expected_prefix = f"scenes/{clean_handle}/"
+    if not req.storage_key.startswith(expected_prefix):
+        raise HTTPException(
+            status_code=422,
+            detail=f"storage_key must reside under '{expected_prefix}'.",
+        )
+    if not req.storage_key.lower().endswith(f".{req.format}"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"storage_key extension must match format '.{req.format}'.",
+        )
+    persona = await require_persona_owner(db, clean_handle, user)
     tenant_id = getattr(persona, "tenant_id", None) or await resolve_persona_tenant_id(db, persona.id)
     if tenant_id:
         await set_tenant_local(db, tenant_id)
@@ -425,13 +531,14 @@ async def create_room_backdrop(
 
 @router.post("/rooms/{room_id}/activate")
 async def activate_room_backdrop(
-    room_id: str,
+    room_id: uuid.UUID,
     handle: str = Query(..., min_length=1, max_length=50),
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Switch the active .sog/.spz room backdrop shown behind the public /u/[handle] stage."""
     clean_handle = handle.strip().lower()
+    room_id_str = str(room_id)
     persona = await require_persona_owner(db, clean_handle, user)
     tenant_id = getattr(persona, "tenant_id", None) or await resolve_persona_tenant_id(db, persona.id)
     if tenant_id:
@@ -446,7 +553,7 @@ async def activate_room_backdrop(
                 LIMIT 1
                 """
             ),
-            {"id": room_id, "pid": persona.id},
+            {"id": room_id_str, "pid": persona.id},
         )
     ).fetchone()
     if exists is None:
@@ -457,7 +564,7 @@ async def activate_room_backdrop(
     )
     await db.execute(
         text("UPDATE room_backdrops SET is_active = TRUE WHERE id = :id AND persona_id = :pid"),
-        {"id": room_id, "pid": persona.id},
+        {"id": room_id_str, "pid": persona.id},
     )
     await db.commit()
     public_cache.invalidate_where(
@@ -474,11 +581,12 @@ async def activate_room_backdrop(
 
 @router.delete("/rooms/{room_id}")
 async def delete_room_backdrop(
-    room_id: str,
+    room_id: uuid.UUID,
     handle: str = Query(..., min_length=1, max_length=50),
     user: ClerkUser = Depends(require_clerk_user),
     db: AsyncSession = Depends(get_db),
 ):
+    room_id_str = str(room_id)
     persona = await require_persona_owner(db, handle.strip().lower(), user)
     tenant_id = getattr(persona, "tenant_id", None) or await resolve_persona_tenant_id(db, persona.id)
     if tenant_id:
@@ -492,12 +600,12 @@ async def delete_room_backdrop(
             RETURNING id
             """
         ),
-        {"id": room_id, "pid": persona.id},
+        {"id": room_id_str, "pid": persona.id},
     )
     if res.fetchone() is None:
         raise HTTPException(status_code=404, detail="Room backdrop not found")
     await db.commit()
-    return {"id": room_id, "deleted": True}
+    return {"id": room_id_str, "deleted": True}
 
 
 @router.get("/export")
@@ -601,22 +709,160 @@ async def delete_persona_account(
     deleted_at = datetime.now(timezone.utc).isoformat()
     receipt_hash = hashlib.sha256(f"{persona.id}|{user.sub}|{deleted_at}".encode("utf-8")).hexdigest()
 
+    # Collect R2 storage keys before cascading database deletes so objects can be purged.
+    r2_keys: list[str] = []
+    for key_sql in (
+        "SELECT storage_key FROM room_backdrops WHERE persona_id = :pid AND storage_key IS NOT NULL",
+        "SELECT storage_key FROM audio_clips WHERE persona_id = :pid AND storage_key IS NOT NULL",
+    ):
+        try:
+            k_res = await db.execute(text(key_sql), {"pid": persona.id})
+            for k_row in (k_res.fetchall() if hasattr(k_res, "fetchall") else []):
+                sk = getattr(k_row, "storage_key", None)
+                if isinstance(sk, str) and sk.strip():
+                    r2_keys.append(sk.strip())
+        except Exception as exc:
+            logger.warning("Failed collecting R2 keys for %s (%s)", clean_handle, type(exc).__name__)
+
     await db.execute(
-        text("UPDATE api_keys SET revoked_at = NOW() WHERE owner_user_id = :owner AND revoked_at IS NULL"),
-        {"owner": user.sub},
-    )
-    await db.execute(
-        text("UPDATE paired_devices SET revoked_at = NOW() WHERE owner_user_id = :owner AND revoked_at IS NULL"),
-        {"owner": user.sub},
+        text(
+            """
+            UPDATE paired_devices
+            SET revoked_at = NOW()
+            WHERE owner_user_id = :owner
+              AND persona_handle = :handle
+              AND revoked_at IS NULL
+            """
+        ),
+        {"owner": user.sub, "handle": clean_handle},
     )
     await db.execute(
         text("DELETE FROM personas WHERE id = :pid"),
         {"pid": persona.id},
     )
+    remaining_res = await db.execute(
+        text("SELECT id FROM personas WHERE clerk_user_id = :owner LIMIT 1"),
+        {"owner": user.sub},
+    )
+    remaining_rows = remaining_res.fetchall() if hasattr(remaining_res, "fetchall") else []
+    api_keys_revoked = False
+    if not remaining_rows:
+        await db.execute(
+            text("UPDATE api_keys SET revoked_at = NOW() WHERE owner_user_id = :owner AND revoked_at IS NULL"),
+            {"owner": user.sub},
+        )
+        api_keys_revoked = True
     await db.commit()
+
+    r2_deleted = 0
+    r2_failed = 0
+    if r2_keys:
+        if (
+            os.environ.get("R2_ENDPOINT", "").strip()
+            and os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+            and os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+        ):
+            storage = R2Storage()
+            for sk in dict.fromkeys(r2_keys):
+                try:
+                    async def _purge_key(key: str = sk) -> bool:
+                        if await asyncio.to_thread(storage.delete_object, "public", key):
+                            return True
+                        return await asyncio.to_thread(storage.delete_object, "private", key)
+
+                    if await async_retry_with_backoff(_purge_key, attempts=3, base_delay_s=0.05):
+                        r2_deleted += 1
+                except Exception as exc:
+                    r2_failed += 1
+                    logger.warning("R2 deletion failed for handle=%s (%s)", clean_handle, type(exc).__name__)
+                    await record_dead_letter(
+                        db,
+                        kind="r2_delete",
+                        ref_id=f"{clean_handle}:{sk}",
+                        payload={"handle": clean_handle, "storage_key": sk},
+                        last_error=exc,
+                        tenant_id=str(tenant_id) if tenant_id else None,
+                        attempts=3,
+                    )
+
     return {
         "deleted": True,
         "handle": clean_handle,
         "receipt_sha256": receipt_hash,
         "deleted_at": deleted_at,
+        "api_keys_revoked": api_keys_revoked,
+        "r2_objects_deleted": r2_deleted,
+        "r2_objects_failed": r2_failed,
     }
+
+
+def _require_internal_secret(x_internal_secret: str | None) -> None:
+    expected = os.environ.get("INTERNAL_API_SECRET", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="INTERNAL_API_SECRET not configured")
+    if not x_internal_secret or not hmac.compare_digest(x_internal_secret.strip(), expected):
+        raise HTTPException(status_code=401, detail="Invalid internal secret")
+
+
+@router.get("/dead-letters")
+async def list_dead_letters(
+    status: Literal["pending", "resolved", "abandoned"] = Query(default="pending"),
+    x_internal_secret: str | None = Header(default=None, alias="X-Internal-Secret"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Internal operator endpoint listing exhausted credit_refund / r2_delete side effects."""
+    _require_internal_secret(x_internal_secret)
+    res = await db.execute(
+        text(
+            """
+            SELECT id, tenant_id, kind, ref_id, payload, attempts, last_error, status, created_at, resolved_at
+            FROM side_effect_dead_letters
+            WHERE status = :status
+            ORDER BY created_at DESC
+            LIMIT 100
+            """
+        ),
+        {"status": status},
+    )
+    items = [
+        {
+            "id": str(r.id),
+            "tenant_id": str(r.tenant_id) if getattr(r, "tenant_id", None) else None,
+            "kind": str(r.kind),
+            "ref_id": str(r.ref_id),
+            "payload": r.payload if isinstance(r.payload, dict) else json.loads(r.payload or "{}"),
+            "attempts": int(getattr(r, "attempts", 1) or 1),
+            "last_error": str(getattr(r, "last_error", "")),
+            "status": str(r.status),
+            "created_at": _safe_iso(getattr(r, "created_at", None)),
+            "resolved_at": _safe_iso(getattr(r, "resolved_at", None)),
+        }
+        for r in res.fetchall()
+    ]
+    return {"status": status, "dead_letters": items}
+
+
+@router.post("/dead-letters/{dl_id}/resolve")
+async def resolve_dead_letter(
+    dl_id: uuid.UUID,
+    x_internal_secret: str | None = Header(default=None, alias="X-Internal-Secret"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Mark a pending dead-letter entry as resolved after manual or worker replay."""
+    _require_internal_secret(x_internal_secret)
+    dl_id_str = str(dl_id)
+    res = await db.execute(
+        text(
+            """
+            UPDATE side_effect_dead_letters
+            SET status = 'resolved', resolved_at = NOW(), updated_at = NOW()
+            WHERE id = :id AND status = 'pending'
+            RETURNING id
+            """
+        ),
+        {"id": dl_id_str},
+    )
+    if res.fetchone() is None:
+        raise HTTPException(status_code=404, detail="Pending dead-letter entry not found")
+    await db.commit()
+    return {"id": dl_id_str, "status": "resolved"}

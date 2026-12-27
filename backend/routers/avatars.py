@@ -21,10 +21,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.session import get_db
 from services import budget
 from services.billing_providers import CREDIT_COSTS, get_entitlements
-from services.credits import InsufficientCreditsError, refund_credits, reserve_credits
-from routers.device_auth import require_clerk_or_device
+from services.credits import (
+    InsufficientCreditsError,
+    refund_credits,
+    reserve_for_tenant_job,
+)
+from routers.device_auth import require_clerk_or_device_scope
 from services.auth import ClerkUser, require_persona_owner
 from services.jobs import JobDispatchError, JobManager, classify_safe_job_error
+from services.telemetry import make_traceparent, telemetry
 from services.storage import R2Storage, _validate_key, _validate_segment
 from services.ttl_cache import bind_cache_key, public_cache
 
@@ -305,7 +310,7 @@ async def list_avatar_build_modes():
 @router.post("/uploads")
 async def create_avatar_upload(
     req: AvatarUploadRequest,
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("avatars:write")),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
 ):
@@ -341,7 +346,7 @@ async def create_avatar_upload(
 async def upload_avatar_direct(
     handle: str = Form(...),
     file: UploadFile = File(...),
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("avatars:write")),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
 ):
@@ -396,7 +401,7 @@ async def upload_avatar_direct(
 @router.post("/uploads/bundle")
 async def create_bundle_upload(
     req: AvatarBundleUploadRequest,
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("avatars:write")),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
 ):
@@ -431,7 +436,7 @@ async def create_bundle_upload(
 async def upload_local_glb(
     handle: str = Form(...),
     file: UploadFile = File(...),
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("avatars:write")),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
 ):
@@ -495,7 +500,7 @@ async def upload_local_glb(
 async def upload_scene_splat(
     handle: str = Form(...),
     file: UploadFile = File(...),
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("rooms:write")),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
 ):
@@ -544,7 +549,7 @@ async def upload_scene_splat(
 @router.post("/build")
 async def trigger_avatar_build(
     req: AvatarBuildRequest,
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("avatars:write")),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
     manager: JobManager = Depends(get_job_manager),
@@ -636,36 +641,20 @@ async def trigger_avatar_build(
 
     tenant_id = getattr(persona, "tenant_id", None)
     credit_cost = int(CREDIT_COSTS.get("avatar_single_lam", 40))
+    credit_ref_id = str(avatar_id)
     reserved_credits = 0
     if tenant_id is not None:
-        bal_row = (
-            await db.execute(
-                text(
-                    """
-                    SELECT balance_after
-                    FROM credit_ledger
-                    WHERE tenant_id = :tid
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT 1
-                    """
-                ),
-                {"tid": str(tenant_id)},
+        try:
+            reserved_credits = await reserve_for_tenant_job(
+                db,
+                tenant_id=tenant_id,
+                credits=credit_cost,
+                job_id=credit_ref_id,
+                description=f"Cloud avatar build ({req.mode} v{next_version})",
             )
-        ).fetchone()
-        if bal_row is not None:
-            try:
-                mut = await reserve_credits(
-                    db,
-                    tenant_id=tenant_id,
-                    credits=credit_cost,
-                    job_id=str(avatar_id),
-                    description=f"Cloud avatar build ({req.mode} v{next_version})",
-                )
-                if mut.applied or mut.duplicate:
-                    reserved_credits = credit_cost
-            except InsufficientCreditsError as exc:
-                await db.rollback()
-                raise HTTPException(status_code=402, detail=str(exc)) from exc
+        except InsufficientCreditsError as exc:
+            await db.rollback()
+            raise HTTPException(status_code=402, detail=str(exc)) from exc
 
     try:
         await db.execute(
@@ -700,6 +689,7 @@ async def trigger_avatar_build(
         os.environ.get("MODAL_BUILD_FACE_FN", "").strip() or DEFAULT_MODAL_BUILD_FACE_FN
     )
 
+    traceparent, trace_req_id = make_traceparent()
     payload: dict[str, Any] = {
         "avatar_id": str(avatar_id),
         "handle": req.handle,
@@ -711,9 +701,18 @@ async def trigger_avatar_build(
         "version": next_version,
         "webhook_base_url": webhook_base_url,
     }
+    telemetry.emit_log({
+        "event": "job_trace_linked",
+        "job_type": "build_face",
+        "handle": req.handle,
+        "avatar_id": str(avatar_id),
+        "traceparent": traceparent,
+        "request_id": trace_req_id,
+    })
     if reserved_credits > 0 and tenant_id is not None:
         payload["tenant_id"] = str(tenant_id)
         payload["reserved_credits"] = reserved_credits
+        payload["credit_ref_id"] = credit_ref_id
 
     try:
         job_id = await manager.spawn(db, persona.id, "build_face", payload, modal_fn_ref)
@@ -744,7 +743,7 @@ async def trigger_avatar_build(
 @router.post("/{avatar_id}/publish")
 async def publish_avatar(
     avatar_id: uuid.UUID,
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("avatars:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """Publish (or roll back to) any ready avatar version owned by the caller."""
@@ -798,7 +797,7 @@ async def publish_avatar(
 async def update_avatar_look_metadata(
     avatar_id: uuid.UUID,
     req: AvatarLookUpdateRequest,
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("avatars:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """Rename a Digital Twin Closet Look or attach its hardware-attested C2PA SHA-256 hash."""
@@ -842,7 +841,7 @@ async def update_avatar_look_metadata(
 @router.get("/{handle}/versions")
 async def list_avatar_versions(
     handle: str,
-    user: ClerkUser = Depends(require_clerk_or_device),
+    user: ClerkUser = Depends(require_clerk_or_device_scope("read:twin")),
     db: AsyncSession = Depends(get_db),
     storage: R2Storage = Depends(get_storage),
 ):
@@ -1048,7 +1047,12 @@ async def get_public_avatar(
                 "format": str(room_row.format),
                 "splat_url": str(room_row.asset_url),
             }
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Failed to load active room backdrop for handle=%s: %s",
+            clean_handle,
+            type(exc).__name__,
+        )
         active_room = None
 
     payload = {

@@ -3,6 +3,7 @@ package app.parame.capture.studio
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.tan
 
 /**
  * Pocket 3D Director Mode camera rig math + bundled commercial-safe starter scenes.
@@ -31,6 +32,9 @@ object DirectorRigEngine {
         "Horizon Terrace" to "Golden sunset rim",
         "Local Daylight" to "Neutral 5500K solar mirror",
     )
+
+    private const val REF_DISTANCE_M = 1.65f
+    private const val REF_FOV_DEG = 44f
 
     fun samplePose(rig: DirectorRig, tNorm: Float): CameraPoseKeyframe {
         val t = tNorm.coerceIn(0f, 1f)
@@ -74,5 +78,60 @@ object DirectorRigEngine {
     fun generateStoryboard(rig: DirectorRig, frameCount: Int = 30): List<CameraPoseKeyframe> {
         val count = frameCount.coerceIn(2, 600)
         return List(count) { i -> samplePose(rig, i.toFloat() / (count - 1).toFloat()) }
+    }
+
+    /**
+     * Converts virtual camera distance + vertical FOV into a normalized 2D splat zoom multiplier.
+     */
+    fun computeDirectorZoom(distanceMeters: Float, fovDeg: Float): Float {
+        val safeDist = distanceMeters.coerceIn(0.6f, 4.0f)
+        val safeFov = fovDeg.coerceIn(20f, 85f)
+        val refTan = tan((REF_FOV_DEG * 0.5f) * PI.toFloat() / 180f)
+        val curTan = tan((safeFov * 0.5f) * PI.toFloat() / 180f)
+        val fovGain = refTan / curTan.coerceAtLeast(0.05f)
+        val distGain = REF_DISTANCE_M / safeDist
+        return (distGain * fovGain).coerceIn(0.65f, 2.20f)
+    }
+
+    fun directorOutputFileName(rig: DirectorRig, backdropLabel: String): String {
+        val rigSlug = rig.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+        val bgSlug = backdropLabel.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifEmpty { "atelier" }
+        return "director_${rigSlug}_${bgSlug}.mp4"
+    }
+
+    fun clampBackdropIndex(index: Int): Int = index.coerceIn(0, STARTER_BACKDROPS.lastIndex)
+
+    private fun escapeJson(raw: String): String =
+        raw.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+
+    fun directorStoryboardJson(
+        scanId: String,
+        rig: DirectorRig,
+        backdropLabel: String,
+        keyframes: List<CameraPoseKeyframe>,
+    ): String {
+        val sb = StringBuilder()
+        sb.append("{\n")
+        sb.append("  \"scan_id\": \"").append(escapeJson(scanId)).append("\",\n")
+        sb.append("  \"rig\": \"").append(rig.name).append("\",\n")
+        sb.append("  \"backdrop\": \"").append(escapeJson(backdropLabel)).append("\",\n")
+        sb.append("  \"keyframes\": [\n")
+        keyframes.forEachIndexed { idx, p ->
+            sb.append("    {\"t\": ").append(p.tNorm)
+                .append(", \"yaw_deg\": ").append(p.yawDeg)
+                .append(", \"pitch_deg\": ").append(p.pitchDeg)
+                .append(", \"dist_m\": ").append(p.distanceMeters)
+                .append(", \"fov_deg\": ").append(p.fovDeg)
+                .append(", \"bokeh\": ").append(p.bokehBlur)
+                .append("}")
+            if (idx != keyframes.lastIndex) sb.append(",")
+            sb.append("\n")
+        }
+        sb.append("  ]\n")
+        sb.append("}\n")
+        return sb.toString()
     }
 }

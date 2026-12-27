@@ -59,19 +59,11 @@ export function detectBackgroundCapability(): BackgroundCapability {
 }
 
 /**
- * Dynamically imports `@sparkjsdev/spark` ONLY on Tier A desktop clients so
- * initial `/u/[username]` JS stays lean (<= 180 KB gz).
+ * Reports whether the client can mount a Tier A WebGL room backdrop using the
+ * built-in Three.js `.spz` Gaussian loader (`@/lib/twin/room-splat-loader`).
  */
-export async function loadSparkBackgroundModule(): Promise<Record<string, unknown> | null> {
-  try {
-    const modName = '@sparkjsdev/spark';
-    const dynamicImport = new Function('m', 'return import(m)') as (
-      m: string
-    ) => Promise<Record<string, unknown>>;
-    return await dynamicImport(modName);
-  } catch {
-    return null;
-  }
+export function supportsCustomRoomWebGl(cap: BackgroundCapability = detectBackgroundCapability()): boolean {
+  return cap.webgl2 && !cap.isIos && (cap.deviceMemoryGb === null || cap.deviceMemoryGb >= 2);
 }
 
 export class BackgroundFpsWatchdog {

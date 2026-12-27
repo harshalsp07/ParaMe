@@ -56,6 +56,7 @@ from services.turn_ledger import (
     schedule_compaction_task,
     upsert_session_turn_count,
 )
+from services.env import extract_client_ip
 from services.turnstile import verify_turnstile_token
 
 logger = logging.getLogger(__name__)
@@ -319,9 +320,8 @@ async def chat_stream(
         )
 
     headers = getattr(request, "headers", None)
-    client = getattr(request, "client", None)
     turnstile_token = headers.get("X-Turnstile-Token") if headers is not None else None
-    remote_ip = client.host if client and getattr(client, "host", None) else None
+    remote_ip = extract_client_ip(request)
     if not await verify_turnstile_token(turnstile_token, remote_ip=remote_ip):
         raise HTTPException(status_code=403, detail="Bot verification failed. Please retry.")
 

@@ -115,6 +115,11 @@ export default function BillingPage() {
         setCreditBalance(sumRes.data.credit_balance);
         setInvoices(sumRes.data.invoices);
         setLedger(sumRes.data.ledger);
+        try {
+          window.localStorage.setItem('parame:credits-updated', String(Date.now()));
+        } catch {
+          // Ignore storage errors.
+        }
       }
     }
     setLoading(false);

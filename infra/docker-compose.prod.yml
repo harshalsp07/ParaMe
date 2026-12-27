@@ -14,6 +14,7 @@ services:
     environment:
       - PORT=8000
       - ENVIRONMENT=production
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-1}
       - LLM_PRIMARY=${LLM_PRIMARY:-groq}
     logging:
       driver: json-file

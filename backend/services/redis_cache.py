@@ -1,4 +1,4 @@
-"""Async Upstash Redis REST client with seamless in-memory TTLCache fallback when unset."""
+"""Async Upstash Redis REST client with connection pooling and bounded RAM fallback."""
 
 from __future__ import annotations
 
@@ -15,6 +15,13 @@ from services.ttl_cache import TTLCache
 
 logger = logging.getLogger(__name__)
 
+_MAX_FALLBACK_WINDOWS = 10_000
+_INCR_WINDOW_LUA = (
+    "local n = redis.call('INCR', KEYS[1]); "
+    "if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]); end; "
+    "return n"
+)
+
 
 class UpstashRedisCache:
     """Zero-socket serverless Redis REST client; falls back to bounded RAM cache offline."""
@@ -26,6 +33,7 @@ class UpstashRedisCache:
         rest_token: str | None = None,
         client: httpx.AsyncClient | None = None,
         max_fallback_entries: int = 512,
+        timeout_s: float = 1.5,
     ) -> None:
         self._rest_url = (
             rest_url
@@ -38,6 +46,8 @@ class UpstashRedisCache:
             else os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
         ).strip()
         self._client = client
+        self._pooled_client: httpx.AsyncClient | None = None
+        self._timeout_s = max(0.2, float(timeout_s))
         self._fallback = TTLCache(max_entries=max_fallback_entries)
         self._windows: dict[str, deque[float]] = {}
         self._queues: dict[str, deque[str]] = {}
@@ -46,11 +56,26 @@ class UpstashRedisCache:
     def enabled(self) -> bool:
         return bool(self._rest_url and self._rest_token)
 
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is not None:
+            return self._client
+        if self._pooled_client is None or self._pooled_client.is_closed:
+            self._pooled_client = httpx.AsyncClient(
+                timeout=self._timeout_s,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=30.0),
+            )
+        return self._pooled_client
+
+    async def aclose(self) -> None:
+        """Close the pooled HTTP client cleanly on shutdown."""
+        if self._pooled_client is not None and not self._pooled_client.is_closed:
+            await self._pooled_client.aclose()
+        self._pooled_client = None
+
     async def _exec(self, *command: Any) -> Any:
         if not self.enabled:
             return None
-        owns = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=3.0)
+        client = self._get_client()
         try:
             resp = await client.post(
                 self._rest_url,
@@ -63,9 +88,23 @@ class UpstashRedisCache:
         except Exception as exc:
             logger.warning("Upstash Redis command %s failed (%s); falling back", command[0], type(exc).__name__)
             return None
-        finally:
-            if owns:
-                await client.aclose()
+
+    async def ping(self) -> str:
+        """Return 'disabled', 'ok', or 'degraded' for readiness probes."""
+        if not self.enabled:
+            return "disabled"
+        res = await self._exec("PING")
+        return "ok" if res == "PONG" else "degraded"
+
+    def _prune_windows(self, now: float, cutoff: float) -> None:
+        if len(self._windows) <= _MAX_FALLBACK_WINDOWS:
+            return
+        stale = [k for k, v in self._windows.items() if not v or v[-1] <= cutoff]
+        for k in stale:
+            self._windows.pop(k, None)
+        while len(self._windows) > _MAX_FALLBACK_WINDOWS:
+            oldest_key = next(iter(self._windows))
+            self._windows.pop(oldest_key, None)
 
     async def get_json(self, key: str) -> Any:
         if self.enabled:
@@ -91,29 +130,54 @@ class UpstashRedisCache:
     async def delete(self, key: str) -> None:
         if self.enabled:
             await self._exec("DEL", key)
+            self._windows.pop(key, None)
             return
         self._fallback.set(key, None, ttl_s=0)
+        self._windows.pop(key, None)
 
-    async def incr_sliding_window(self, key: str, *, limit: int, window_s: int = 60) -> bool:
-        """Return True if under limit, False if rate-limited."""
+    async def get_counter(self, key: str, *, window_s: int = 300) -> int:
+        """Read current sliding-window count without incrementing it."""
         if self.enabled:
-            count = await self._exec("INCR", key)
+            raw = await self._exec("GET", key)
+            if raw is None:
+                return 0
             try:
-                num = int(count or 0)
+                return max(0, int(raw))
             except (TypeError, ValueError):
-                return True
-            if num == 1:
-                await self._exec("EXPIRE", key, max(1, int(window_s)))
-            return num <= limit
-
+                return 0
         now = time.monotonic()
         cutoff = now - float(window_s)
+        bucket = self._windows.get(key)
+        if not bucket:
+            return 0
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if not bucket:
+            self._windows.pop(key, None)
+            return 0
+        return len(bucket)
+
+    async def incr_sliding_window(self, key: str, *, limit: int, window_s: int = 60) -> bool:
+        """Atomically increment window counter and return True if under limit."""
+        ttl = max(1, int(window_s))
+        if self.enabled:
+            count = await self._exec("EVAL", _INCR_WINDOW_LUA, 1, key, ttl)
+            if count is not None:
+                try:
+                    return int(count) <= limit
+                except (TypeError, ValueError):
+                    pass
+            # Fall back to bounded local window if Redis transiently failed.
+
+        now = time.monotonic()
+        cutoff = now - float(ttl)
         bucket = self._windows.setdefault(key, deque())
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
         if len(bucket) >= limit:
             return False
         bucket.append(now)
+        self._prune_windows(now, cutoff)
         return True
 
     async def acquire_lock(self, key: str, *, ttl_s: int = 30) -> bool:

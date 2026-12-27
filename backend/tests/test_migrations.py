@@ -89,6 +89,8 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
         "0010_billing_credits_devices_privacy.sql",
+        "0011_rls_app_role_policies.sql",
+        "0012_api_key_expiry_and_dead_letters.sql",
     ]
 
     assert (
@@ -220,10 +222,12 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
         "0010_billing_credits_devices_privacy.sql",
+        "0011_rls_app_role_policies.sql",
+        "0012_api_key_expiry_and_dead_letters.sql",
     ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 10
-    assert conn.commits == 10
+    assert conn.tx_count == 12
+    assert conn.commits == 12
     assert conn.rollbacks == 0
     assert conn.applied_versions == {
         "0001_init.sql",
@@ -236,14 +240,16 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
         "0010_billing_credits_devices_privacy.sql",
+        "0011_rls_app_role_policies.sql",
+        "0012_api_key_expiry_and_dead_letters.sql",
     }
-    assert len(conn.applied_sql) == 10
+    assert len(conn.applied_sql) == 12
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 10
-    assert conn.commits == 10
-    assert len(conn.applied_sql) == 10
+    assert conn.tx_count == 12
+    assert conn.commits == 12
+    assert len(conn.applied_sql) == 12
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
@@ -257,9 +263,11 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
         "0010_billing_credits_devices_privacy.sql",
+        "0011_rls_app_role_policies.sql",
+        "0012_api_key_expiry_and_dead_letters.sql",
     ]
-    assert partial_conn.tx_count == 9
-    assert partial_conn.commits == 9
+    assert partial_conn.tx_count == 11
+    assert partial_conn.commits == 11
     assert partial_conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
@@ -271,6 +279,8 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0008_memory_os_and_identity.sql",
         "0009_turnledger_sessions.sql",
         "0010_billing_credits_devices_privacy.sql",
+        "0011_rls_app_role_policies.sql",
+        "0012_api_key_expiry_and_dead_letters.sql",
     }
 
 
@@ -379,3 +389,30 @@ def test_sql_lint_migrations():
         sql_0003,
         flags=re.IGNORECASE,
     )
+
+
+def test_schema_sql_matches_all_migrations():
+    schema_sql = (BACKEND_DIR / "db" / "schema.sql").read_text(encoding="utf-8")
+    schema_tables = {
+        m.group(1).strip('"').lower()
+        for m in re.finditer(
+            r"CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_.\"]+)",
+            schema_sql,
+            flags=re.IGNORECASE,
+        )
+    }
+    expected_tables: set[str] = set()
+    for mig in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        mig_sql = mig.read_text(encoding="utf-8")
+        assert f"Source migration: {mig.name}" in schema_sql, (
+            f"backend/db/schema.sql missing migration {mig.name}"
+        )
+        for m in re.finditer(
+            r"CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_.\"]+)",
+            mig_sql,
+            flags=re.IGNORECASE,
+        ):
+            expected_tables.add(m.group(1).strip('"').lower())
+
+    missing = sorted(expected_tables - schema_tables)
+    assert not missing, f"backend/db/schema.sql missing tables: {missing}"

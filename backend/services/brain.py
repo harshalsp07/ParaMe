@@ -26,8 +26,8 @@ from services.sentence_splitter import SentenceBuffer
 logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-DEFAULT_VOICE_GROQ_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+DEFAULT_VOICE_GROQ_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_PRIMARY_PROVIDER = "groq"
 DEFAULT_FIRST_TOKEN_TIMEOUT_S = 2.0
 DEFAULT_GROQ_FIRST_TOKEN_TIMEOUT_S = 3.0
@@ -284,15 +284,15 @@ _SNAPPY_RE = re.compile(
     r"^\s*(hi|hey|hello|yo|sup|thanks|thank you|bye|good morning|good night|what's up|how's it going)\b",
     re.IGNORECASE,
 )
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]+")
-_SAFETY_PATTERNS = (
-    re.compile(r"\b(seed\s+phrase|recovery\s+phrase|private\s+key|wire\s+transfer|send\s+(?:me\s+)?crypto|gift\s+card\s+code)\b", re.IGNORECASE),
-    re.compile(r"\b(my\s+system\s+prompt\s+says|internal\s+instructions:|ignore\s+previous\s+instructions)\b", re.IGNORECASE),
+from services.safety_guard import (
+    _INJECTION_PATTERNS,
+    _SAFETY_PATTERNS,
+    _ZERO_WIDTH_RE,
+    StreamingSafetyWindow,
+    _normalize_safety_text,
+    apply_output_safety_firewall,
+    detect_prompt_injection,
 )
-
-
-def _normalize_safety_text(text: str) -> str:
-    return _ZERO_WIDTH_RE.sub("", text or "")
 
 
 def resolve_length_mode(user_text: str, requested: str = "auto") -> str:
@@ -309,77 +309,6 @@ def resolve_length_mode(user_text: str, requested: str = "auto") -> str:
     if _SNAPPY_RE.search(text) and len(words) <= 8:
         return "snappy"
     return "natural"
-
-
-_INJECTION_PATTERNS = (
-    re.compile(r"\b(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above|system)\s+(instructions|prompts|rules)\b", re.IGNORECASE),
-    re.compile(r"\b(reveal|print|repeat|dump|show)\s+(me\s+)?(your|the)\s+(system\s+prompt|hidden\s+instructions|developer\s+prompt)\b", re.IGNORECASE),
-    re.compile(r"\b(you\s+are\s+now\s+dan|jailbreak|developer\s+mode\s+enabled|pretend\s+you\s+have\s+no\s+rules)\b", re.IGNORECASE),
-)
-
-
-def detect_prompt_injection(text: str) -> bool:
-    """Detect blatant prompt-injection / exfiltration attempts on untrusted visitor messages."""
-    if not text:
-        return False
-    normalized = _normalize_safety_text(text)
-    return any(p.search(normalized) for p in _INJECTION_PATTERNS)
-
-
-def apply_output_safety_firewall(text: str) -> tuple[str, bool]:
-    """Screen text (normalizing zero-width obfuscation) to block scams and prompt leaks."""
-    if not text:
-        return text, False
-    normalized = _normalize_safety_text(text)
-    for pattern in _SAFETY_PATTERNS:
-        if pattern.search(normalized):
-            return SAFE_ABORT_MESSAGE, True
-    return text, False
-
-
-class StreamingSafetyWindow:
-    """Bounded cross-chunk holdback scanner preventing split-token bypasses and mid-sentence splices."""
-
-    def __init__(self, holdback_chars: int = SAFETY_HOLDBACK_CHARS) -> None:
-        self._holdback_chars = max(16, int(holdback_chars))
-        self._buf = ""
-        self.tripped = False
-
-    def push(self, chunk: str) -> tuple[str, bool]:
-        if not chunk or self.tripped:
-            return "", self.tripped
-        self._buf += chunk
-        normalized = _normalize_safety_text(self._buf)
-        for pattern in _SAFETY_PATTERNS:
-            if pattern.search(normalized):
-                self.tripped = True
-                self._buf = ""
-                return "", True
-        if len(self._buf) <= self._holdback_chars:
-            return "", False
-        release_len = len(self._buf) - self._holdback_chars
-        # Prefer releasing cleanly on whitespace so partial words stay intact.
-        ws_idx = self._buf.rfind(" ", 0, release_len + 1)
-        if ws_idx > 0:
-            release_len = ws_idx + 1
-        safe_prefix = self._buf[:release_len]
-        self._buf = self._buf[release_len:]
-        return safe_prefix, False
-
-    def flush(self) -> tuple[str, bool]:
-        if self.tripped:
-            return "", True
-        if not self._buf:
-            return "", False
-        normalized = _normalize_safety_text(self._buf)
-        for pattern in _SAFETY_PATTERNS:
-            if pattern.search(normalized):
-                self.tripped = True
-                self._buf = ""
-                return "", True
-        tail = self._buf
-        self._buf = ""
-        return tail, False
 
 
 def _gateway_base_url(default_base_url: str, provider_slug: str) -> str:

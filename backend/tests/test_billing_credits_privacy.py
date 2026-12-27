@@ -233,16 +233,20 @@ class _LedgerFakeDB:
                 "key_hash": p["khash"],
                 "scopes": json.loads(p["scopes"]),
                 "last_used_at": None,
+                "expires_at": p.get("expires_at"),
                 "revoked_at": None,
                 "created_at": datetime.now(timezone.utc),
             }
             self.api_keys[p["id"]] = rec
             return SimpleNamespace(fetchone=lambda: None)
         if "FROM api_keys" in sql:
+            now_dt = datetime.now(timezone.utc)
             rows = [
                 SimpleNamespace(**r)
                 for r in self.api_keys.values()
-                if r["owner_user_id"] == p["owner"] and r["revoked_at"] is None
+                if r["owner_user_id"] == p["owner"]
+                and r["revoked_at"] is None
+                and (r.get("expires_at") is None or r["expires_at"] > now_dt)
             ]
             return SimpleNamespace(fetchall=lambda: rows)
         if "UPDATE api_keys" in sql:
@@ -533,8 +537,8 @@ async def test_privacy_receipts_api_keys_rooms_export_and_device_listing(wave2_c
                 "handle": "harshal",
                 "name": "Warm Loft",
                 "format": "sog",
-                "asset_url": "https://cdn.test/rooms/loft.sog",
-                "storage_key": "rooms/loft.sog",
+                "asset_url": "https://cdn.test/scenes/harshal/loft.sog",
+                "storage_key": "scenes/harshal/loft.sog",
                 "size_bytes": 1200000,
                 "set_active": True,
             },

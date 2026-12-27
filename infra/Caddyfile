@@ -31,7 +31,8 @@ api.harshalsp.com {
         reverse_proxy backend:8000
     }
 
-    handle /health {
+    @probes path /health /ready
+    handle @probes {
         reverse_proxy backend:8000
     }
 
@@ -67,7 +68,8 @@ api.harshalsp.com {
         reverse_proxy backend:8000
     }
 
-    handle /health {
+    @probes path /health /ready
+    handle @probes {
         reverse_proxy backend:8000
     }
 

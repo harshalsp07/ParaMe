@@ -564,29 +564,40 @@ describe('VoiceBus', () => {
   });
 
   it('attachRemoteTrack routes audio cleanly via native <audio> sink while tapping HeadAudio and AnalyserNode', async () => {
-    const states: PlaybackState[] = [];
-    harness.bus.onPlaybackState((s) => states.push(s));
-    await harness.bus.unlock();
+    const playSpy = jest
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue(undefined);
+    const pauseSpy = jest
+      .spyOn(HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(() => undefined);
+    try {
+      const states: PlaybackState[] = [];
+      harness.bus.onPlaybackState((s) => states.push(s));
+      await harness.bus.unlock();
 
-    const fakeTrack = { id: 'remote-1', kind: 'audio' } as MediaStreamTrack;
-    harness.bus.attachRemoteTrack(fakeTrack);
+      const fakeTrack = { id: 'remote-1', kind: 'audio' } as MediaStreamTrack;
+      harness.bus.attachRemoteTrack(fakeTrack);
 
-    expect(harness.ctx.createdMediaSources).toHaveLength(1);
-    const mediaSrc = harness.ctx.createdMediaSources[0];
-    expect(mediaSrc.connections).toContain(harness.getHeadAudio());
-    expect(mediaSrc.connections).toContain(harness.ctx.createdAnalysers[0]);
-    expect(mediaSrc.connections).not.toContain(harness.ctx.createdDelays[0]);
-    const sinkEl = document.querySelector('audio[data-parame-remote-audio="1"]') as HTMLAudioElement | null;
-    expect(sinkEl).not.toBeNull();
-    expect(sinkEl?.muted).toBe(false);
-    expect(harness.getHeadAudio()?.start).toHaveBeenCalled();
-    expect(states).toEqual(['speaking']);
+      expect(harness.ctx.createdMediaSources).toHaveLength(1);
+      const mediaSrc = harness.ctx.createdMediaSources[0];
+      expect(mediaSrc.connections).toContain(harness.getHeadAudio());
+      expect(mediaSrc.connections).toContain(harness.ctx.createdAnalysers[0]);
+      expect(mediaSrc.connections).not.toContain(harness.ctx.createdDelays[0]);
+      const sinkEl = document.querySelector('audio[data-parame-remote-audio="1"]') as HTMLAudioElement | null;
+      expect(sinkEl).not.toBeNull();
+      expect(sinkEl?.muted).toBe(false);
+      expect(harness.getHeadAudio()?.start).toHaveBeenCalled();
+      expect(states).toEqual(['speaking']);
 
-    harness.bus.detachRemoteTrack();
-    expect(mediaSrc.disconnected).toBe(true);
-    expect(harness.getHeadAudio()?.stop).toHaveBeenCalled();
-    expect(document.querySelector('audio[data-parame-remote-audio="1"]')).toBeNull();
-    expect(states).toEqual(['speaking', 'idle']);
+      harness.bus.detachRemoteTrack();
+      expect(mediaSrc.disconnected).toBe(true);
+      expect(harness.getHeadAudio()?.stop).toHaveBeenCalled();
+      expect(document.querySelector('audio[data-parame-remote-audio="1"]')).toBeNull();
+      expect(states).toEqual(['speaking', 'idle']);
+    } finally {
+      playSpy.mockRestore();
+      pauseSpy.mockRestore();
+    }
   });
 
   it('keeps native <audio> unmuted before and after unlock for glitch-free WebRTC NetEQ playback', async () => {
@@ -809,53 +820,64 @@ describe('VoiceBus', () => {
   });
 
   it('refcounts shared HeadAudio across remote track and sentence and preserves singing state', async () => {
-    const states: PlaybackState[] = [];
-    harness.bus.onPlaybackState((s) => states.push(s));
-    await harness.bus.unlock();
+    const playSpy = jest
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue(undefined);
+    const pauseSpy = jest
+      .spyOn(HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(() => undefined);
+    try {
+      const states: PlaybackState[] = [];
+      harness.bus.onPlaybackState((s) => states.push(s));
+      await harness.bus.unlock();
 
-    const fakeTrack = { id: 'remote-shared', kind: 'audio' } as MediaStreamTrack;
-    harness.bus.attachRemoteTrack(fakeTrack);
-    expect(harness.getHeadAudio()?.start).toHaveBeenCalledTimes(1);
-    expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(0);
+      const fakeTrack = { id: 'remote-shared', kind: 'audio' } as MediaStreamTrack;
+      harness.bus.attachRemoteTrack(fakeTrack);
+      expect(harness.getHeadAudio()?.start).toHaveBeenCalledTimes(1);
+      expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(0);
 
-    const sentencePromise = harness.bus.playSentence(
-      makeAudioBufferWithDuration(0.5),
-      'audio/ogg; codecs=opus'
-    );
-    await flushMicrotasks(12);
-    const sentenceSrc = harness.ctx.createdSources[0];
-    expect(harness.getHeadAudio()?.start).toHaveBeenCalledTimes(1);
+      const sentencePromise = harness.bus.playSentence(
+        makeAudioBufferWithDuration(0.5),
+        'audio/ogg; codecs=opus'
+      );
+      await flushMicrotasks(12);
+      const sentenceSrc = harness.ctx.createdSources[0];
+      expect(harness.getHeadAudio()?.start).toHaveBeenCalledTimes(1);
 
-    // Sentence finishing must not stop HeadAudio while remote track is active.
-    sentenceSrc.triggerEnded();
-    await sentencePromise;
-    expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(0);
-    expect(states).toEqual(['speaking']);
+      // Sentence finishing must not stop HeadAudio while remote track is active.
+      sentenceSrc.triggerEnded();
+      await sentencePromise;
+      expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(0);
+      expect(states).toEqual(['speaking']);
 
-    // Once remote track detaches, HeadAudio stops.
-    harness.bus.detachRemoteTrack();
-    expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(1);
-    expect(states).toEqual(['speaking', 'idle']);
+      // Once remote track detaches, HeadAudio stops.
+      harness.bus.detachRemoteTrack();
+      expect(harness.getHeadAudio()?.stop).toHaveBeenCalledTimes(1);
+      expect(states).toEqual(['speaking', 'idle']);
 
-    // A concurrent sentence must not downgrade active singing state to speaking.
-    const song = await harness.bus.playSong(
-      'https://cdn.example/mix.mp3',
-      'https://cdn.example/vocals.mp3',
-      'https://cdn.example/expressions.json'
-    );
-    expect(states[states.length - 1]).toBe('singing');
-    const bgSentence = harness.bus.playSentence(
-      makeAudioBufferWithDuration(0.3),
-      'audio/ogg; codecs=opus',
-      [{ t_ms: 0, dur_ms: 300, viseme: 'aa' }]
-    );
-    await flushMicrotasks(12);
-    expect(states[states.length - 1]).toBe('singing');
-    harness.ctx.createdSources[harness.ctx.createdSources.length - 1].triggerEnded();
-    await bgSentence;
-    expect(states[states.length - 1]).toBe('singing');
-    song.dispose();
-    expect(states[states.length - 1]).toBe('idle');
+      // A concurrent sentence must not downgrade active singing state to speaking.
+      const song = await harness.bus.playSong(
+        'https://cdn.example/mix.mp3',
+        'https://cdn.example/vocals.mp3',
+        'https://cdn.example/expressions.json'
+      );
+      expect(states[states.length - 1]).toBe('singing');
+      const bgSentence = harness.bus.playSentence(
+        makeAudioBufferWithDuration(0.3),
+        'audio/ogg; codecs=opus',
+        [{ t_ms: 0, dur_ms: 300, viseme: 'aa' }]
+      );
+      await flushMicrotasks(12);
+      expect(states[states.length - 1]).toBe('singing');
+      harness.ctx.createdSources[harness.ctx.createdSources.length - 1].triggerEnded();
+      await bgSentence;
+      expect(states[states.length - 1]).toBe('singing');
+      song.dispose();
+      expect(states[states.length - 1]).toBe('idle');
+    } finally {
+      playSpy.mockRestore();
+      pauseSpy.mockRestore();
+    }
   });
 
   it('resets stale HeadAudio visemeAlphas, visemeActive, and ring buffers across utterances and ignores inactive callbacks', async () => {

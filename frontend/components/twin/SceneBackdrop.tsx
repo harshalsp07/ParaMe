@@ -1,6 +1,7 @@
 'use client';
 
 import * as React from 'react';
+import type { RoomBackdropMetadata } from '@/lib/api';
 import {
   BACKGROUND_CROSSFADE_MS,
   BackgroundFpsWatchdog,
@@ -8,12 +9,14 @@ import {
   detectBackgroundCapability,
   type BackgroundTier,
 } from '@/lib/twin/background-engine';
+import type { CustomRoomHandle } from '@/lib/twin/room-splat-loader';
 import { computeEdgeRimLighting, type RimLightingUniforms } from '@/lib/twin/relight-sampler';
 import { computeSolarLightingState, getSceneById, type SceneId } from '@/lib/twin/scenes';
 import { cn } from '@/lib/utils';
 
 export interface SceneBackdropProps {
   sceneId: SceneId | string;
+  customRoom?: RoomBackdropMetadata | null;
   pointerOffset?: { x: number; y: number };
   onRimLightingChange?: (rim: RimLightingUniforms) => void;
   className?: string;
@@ -69,27 +72,34 @@ function createParticles(kind: string, w: number, h: number): Particle[] {
 
 export function SceneBackdrop({
   sceneId,
+  customRoom = null,
   pointerOffset = { x: 0, y: 0 },
   onRimLightingChange,
   className,
 }: SceneBackdropProps) {
   const scene = getSceneById(sceneId);
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const customHostRef = React.useRef<HTMLDivElement | null>(null);
+  const customHandleRef = React.useRef<CustomRoomHandle | null>(null);
   const [tier, setTier] = React.useState<BackgroundTier>('B');
   const [reducedMotion, setReducedMotion] = React.useState(false);
   const [solar, setSolar] = React.useState(() => computeSolarLightingState());
   const [imgFailed, setImgFailed] = React.useState(false);
+  const [customStatus, setCustomStatus] = React.useState<
+    'idle' | 'loading' | 'ready' | 'fallback_img' | 'error'
+  >('idle');
+  const [customFallbackImg, setCustomFallbackImg] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     setImgFailed(false);
   }, [scene.id]);
 
-  // Detect capabilities cleanly on client (no SSR mismatch, Tier A only when real .spz exists).
+  // Detect capabilities cleanly on client (Tier A when custom room splat exists on capable GPU).
   React.useEffect(() => {
     const cap = detectBackgroundCapability();
     const initial = chooseInitialBackgroundTier(cap);
-    // Keep Tier B when no room .spz file is hosted to eliminate 404 requests.
-    setTier(initial === 'A' && !scene.splatUrl ? 'B' : initial);
+    const hasRoomAsset = Boolean(customRoom?.splat_url || scene.splatUrl);
+    setTier(initial === 'A' && !hasRoomAsset ? 'B' : initial);
 
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
       const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -99,7 +109,69 @@ export function SceneBackdrop({
       return () => mql.removeEventListener?.('change', onChange);
     }
     return undefined;
-  }, [scene.splatUrl]);
+  }, [customRoom?.splat_url, scene.splatUrl]);
+
+  // Mount real lazy Three.js WebGL Gaussian renderer for creator-uploaded .spz/.sog rooms.
+  React.useEffect(() => {
+    const splatUrl = customRoom?.splat_url ?? null;
+    const format = customRoom?.format ?? null;
+    if (!splatUrl || !format || tier === 'C') {
+      setCustomStatus('idle');
+      setCustomFallbackImg(null);
+      return undefined;
+    }
+    const host = customHostRef.current;
+    if (!host) {
+      return undefined;
+    }
+    const ac = new AbortController();
+    let mounted = true;
+    setCustomStatus('loading');
+    setCustomFallbackImg(null);
+
+    void import('@/lib/twin/room-splat-loader').then(({ mountCustomRoomBackdrop }) =>
+      mountCustomRoomBackdrop(host, {
+        format,
+        url: splatUrl,
+        signal: ac.signal,
+        onReady: () => {
+          if (mounted) setCustomStatus('ready');
+        },
+        onFallbackImage: (imgUrl) => {
+          if (mounted) {
+            setCustomFallbackImg(imgUrl);
+            setCustomStatus('fallback_img');
+          }
+        },
+        onError: () => {
+          if (mounted) setCustomStatus('error');
+        },
+      }).then((handle) => {
+        if (!mounted || ac.signal.aborted) {
+          handle?.dispose();
+          return;
+        }
+        customHandleRef.current = handle;
+        handle?.setReducedMotion(reducedMotion);
+      })
+    );
+
+    return () => {
+      mounted = false;
+      ac.abort();
+      customHandleRef.current?.dispose();
+      customHandleRef.current = null;
+    };
+  }, [customRoom?.splat_url, customRoom?.format, tier, reducedMotion]);
+
+  // Update pointer parallax and reduced-motion state on active WebGL room without remounting.
+  React.useEffect(() => {
+    customHandleRef.current?.setPointerOffset(pointerOffset.x, pointerOffset.y);
+  }, [pointerOffset.x, pointerOffset.y]);
+
+  React.useEffect(() => {
+    customHandleRef.current?.setReducedMotion(reducedMotion);
+  }, [reducedMotion]);
 
   // Update commercial-safe client-side solar lighting every 60 s for Local Daylight scene.
   React.useEffect(() => {
@@ -120,14 +192,11 @@ export function SceneBackdrop({
     const r = parseInt(baseHex.slice(1, 3), 16) || 242;
     const g = parseInt(baseHex.slice(3, 5), 16) || 239;
     const b = parseInt(baseHex.slice(5, 7), 16) || 230;
-    const sample = new Uint8ClampedArray(16 * 8 * 4);
-    for (let i = 0; i < 16 * 8; i += 1) {
-      sample[i * 4] = r;
-      sample[i * 4 + 1] = g;
-      sample[i * 4 + 2] = b;
-      sample[i * 4 + 3] = 255;
-    }
-    onRimLightingChange(computeEdgeRimLighting(sample, 16, 8));
+    const sample = new Uint8ClampedArray([
+      r, g, b, 255, r, g, b, 255,
+      r, g, b, 255, r, g, b, 255,
+    ]);
+    onRimLightingChange(computeEdgeRimLighting(sample, 2, 2));
   }, [onRimLightingChange, scene.atmosphereShader, scene.keyColorHex, solar.keyColorHex]);
 
   // Lightweight 30 fps GPU-friendly atmospheric overlay (pauses when hidden or reduced-motion).
@@ -227,19 +296,24 @@ export function SceneBackdrop({
   const keyColor = scene.atmosphereShader === 'solar_mirror' ? solar.keyColorHex : scene.keyColorHex;
   const ambientDim = scene.atmosphereShader === 'solar_mirror' ? Math.max(0.28, 0.72 - solar.ambientIntensity * 0.4) : 0.42;
 
+  const resolvedImageUrl = customFallbackImg ?? scene.backdropImageUrl;
+  const customRoomActive = Boolean(customRoom?.splat_url);
+
   return (
     <div
       data-testid="scene-backdrop"
       data-scene-id={scene.id}
       data-background-tier={tier}
+      data-custom-room={customRoomActive ? 'true' : 'false'}
+      data-custom-room-status={customStatus}
       aria-hidden="true"
       className={cn('pointer-events-none absolute inset-0 overflow-hidden bg-void', className)}
     >
-      {!imgFailed && scene.backdropImageUrl ? (
+      {!imgFailed && resolvedImageUrl ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img
-          key={scene.id}
-          src={scene.backdropImageUrl}
+          key={resolvedImageUrl}
+          src={resolvedImageUrl}
           alt=""
           loading="lazy"
           fetchPriority="low"
@@ -251,12 +325,20 @@ export function SceneBackdrop({
             transition: reducedMotion
               ? 'none'
               : `opacity ${BACKGROUND_CROSSFADE_MS}ms cubic-bezier(0.2, 0, 0, 1), transform 180ms cubic-bezier(0.2, 0, 0, 1)`,
-            opacity: tier === 'C' ? 0.45 : 0.62,
+            opacity: customStatus === 'ready' ? 0.18 : tier === 'C' ? 0.45 : 0.62,
           }}
         />
       ) : (
         <div className="absolute inset-0 caliper-dot-grid opacity-70" />
       )}
+
+      {/* Real WebGL Gaussian room host for creator-uploaded .spz / .sog rooms */}
+      <div
+        ref={customHostRef}
+        data-testid="custom-room-webgl-host"
+        className="absolute inset-0 h-full w-full transition-opacity duration-500"
+        style={{ opacity: customStatus === 'ready' ? 0.88 : 0 }}
+      />
 
       {/* Calibrated warm key/rim glow matching scene mood (zero cool/blue/violet hues) */}
       <div

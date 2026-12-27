@@ -21,6 +21,7 @@ from routers.songs import (
     issue_visitor_cookie,
     verify_visitor_cookie,
 )
+from services.env import extract_client_ip
 from services.redis_cache import shared_redis
 from services.turnstile import verify_turnstile_token
 
@@ -86,9 +87,9 @@ async def generate_livekit_token(
     """Generate an ephemeral WebRTC token with explicit RoomConfiguration agent dispatch."""
     api_key, api_secret, livekit_url, mode, agent_name = _resolve_livekit_config()
     handle = req.handle.strip().lower()
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = extract_client_ip(request)
 
-    if not await verify_turnstile_token(req.turnstile_token, remote_ip=client_ip):
+    if not await verify_turnstile_token(req.turnstile_token, remote_ip=client_ip, expected_action="livekit_token"):
         raise HTTPException(status_code=403, detail="Bot verification failed")
 
     max_concurrent = int(os.environ.get("MAX_CONCURRENT_VOICE_CALLS", "5") or "5")

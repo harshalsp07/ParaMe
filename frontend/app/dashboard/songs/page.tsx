@@ -49,6 +49,7 @@ export default function SongsDashboardPage() {
   const [composeStage, setComposeStage] = useState<string | null>(null);
   const [composeProgress, setComposeProgress] = useState(0);
   const [composeError, setComposeError] = useState<string | null>(null);
+  const [creditBalance, setCreditBalance] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
 
@@ -122,11 +123,36 @@ export default function SongsDashboardPage() {
       if (resolvedHandle) {
         await loadSongs(resolvedHandle);
       }
+      const billRes = await api.billing.summary(token, 1);
+      if (!cancelled && typeof billRes.data?.credit_balance === 'number') {
+        setCreditBalance(billRes.data.credit_balance);
+      }
       if (!cancelled) setLoading(false);
     }
+    const refreshCredits = async () => {
+      const token = await getToken();
+      if (!token || cancelled) return;
+      const billRes = await api.billing.summary(token, 1);
+      if (!cancelled && typeof billRes.data?.credit_balance === 'number') {
+        setCreditBalance(billRes.data.credit_balance);
+      }
+    };
+    const onFocus = () => void refreshCredits();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void refreshCredits();
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'parame:credits-updated') void refreshCredits();
+    };
     void load();
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('storage', onStorage);
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('storage', onStorage);
     };
   }, [userId, isLoaded, getToken, loadSongs]);
 
@@ -167,6 +193,18 @@ export default function SongsDashboardPage() {
     const { song, job_id: jobId } = res.data;
     setTopic('');
     setSongs((prev) => (prev.some((s) => s.id === song.id) ? prev : [song, ...prev]));
+    try {
+      window.localStorage.setItem('parame:credits-updated', String(Date.now()));
+    } catch {
+      // Ignore storage errors.
+    }
+    void getToken().then(async (tok) => {
+      if (!tok || !mountedRef.current) return;
+      const b = await api.billing.summary(tok, 1);
+      if (mountedRef.current && typeof b.data?.credit_balance === 'number') {
+        setCreditBalance(b.data.credit_balance);
+      }
+    });
 
     if (song.status === 'ready' && song.mix_url) {
       setComposing(false);
@@ -235,7 +273,22 @@ export default function SongsDashboardPage() {
                 Song Studio &amp; Generated Tracks
               </h1>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {creditBalance !== null && (
+                <Link
+                  href="/dashboard/billing"
+                  aria-label={`${creditBalance} GPU credits available; manage billing`}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-badge border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors hover:border-signal',
+                    creditBalance < 35
+                      ? 'border-state-warn bg-[color-mix(in_srgb,var(--state-warn)_12%,transparent)] text-state-warn'
+                      : 'border-hairline bg-well text-ink-secondary'
+                  )}
+                >
+                  <span>{creditBalance.toLocaleString()} CR</span>
+                  {creditBalance < 35 ? <span className="text-[10px] uppercase">· Need 35</span> : null}
+                </Link>
+              )}
               {handle && (
                 <button
                   type="button"
@@ -347,7 +400,7 @@ export default function SongsDashboardPage() {
                       className="caliper-btn-signal h-10 w-full"
                     >
                       {composing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                      <span>{composing ? 'Composing' : 'Compose'}</span>
+                      <span>{composing ? 'Composing' : 'Compose · 35 cr'}</span>
                     </button>
                   </div>
                 </form>
@@ -388,9 +441,17 @@ export default function SongsDashboardPage() {
                 {composeError && (
                   <div
                     role="alert"
-                    className="rounded-control border border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-xs text-state-error"
+                    className="rounded-control border border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-xs text-state-error space-y-1.5"
                   >
-                    {composeError}
+                    <p>{composeError}</p>
+                    {/credit|402|insufficient/i.test(composeError) && (
+                      <Link
+                        href="/dashboard/billing"
+                        className="inline-block font-mono text-[10px] uppercase tracking-[0.06em] underline hover:text-ink-primary"
+                      >
+                        Top up GPU credits →
+                      </Link>
+                    )}
                   </div>
                 )}
               </CardContent>

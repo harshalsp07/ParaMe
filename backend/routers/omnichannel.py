@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import AsyncSessionLocal
 from services.brain import TokenEvent, TwinBrain, TwinBrainError
+from services.env import is_production
 from services.redis_cache import shared_redis
 from services.takeover import check_and_trigger_vip_takeover
 from services.tts import TTSRouter
@@ -40,15 +41,9 @@ def get_tts_router() -> TTSRouter:
     return _default_tts_router
 
 
-_NON_PROD_ENVS = frozenset({"dev", "development", "local", "test"})
-
-
 def _is_production() -> bool:
     """Fail closed unless explicitly running in a non-production HTTP environment."""
-    if os.environ.get("NEXT_PUBLIC_APP_URL", "").strip().lower().startswith("https://"):
-        return True
-    env = (os.environ.get("ENVIRONMENT", "") or os.environ.get("ENV", "")).strip().lower()
-    return env not in _NON_PROD_ENVS
+    return is_production(fail_closed=True)
 
 
 def format_omnichannel_session_id(channel: str, persona_id: Any, external_id: Any) -> str:

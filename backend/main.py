@@ -1,18 +1,21 @@
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
+import hmac
 import os
 import time
 import uuid
 import structlog
 from prometheus_client import Counter, Gauge, generate_latest, CONTENT_TYPE_LATEST
 from sqlalchemy import text
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from db.session import AsyncSessionLocal
 from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover, ingest, flywheel, consent, killswitch, billing, interview, analytics, device_auth, privacy
-from services.telemetry import telemetry
+from services.env import extract_client_ip, get_env_name, is_production
+from services.redis_cache import shared_redis
+from services.telemetry import current_request_id, telemetry
 
 structlog.configure(
     processors=[
@@ -50,7 +53,7 @@ async def lifespan(_app: FastAPI):
         telemetry.emit_log({
             "event": "backend_startup",
             "service": "parame-backend",
-            "environment": os.environ.get("ENVIRONMENT", "development"),
+            "environment": get_env_name(),
         })
         flush_task = asyncio.create_task(_axiom_flush_loop())
     try:
@@ -66,6 +69,10 @@ async def lifespan(_app: FastAPI):
                 await telemetry.flush_once()
             except Exception:
                 pass
+        try:
+            await shared_redis.aclose()
+        except Exception:
+            pass
 
 
 app = FastAPI(
@@ -81,6 +88,15 @@ REQUEST_IN_PROGRESS = Gauge("http_requests_in_progress", "HTTP requests currentl
 _RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
 _RATE_LIMIT_RPM = max(0, int(os.environ.get("API_RATE_LIMIT_RPM", "180") or "180"))
 _RATE_LIMIT_EXEMPT = frozenset({"/", "/health", "/ready", "/metrics"})
+_DISTRIBUTED_RL_PREFIXES = (
+    "/api/twin/chat",
+    "/api/songs",
+    "/api/voice",
+    "/api/billing",
+    "/api/device/pair",
+    "/api/livekit/token",
+    "/api/privacy",
+)
 
 
 def _allow_ip_request(client_ip: str, now: float) -> bool:
@@ -101,15 +117,44 @@ def _allow_ip_request(client_ip: str, now: float) -> bool:
     return True
 
 
+def _extract_client_ip(request: Request) -> str:
+    """Resolve client IP safely without letting spoofed forwarding headers bypass rate limits."""
+    return extract_client_ip(request)
+
+
+async def _allow_distributed_request(client_ip: str, raw_path: str, method: str) -> bool:
+    """Enforce fast local RPM limit everywhere plus atomic Redis limit on sensitive mutations."""
+    if _RATE_LIMIT_RPM <= 0:
+        return True
+    if not _allow_ip_request(client_ip, time.time()):
+        return False
+    if (
+        shared_redis.enabled
+        and method in ("POST", "PUT", "PATCH", "DELETE")
+        and any(raw_path.startswith(prefix) for prefix in _DISTRIBUTED_RL_PREFIXES)
+    ):
+        allowed = await shared_redis.incr_sliding_window(
+            f"rl:ip:{client_ip}",
+            limit=_RATE_LIMIT_RPM,
+            window_s=60,
+        )
+        if not allowed:
+            return False
+    return True
+
+
 @app.middleware("http")
-async def log_requests(request, call_next):
+async def log_requests(request: Request, call_next):
     method = request.method
     raw_path = request.url.path
     t0 = time.monotonic()
     req_id = (request.headers.get("x-request-id") or "").strip()[:64] or uuid.uuid4().hex
-    client_ip = request.client.host if request.client and request.client.host else "unknown"
+    request.state.request_id = req_id
+    ctx_token = current_request_id.set(req_id)
+    client_ip = _extract_client_ip(request)
 
-    if raw_path not in _RATE_LIMIT_EXEMPT and not _allow_ip_request(client_ip, time.time()):
+    if raw_path not in _RATE_LIMIT_EXEMPT and not await _allow_distributed_request(client_ip, raw_path, method):
+        current_request_id.reset(ctx_token)
         return JSONResponse(
             status_code=429,
             content={"detail": "Rate limit exceeded. Please retry shortly."},
@@ -142,10 +187,39 @@ async def log_requests(request, call_next):
             })
         return response
     finally:
+        current_request_id.reset(ctx_token)
         REQUEST_IN_PROGRESS.labels(method, in_prog_label).dec()
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    req_id = getattr(request.state, "request_id", None) or uuid.uuid4().hex
+    telemetry.emit_log({
+        "event": "unhandled_exception",
+        "service": "parame-backend",
+        "request_id": req_id,
+        "method": request.method,
+        "path": request.url.path,
+        "error_type": type(exc).__name__,
+    })
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error.", "request_id": req_id},
+        headers={"X-Request-ID": req_id},
+    )
+
+
 @app.get("/metrics")
-async def metrics():
+async def metrics(request: Request):
+    expected = os.environ.get("METRICS_AUTH_TOKEN", "").strip()
+    if not expected:
+        if is_production(fail_closed=False):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    auth_header = (request.headers.get("authorization") or "").strip()
+    bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    provided = (request.headers.get("x-metrics-token") or "").strip() or bearer
+    if not provided or not hmac.compare_digest(provided, expected):
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 def parse_cors_origins() -> list[str]:
@@ -231,7 +305,17 @@ async def ready():
     try:
         async with AsyncSessionLocal() as db:
             await db.execute(text("SELECT 1"))
-        return {"status": "ready", "db": "ok"}
+        redis_status = await shared_redis.ping()
+        r2_configured = bool(
+            (os.environ.get("R2_ENDPOINT", "") or os.environ.get("R2_ENDPOINT_URL", "")).strip()
+            and os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+        )
+        return {
+            "status": "ready",
+            "db": "ok",
+            "redis": redis_status,
+            "r2": "configured" if r2_configured else "unconfigured",
+        }
     except Exception:
         return JSONResponse(status_code=503, content={"status": "not_ready", "db": "unreachable"})
 

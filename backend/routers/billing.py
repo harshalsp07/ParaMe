@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +16,7 @@ from db.session import get_db
 from db.tenant import set_tenant_local
 from services.auth import ClerkUser, require_clerk_user
 from services.billing_dodo import create_checkout_session, unwrap_dodo_webhook
+from services.redis_cache import shared_redis
 from services.billing_providers import (
     BillingCycle,
     BillingProviderError,
@@ -373,7 +376,14 @@ async def get_billing_summary(
     api_keys_count = len(
         (
             await db.execute(
-                text("SELECT id FROM api_keys WHERE owner_user_id = :owner AND revoked_at IS NULL"),
+                text(
+                    """
+                    SELECT id FROM api_keys
+                    WHERE owner_user_id = :owner
+                      AND revoked_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    """
+                ),
                 {"owner": user.sub},
             )
         ).fetchall()
@@ -394,9 +404,13 @@ async def get_billing_summary(
     }
 
 
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+
 @router.post("/checkout")
 async def start_checkout(
     req: CheckoutRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: ClerkUser = Depends(require_clerk_user),
 ):
     try:
@@ -404,18 +418,38 @@ async def start_checkout(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    item_for_key = req.pack_id if req.kind == "credit_pack" else (req.plan_id or "creator_pro")
+    cache_key: str | None = None
+    if idempotency_key is not None and idempotency_key.strip():
+        clean_ikey = idempotency_key.strip()
+        if not _IDEMPOTENCY_KEY_RE.fullmatch(clean_ikey):
+            raise HTTPException(
+                status_code=422,
+                detail="Idempotency-Key must be 8-128 chars matching [A-Za-z0-9_-].",
+            )
+        scope_hash = hashlib.sha256(
+            f"{user.sub}|{req.provider}|{req.kind}|{item_for_key}|{req.billing_cycle}|{clean_ikey}".encode("utf-8")
+        ).hexdigest()[:32]
+        cache_key = f"checkout:idem:{scope_hash}"
+        cached = await shared_redis.get_json(cache_key)
+        if isinstance(cached, dict) and cached.get("checkout_url"):
+            return cached
+
     if req.provider == "dodo":
         product_id = (req.product_id or os.environ.get("DODO_PRO_PRODUCT_ID", "")).strip()
         if not product_id:
             raise HTTPException(status_code=503, detail="Billing product is not configured")
         if not os.environ.get("DODO_PAYMENTS_API_KEY", "").strip():
             raise HTTPException(status_code=503, detail="Dodo Payments is not configured")
-        return await create_checkout_session(
+        resp = await create_checkout_session(
             product_id=product_id,
             customer_email=user.email,
             return_url=safe_return,
             metadata={"clerk_user_id": user.sub, "plan_tier": req.plan_id or "pro"},
         )
+        if cache_key and isinstance(resp, dict) and resp.get("checkout_url"):
+            await shared_redis.set_json(cache_key, resp, ttl_s=600)
+        return resp
 
     item_id = req.pack_id if req.kind == "credit_pack" else (req.plan_id or "creator_pro")
     if not item_id:
@@ -436,7 +470,7 @@ async def start_checkout(
     except BillingProviderError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    return {
+    payload = {
         "provider": result.provider,
         "session_id": result.session_id,
         "checkout_url": result.checkout_url,
@@ -447,6 +481,9 @@ async def start_checkout(
         "mode": result.mode,
         "extra": result.extra,
     }
+    if cache_key and payload.get("checkout_url"):
+        await shared_redis.set_json(cache_key, payload, ttl_s=600)
+    return payload
 
 
 @router.post("/cancel")
@@ -577,8 +614,9 @@ async def dodo_webhook(
 
     if inserted is not None:
         owner_user_id, customer_id, plan_tier = _resolve_plan_update(event, event_type)
+        resolved_tid: str | None = None
         if plan_tier is not None and owner_user_id is not None:
-            await db.execute(
+            t_res = await db.execute(
                 text(
                     """
                     INSERT INTO tenants (owner_user_id, plan_tier, dodo_customer_id)
@@ -587,6 +625,7 @@ async def dodo_webhook(
                     SET plan_tier = EXCLUDED.plan_tier,
                         dodo_customer_id = COALESCE(EXCLUDED.dodo_customer_id, tenants.dodo_customer_id),
                         updated_at = NOW()
+                    RETURNING id
                     """
                 ),
                 {
@@ -595,6 +634,8 @@ async def dodo_webhook(
                     "customer_id": customer_id,
                 },
             )
+            t_row = t_res.fetchone()
+            resolved_tid = str(t_row.id) if t_row is not None and getattr(t_row, "id", None) else None
             plan_updated = True
         elif plan_tier is not None and customer_id is not None:
             upd = await db.execute(
@@ -609,7 +650,104 @@ async def dodo_webhook(
                 ),
                 {"plan_tier": plan_tier, "customer_id": customer_id},
             )
-            plan_updated = upd.fetchone() is not None
+            upd_row = upd.fetchone()
+            if upd_row is not None:
+                resolved_tid = str(upd_row.id) if getattr(upd_row, "id", None) else None
+                plan_updated = True
+
+        # Mirror verified Dodo webhook into unified payment_events, subscriptions & credit_ledger.
+        import hashlib
+
+        payload_sha256 = hashlib.sha256(raw_body).hexdigest()
+        data_obj = event.get("data") if isinstance(event.get("data"), dict) else {}
+        raw_amount = data_obj.get("total_amount") or data_obj.get("amount_cents") or 0
+        try:
+            amount_cents = int(raw_amount)
+        except (TypeError, ValueError):
+            amount_cents = 0
+        currency = str(data_obj.get("currency") or "USD").upper()[:8]
+        await db.execute(
+            text(
+                """
+                INSERT INTO payment_events (
+                    provider, event_id, event_type, tenant_id, amount_cents, currency, status, payload_sha256
+                )
+                VALUES (
+                    'dodo', :event_id, :event_type, :tenant_id, :amount_cents, :currency, 'processed', :payload_sha256
+                )
+                ON CONFLICT (provider, event_id) DO NOTHING
+                """
+            ),
+            {
+                "event_id": event_id,
+                "event_type": event_type,
+                "tenant_id": resolved_tid,
+                "amount_cents": amount_cents,
+                "currency": currency,
+                "payload_sha256": payload_sha256,
+            },
+        )
+        if resolved_tid is not None and plan_tier is not None:
+            await set_tenant_local(db, resolved_tid)
+            norm_tier = normalize_plan_tier(plan_tier)
+            if event_type in _ACTIVATE_EVENTS:
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO subscriptions (
+                            tenant_id, owner_user_id, provider, provider_subscription_id,
+                            provider_customer_id, plan_tier, billing_cycle, currency,
+                            amount_cents, status, cancel_at_period_end, current_period_start
+                        )
+                        VALUES (
+                            :tid, :owner, 'dodo', :sub_id,
+                            :cust_id, :plan_tier, 'monthly', :currency,
+                            :amount_cents, 'active', FALSE, NOW()
+                        )
+                        ON CONFLICT (tenant_id) DO UPDATE
+                        SET provider = 'dodo',
+                            provider_subscription_id = COALESCE(EXCLUDED.provider_subscription_id, subscriptions.provider_subscription_id),
+                            provider_customer_id = COALESCE(EXCLUDED.provider_customer_id, subscriptions.provider_customer_id),
+                            plan_tier = EXCLUDED.plan_tier,
+                            currency = EXCLUDED.currency,
+                            amount_cents = EXCLUDED.amount_cents,
+                            status = 'active',
+                            cancel_at_period_end = FALSE,
+                            updated_at = NOW()
+                        """
+                    ),
+                    {
+                        "tid": resolved_tid,
+                        "owner": owner_user_id or "unknown",
+                        "sub_id": str(data_obj.get("subscription_id") or "") or None,
+                        "cust_id": customer_id,
+                        "plan_tier": norm_tier,
+                        "currency": currency,
+                        "amount_cents": amount_cents,
+                    },
+                )
+                credits_to_grant = PLANS[norm_tier].monthly_credits
+                if credits_to_grant > 0:
+                    await grant_credits(
+                        db,
+                        tenant_id=resolved_tid,
+                        credits=credits_to_grant,
+                        idempotency_key=f"billing:dodo:{event_id}",
+                        entry_type="grant",
+                        description=f"{PLANS[norm_tier].name} monthly credit grant (Dodo)",
+                        metadata={"provider": "dodo", "plan_tier": norm_tier},
+                    )
+            elif event_type in _DOWNGRADE_EVENTS:
+                await db.execute(
+                    text(
+                        """
+                        UPDATE subscriptions
+                        SET plan_tier = 'free', status = 'cancelled', updated_at = NOW()
+                        WHERE tenant_id = :tid
+                        """
+                    ),
+                    {"tid": resolved_tid},
+                )
 
     await db.commit()
     return {"received": True, "duplicate": inserted is None, "plan_updated": plan_updated}

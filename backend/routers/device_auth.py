@@ -25,7 +25,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from db.tenant import set_tenant_local
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
+from services.env import extract_client_ip
+from services.redis_cache import shared_redis
 
 router = APIRouter(prefix="/api/device", tags=["Device Pairing"])
 
@@ -199,14 +202,18 @@ async def _verify_api_key_db(
 ) -> ClerkUser | None:
     if not raw_key or not raw_key.startswith("pmk_"):
         return None
+    if not required_scope:
+        # Fail-closed: endpoints that do not declare an explicit scope reject API keys.
+        raise HTTPException(
+            status_code=403,
+            detail="API keys are not permitted on this endpoint.",
+        )
     key_hash = _hash_secret(raw_key)
     res = await db.execute(
         text(
             """
-            SELECT id, owner_user_id, scopes
-            FROM api_keys
-            WHERE key_hash = :khash AND revoked_at IS NULL
-            LIMIT 1
+            SELECT id, tenant_id, owner_user_id, scopes
+            FROM resolve_active_api_key(:khash)
             """
         ),
         {"khash": key_hash},
@@ -218,6 +225,9 @@ async def _verify_api_key_db(
     scopes = list(raw_scopes) if isinstance(raw_scopes, (list, tuple)) else json.loads(raw_scopes or "[]")
     if required_scope and required_scope not in scopes:
         raise HTTPException(status_code=403, detail=f"API key missing required scope '{required_scope}'.")
+    tenant_id = getattr(row, "tenant_id", None)
+    if tenant_id is not None:
+        await set_tenant_local(db, str(tenant_id))
     await db.execute(
         text("UPDATE api_keys SET last_used_at = NOW() WHERE id = :id"),
         {"id": row.id},
@@ -257,7 +267,30 @@ async def require_clerk_or_device(
     db: AsyncSession = Depends(get_db),
     store: DevicePairStore | None = Depends(get_pair_store),
 ) -> ClerkUser:
-    """Authenticate a Clerk/BetterAuth JWT, a paired `pmc_` device token, or a scoped `pmk_` API key."""
+    """Authenticate a Clerk/BetterAuth JWT or paired `pmc_` device token (blocks `pmk_` API keys)."""
+    return await _authenticate_bearer(authorization, db, store, required_scope=None)
+
+
+def require_clerk_or_device_scope(required_scope: str):
+    """Dependency allowing JWT, paired `pmc_` device token, or a `pmk_` API key with `required_scope`."""
+
+    async def _dep(
+        authorization: str | None = Header(default=None),
+        db: AsyncSession = Depends(get_db),
+        store: DevicePairStore | None = Depends(get_pair_store),
+    ) -> ClerkUser:
+        return await _authenticate_bearer(authorization, db, store, required_scope=required_scope)
+
+    return _dep
+
+
+async def _authenticate_bearer(
+    authorization: str | None,
+    db: AsyncSession,
+    store: DevicePairStore | None,
+    *,
+    required_scope: str | None,
+) -> ClerkUser:
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing bearer authorization token.")
     parts = authorization.split(" ", 1)
@@ -275,7 +308,7 @@ async def require_clerk_or_device(
             raise HTTPException(status_code=401, detail="Invalid or revoked device token.")
         return user
     if raw.startswith("pmk_"):
-        user = await _verify_api_key_db(db, raw)
+        user = await _verify_api_key_db(db, raw, required_scope=required_scope)
         if user is None:
             raise HTTPException(status_code=401, detail="Invalid or revoked API key.")
         return user
@@ -319,6 +352,17 @@ async def init_device_pair(
         code = f"{secrets.randbelow(1_000_000):06d}"
         expires_s = PAIR_CODE_TTL_SECONDS
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_s)
+        await db.execute(
+            text(
+                """
+                UPDATE device_pair_tickets
+                SET used_at = NOW()
+                WHERE owner_user_id = :owner_user_id
+                  AND used_at IS NULL
+                """
+            ),
+            {"owner_user_id": user.sub},
+        )
         await db.execute(
             text(
                 """
@@ -367,11 +411,20 @@ async def exchange_device_pair(
     store: DevicePairStore | None = Depends(get_pair_store),
 ):
     """Exchange a valid 6-digit code for a durable, scoped, revocable device bearer token."""
-    client_key = request.client.host if request.client and request.client.host else "unknown"
+    client_key = extract_client_ip(request)
     if store is not None:
         return store.exchange(req.code, req.device_name, client_key=client_key)
 
-    _rate_limiter.check_rate_limit(client_key)
+    rl_key = f"pair_fail:{client_key}"
+    if shared_redis.enabled:
+        fail_count = await shared_redis.get_counter(rl_key, window_s=PAIR_CODE_TTL_SECONDS)
+        if fail_count >= MAX_PAIR_FAILURES_PER_WINDOW:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed pairing attempts. Please wait 5 minutes and try again.",
+            )
+    else:
+        _rate_limiter.check_rate_limit(client_key)
     code_hash = _hash_secret(req.code.strip())
     res = await db.execute(
         text(
@@ -388,9 +441,24 @@ async def exchange_device_pair(
     )
     ticket = res.fetchone()
     if ticket is None:
-        _rate_limiter.record_failure(client_key)
+        if shared_redis.enabled:
+            allowed = await shared_redis.incr_sliding_window(
+                rl_key,
+                limit=MAX_PAIR_FAILURES_PER_WINDOW,
+                window_s=PAIR_CODE_TTL_SECONDS,
+            )
+            if not allowed:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many failed pairing attempts. Please wait 5 minutes and try again.",
+                )
+        else:
+            _rate_limiter.record_failure(client_key)
         raise HTTPException(status_code=401, detail="Invalid or expired pairing code.")
-    _rate_limiter.clear_failures(client_key)
+    if shared_redis.enabled:
+        await shared_redis.delete(rl_key)
+    else:
+        _rate_limiter.clear_failures(client_key)
 
     owner_user_id = str(ticket.owner_user_id)
     handle = str(ticket.persona_handle)
@@ -486,16 +554,17 @@ async def list_paired_devices(
 
 @router.delete("/{device_id}")
 async def revoke_paired_device(
-    device_id: str,
+    device_id: uuid.UUID,
     user: ClerkUser = Depends(require_clerk_or_device),
     db: AsyncSession = Depends(get_db),
     store: DevicePairStore | None = Depends(get_pair_store),
 ):
     """Revoke a previously paired device belonging to the authenticated user."""
+    device_id_str = str(device_id)
     if store is not None:
-        if not store.revoke(device_id, user.sub):
+        if not store.revoke(device_id_str, user.sub):
             raise HTTPException(status_code=404, detail="Paired device not found.")
-        return {"device_id": device_id, "revoked": True}
+        return {"device_id": device_id_str, "revoked": True}
     res = await db.execute(
         text(
             """
@@ -505,9 +574,9 @@ async def revoke_paired_device(
             RETURNING id
             """
         ),
-        {"id": device_id, "owner_user_id": user.sub},
+        {"id": device_id_str, "owner_user_id": user.sub},
     )
     if res.fetchone() is None:
         raise HTTPException(status_code=404, detail="Paired device not found.")
     await db.commit()
-    return {"device_id": device_id, "revoked": True}
+    return {"device_id": device_id_str, "revoked": True}

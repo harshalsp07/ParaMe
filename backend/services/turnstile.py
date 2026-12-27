@@ -1,4 +1,4 @@
-"""Cloudflare Turnstile verification helper (safe no-op when TURNSTILE_SECRET_KEY is unset)."""
+"""Cloudflare Turnstile verification helper (canonical siteverify with hostname/action checks)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,12 @@ import os
 
 import httpx
 
+from services.env import is_production
+
 logger = logging.getLogger(__name__)
 
 TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+MAX_TURNSTILE_TOKEN_LENGTH = 2048
 _warned_unset_prod = False
 
 
@@ -17,23 +20,19 @@ async def verify_turnstile_token(
     token: str | None,
     *,
     remote_ip: str | None = None,
+    expected_action: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> bool:
     """Verify a Turnstile response token; returns True when Turnstile is disabled."""
     global _warned_unset_prod
     secret = os.environ.get("TURNSTILE_SECRET_KEY", "").strip()
     if not secret:
-        is_prod = (
-            os.environ.get("ENVIRONMENT", "").strip().lower() in ("prod", "production")
-            or os.environ.get("ENV", "").strip().lower() in ("prod", "production")
-            or os.environ.get("NEXT_PUBLIC_APP_URL", "").strip().lower().startswith("https://")
-        )
-        if is_prod and not _warned_unset_prod:
+        if is_production(fail_closed=False) and not _warned_unset_prod:
             _warned_unset_prod = True
             logger.warning("TURNSTILE_SECRET_KEY is unset in production; bot protection is bypassed.")
         return True
     clean_token = (token or "").strip()
-    if not clean_token:
+    if not clean_token or len(clean_token) > MAX_TURNSTILE_TOKEN_LENGTH:
         return False
 
     payload = {"secret": secret, "response": clean_token}
@@ -41,13 +40,18 @@ async def verify_turnstile_token(
         payload["remoteip"] = remote_ip
 
     owns = client is None
-    http_client = client or httpx.AsyncClient(timeout=5.0)
+    http_client = client or httpx.AsyncClient(timeout=10.0)
     try:
         resp = await http_client.post(TURNSTILE_VERIFY_URL, data=payload)
         resp.raise_for_status()
         data = resp.json()
         if not (isinstance(data, dict) and data.get("success") is True):
             return False
+        if expected_action:
+            reported_action = str(data.get("action") or "").strip()
+            if reported_action != expected_action:
+                logger.warning("Turnstile action mismatch: expected=%s got=%s", expected_action, reported_action or "<missing>")
+                return False
         allowed_hosts_raw = os.environ.get("TURNSTILE_HOSTNAMES", "").strip()
         if allowed_hosts_raw:
             allowed_hosts = {h.strip().lower() for h in allowed_hosts_raw.split(",") if h.strip()}

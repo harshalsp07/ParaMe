@@ -20,6 +20,16 @@ import {
 } from 'lucide-react';
 import type { MemoryRecord } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import {
+  claimOfflineFlushLock,
+  clearOfflineQueue,
+  enqueueOfflineMessage,
+  readOfflineQueue,
+  releaseOfflineFlushLock,
+  removeOfflineMessage,
+  subscribeOfflineQueue,
+  type QueuedChatMessage,
+} from '@/lib/twin/offline-queue';
 
 export type ChatPhase = 'idle' | 'recalling' | 'thinking' | 'speaking';
 
@@ -283,6 +293,91 @@ export function ChatPanel({
     setShowJumpToLatest(false);
   }, []);
 
+  const draftStorageKey = `parame:chat-draft:${displayName.trim().toLowerCase() || 'twin'}`;
+  const draftHandleKey = displayName.trim().toLowerCase() || 'twin';
+  const draftRestoredRef = React.useRef(false);
+  const tabOwnerIdRef = React.useRef(
+    `tab_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`
+  );
+  const [isOffline, setIsOffline] = React.useState(false);
+  const [queuedMessages, setQueuedMessages] = React.useState<QueuedChatMessage[]>([]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    setQueuedMessages(readOfflineQueue(draftHandleKey));
+    const unsubscribe = subscribeOfflineQueue(draftHandleKey, setQueuedMessages);
+    const syncOnline = () => {
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      setIsOffline(offline);
+      if (!offline && !isStreaming) {
+        const pending = readOfflineQueue(draftHandleKey);
+        if (pending.length > 0 && claimOfflineFlushLock(draftHandleKey, tabOwnerIdRef.current)) {
+          try {
+            const first = pending[0];
+            setQueuedMessages(removeOfflineMessage(draftHandleKey, first.id));
+            onSend(first.text);
+          } finally {
+            releaseOfflineFlushLock(draftHandleKey, tabOwnerIdRef.current);
+          }
+        }
+      }
+    };
+    syncOnline();
+    window.addEventListener('online', syncOnline);
+    window.addEventListener('offline', syncOnline);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('online', syncOnline);
+      window.removeEventListener('offline', syncOnline);
+    };
+  }, [draftHandleKey, isStreaming, onSend]);
+
+  const readDraft = React.useCallback((key: string): string | null => {
+    try {
+      const fromLocal = window.localStorage.getItem(key);
+      if (fromLocal !== null) return fromLocal;
+    } catch {
+      // Fallback to sessionStorage when localStorage is unavailable.
+    }
+    try {
+      return window.sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const writeDraft = React.useCallback((key: string, value: string | null) => {
+    try {
+      if (value) window.localStorage.setItem(key, value);
+      else window.localStorage.removeItem(key);
+    } catch {
+      // Ignore unavailable storage.
+    }
+    try {
+      if (value) window.sessionStorage.setItem(key, value);
+      else window.sessionStorage.removeItem(key);
+    } catch {
+      // Ignore unavailable storage.
+    }
+  }, []);
+
+  // Restore unsent draft after reload or browser restart when parent input starts empty.
+  React.useEffect(() => {
+    if (draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+    if (inputValue) return;
+    const saved = readDraft(draftStorageKey);
+    if (saved && saved.trim()) {
+      onInputChange(saved);
+    }
+  }, [draftStorageKey, inputValue, onInputChange, readDraft]);
+
+  // Keep draft synced so unexpected offline/reload/quit never drops visitor messages.
+  React.useEffect(() => {
+    if (!draftRestoredRef.current) return;
+    writeDraft(draftStorageKey, inputValue || null);
+  }, [draftStorageKey, inputValue, writeDraft]);
+
   const submitCurrent = React.useCallback(() => {
     const clean = inputValue.trim();
     if (!clean || isStreaming) {
@@ -292,10 +387,16 @@ export function ChatPanel({
       recognitionRef.current?.stop();
       setDictating(false);
     }
+    writeDraft(draftStorageKey, null);
     pinnedToBottomRef.current = true;
     onTypingChange?.(false);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setQueuedMessages(enqueueOfflineMessage(draftHandleKey, clean));
+      onInputChange('');
+      return;
+    }
     onSend(clean);
-  }, [inputValue, isStreaming, dictating, onSend, onTypingChange]);
+  }, [draftStorageKey, draftHandleKey, inputValue, isStreaming, dictating, onSend, onInputChange, onTypingChange, writeDraft]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -591,6 +692,49 @@ export function ChatPanel({
           </div>
         )}
 
+        {queuedMessages.length > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center justify-between gap-2 rounded-[8px] border border-[color-mix(in_srgb,var(--state-warn)_45%,transparent)] bg-[color-mix(in_srgb,var(--state-warn)_12%,transparent)] px-3 py-1.5 text-[11px] text-state-warn"
+          >
+            <span className="truncate font-mono">
+              {queuedMessages.length} queued message{queuedMessages.length === 1 ? '' : 's'}
+            </span>
+            <div className="flex shrink-0 items-center gap-2">
+              {!isOffline && !isStreaming && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!claimOfflineFlushLock(draftHandleKey, tabOwnerIdRef.current)) return;
+                    try {
+                      const first = readOfflineQueue(draftHandleKey)[0] ?? queuedMessages[0];
+                      if (!first) return;
+                      setQueuedMessages(removeOfflineMessage(draftHandleKey, first.id));
+                      onSend(first.text);
+                    } finally {
+                      releaseOfflineFlushLock(draftHandleKey, tabOwnerIdRef.current);
+                    }
+                  }}
+                  className="font-mono text-[10px] uppercase tracking-[0.06em] underline hover:text-ink-primary"
+                >
+                  Send now
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  clearOfflineQueue(draftHandleKey);
+                  setQueuedMessages([]);
+                }}
+                className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted hover:text-ink-primary"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
@@ -620,6 +764,16 @@ export function ChatPanel({
           <ArrowDown className="h-3 w-3" aria-hidden="true" />
           <span>Latest</span>
         </button>
+      )}
+
+      {isOffline && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="border-t border-[color-mix(in_srgb,var(--state-warn)_45%,transparent)] bg-[color-mix(in_srgb,var(--state-warn)_10%,transparent)] px-3.5 py-1.5 text-[11px] text-state-warn"
+        >
+          Offline — your draft is saved locally until you reconnect.
+        </div>
       )}
 
       {dictateHint && (

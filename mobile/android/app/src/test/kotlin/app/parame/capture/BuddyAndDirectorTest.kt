@@ -78,8 +78,29 @@ class BuddyAndDirectorTest {
             assertEquals(0f, board.first().tNorm, 0.001f)
             assertEquals(1f, board.last().tNorm, 0.001f)
             assertTrue(board.all { it.distanceMeters > 0.5f && it.fovDeg in 20f..80f })
+            assertTrue(
+                board.all {
+                    val zoom = DirectorRigEngine.computeDirectorZoom(it.distanceMeters, it.fovDeg)
+                    zoom in 0.65f..2.20f
+                },
+            )
         }
         assertEquals(4, DirectorRigEngine.STARTER_BACKDROPS.size)
+        assertEquals(
+            "director_dolly_zoom_monsoon_studio.mp4",
+            DirectorRigEngine.directorOutputFileName(DirectorRig.DOLLY_ZOOM, "Monsoon Studio"),
+        )
+        assertEquals(0, DirectorRigEngine.clampBackdropIndex(-5))
+        assertEquals(3, DirectorRigEngine.clampBackdropIndex(99))
+        val json = DirectorRigEngine.directorStoryboardJson(
+            scanId = "scan\"1",
+            rig = DirectorRig.ORBIT,
+            backdropLabel = "Warm Atelier",
+            keyframes = DirectorRigEngine.generateStoryboard(DirectorRig.ORBIT, frameCount = 3),
+        )
+        assertTrue(json.contains("\"scan_id\": \"scan\\\"1\""))
+        assertTrue(json.contains("\"rig\": \"ORBIT\""))
+        assertTrue(json.contains("\"yaw_deg\": 360.0"))
     }
 
     @Test

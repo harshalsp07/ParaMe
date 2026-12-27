@@ -43,7 +43,7 @@ async def _process_email_bg(
     persona_handle: str | None = None,
 ) -> None:
     resend_key = os.environ.get("RESEND_API_KEY", "").strip()
-    from_addr = os.environ.get("RESEND_FROM_EMAIL", "twin@parame.harshalsp.com").strip()
+    from_addr = os.environ.get("RESEND_FROM_EMAIL", "ParaMe <noreply@noreply.harshalsp.com>").strip()
     if not resend_key:
         return
 
@@ -118,7 +118,7 @@ async def send_email(
     db: AsyncSession = Depends(get_db),
 ):
     resend_key = os.environ.get("RESEND_API_KEY", "").strip()
-    from_addr = os.environ.get("RESEND_FROM_EMAIL", "twin@parame.harshalsp.com").strip()
+    from_addr = os.environ.get("RESEND_FROM_EMAIL", "ParaMe <noreply@noreply.harshalsp.com>").strip()
     if not resend_key:
         raise HTTPException(status_code=501, detail="RESEND_API_KEY not configured")
 
@@ -136,8 +136,8 @@ async def send_email(
 
     if not isinstance(persona_handle, str) or not persona_handle.strip():
         raise HTTPException(status_code=400, detail="persona_handle is required")
-    if not isinstance(to, str) or not to.strip():
-        raise HTTPException(status_code=400, detail="to must be a non-empty string")
+    if not isinstance(to, str) or not to.strip() or "@" not in to.strip():
+        raise HTTPException(status_code=400, detail="to must be a valid email address")
     if not isinstance(body, str) or not body.strip():
         raise HTTPException(status_code=400, detail="body must be a non-empty string")
     if not isinstance(subject, str) or not subject.strip():
@@ -160,5 +160,6 @@ async def send_email(
             },
         )
     if resp.status_code >= 400:
+        logger.warning("Resend send failed with status=%s", resp.status_code)
         raise HTTPException(status_code=502, detail="Failed to send email via Resend")
     return resp.json()

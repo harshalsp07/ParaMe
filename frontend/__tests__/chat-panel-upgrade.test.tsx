@@ -95,4 +95,60 @@ describe('ChatPanel UX upgrades', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Forget my chat history' }));
     expect(onForgetVisitor).toHaveBeenCalledTimes(1);
   });
+
+  it('restores unsent draft from localStorage, clears it on submit, neutralizes unsafe link schemes, and shows offline notice', () => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    window.localStorage.setItem('parame:chat-draft:harshal', 'Recovered offline question');
+    const onInputChange = jest.fn();
+    const onSend = jest.fn();
+    const originalOnLine = navigator.onLine;
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+
+    try {
+      const { rerender } = render(
+        <ChatPanel
+          {...baseProps}
+          onInputChange={onInputChange}
+          onSend={onSend}
+          messages={[
+            {
+              id: 't-xss',
+              sender: 'twin',
+              text: 'Evil [click](javascript:alert(1)) and [safe](https://example.com)',
+            },
+          ]}
+        />
+      );
+
+      expect(onInputChange).toHaveBeenCalledWith('Recovered offline question');
+      expect(screen.getByText(/draft is saved locally/i)).toBeInTheDocument();
+      const anchors = document.querySelectorAll('a');
+      expect(anchors).toHaveLength(1);
+      expect(anchors[0].getAttribute('href')).toBe('https://example.com/');
+
+      rerender(
+        <ChatPanel
+          {...baseProps}
+          inputValue="Recovered offline question"
+          onInputChange={onInputChange}
+          onSend={onSend}
+          messages={[]}
+        />
+      );
+      fireEvent.keyDown(screen.getByPlaceholderText(/ask harshal/i), { key: 'Enter' });
+      // Offline submit queues durably instead of firing immediately and clears draft.
+      expect(onSend).not.toHaveBeenCalled();
+      expect(screen.getByText(/1 queued message/i)).toBeInTheDocument();
+      expect(window.localStorage.getItem('parame:chat-draft:harshal')).toBeNull();
+      expect(window.sessionStorage.getItem('parame:chat-draft:harshal')).toBeNull();
+
+      // Reconnecting automatically flushes the queued message once.
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+      fireEvent(window, new Event('online'));
+      expect(onSend).toHaveBeenCalledWith('Recovered offline question');
+    } finally {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: originalOnLine });
+    }
+  });
 });

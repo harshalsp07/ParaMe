@@ -109,6 +109,8 @@ function persistSavedTakes(handle: string, takes: Record<string, SavedTakeRecord
   }
 }
 
+const VOICE_JOB_TTL_MS = 6 * 60 * 60 * 1000;
+
 function voiceJobStorageKey(handle: string): string {
   return `parame:active-job:voice:${handle.toLowerCase()}`;
 }
@@ -116,7 +118,21 @@ function voiceJobStorageKey(handle: string): string {
 function readStoredVoiceJob(handle: string): string | null {
   if (typeof window === 'undefined' || !handle) return null;
   try {
-    return window.sessionStorage.getItem(voiceJobStorageKey(handle));
+    const raw = window.localStorage.getItem(voiceJobStorageKey(handle));
+    if (!raw) return null;
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as { jobId?: string; savedAt?: number };
+      if (
+        typeof parsed.jobId === 'string' &&
+        typeof parsed.savedAt === 'number' &&
+        Date.now() - parsed.savedAt <= VOICE_JOB_TTL_MS
+      ) {
+        return parsed.jobId;
+      }
+      window.localStorage.removeItem(voiceJobStorageKey(handle));
+      return null;
+    }
+    return raw;
   } catch {
     return null;
   }
@@ -125,8 +141,13 @@ function readStoredVoiceJob(handle: string): string | null {
 function writeStoredVoiceJob(handle: string, jobId: string | null): void {
   if (typeof window === 'undefined' || !handle) return;
   try {
-    if (!jobId) window.sessionStorage.removeItem(voiceJobStorageKey(handle));
-    else window.sessionStorage.setItem(voiceJobStorageKey(handle), jobId);
+    if (!jobId) window.localStorage.removeItem(voiceJobStorageKey(handle));
+    else {
+      window.localStorage.setItem(
+        voiceJobStorageKey(handle),
+        JSON.stringify({ jobId, savedAt: Date.now() })
+      );
+    }
   } catch {
     // Ignore storage errors.
   }
@@ -168,6 +189,7 @@ export default function VoiceStudioPage() {
   const [trainError, setTrainError] = useState<string | null>(null);
   const [trainLoading, setTrainLoading] = useState(false);
   const [trainNote, setTrainNote] = useState<string | null>(null);
+  const [creditBalance, setCreditBalance] = useState<number | null>(null);
 
   // Models & A/B player
   const [models, setModels] = useState<VoiceModelRecord[]>([]);
@@ -202,6 +224,14 @@ export default function VoiceStudioPage() {
   useEffect(() => {
     if (!isLoaded || !userId) return;
     let cancelled = false;
+    const refreshCredits = async () => {
+      const token = await getToken();
+      if (!token || cancelled) return;
+      const billRes = await api.billing.summary(token, 1);
+      if (!cancelled && typeof billRes.data?.credit_balance === 'number') {
+        setCreditBalance(billRes.data.credit_balance);
+      }
+    };
     void (async () => {
       const token = await getToken();
       if (!token || cancelled) return;
@@ -212,9 +242,26 @@ export default function VoiceStudioPage() {
         setHandle((prev) => prev || resolvedHandle);
         setHandleInput((prev) => prev || resolvedHandle);
       }
+      const billRes = await api.billing.summary(token, 1);
+      if (!cancelled && typeof billRes.data?.credit_balance === 'number') {
+        setCreditBalance(billRes.data.credit_balance);
+      }
     })();
+    const onFocus = () => void refreshCredits();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void refreshCredits();
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'parame:credits-updated') void refreshCredits();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('storage', onStorage);
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('storage', onStorage);
     };
   }, [isLoaded, userId, getToken]);
 
@@ -716,6 +763,15 @@ export default function VoiceStudioPage() {
     if (res.data.recommendation) {
       setTrainNote(res.data.recommendation);
     }
+    const billAfter = await api.billing.summary(token, 1);
+    if (typeof billAfter.data?.credit_balance === 'number') {
+      setCreditBalance(billAfter.data.credit_balance);
+      try {
+        window.localStorage.setItem('parame:credits-updated', String(Date.now()));
+      } catch {
+        // Ignore storage errors.
+      }
+    }
     await trackTrainingJob(res.data.job_id, handle);
   }, [handle, canTrain, getToken, trackTrainingJob]);
 
@@ -827,8 +883,24 @@ export default function VoiceStudioPage() {
               </h1>
             </div>
 
-            <form
-              onSubmit={(e) => {
+            <div className="flex flex-wrap items-center gap-3">
+              {creditBalance !== null && (
+                <Link
+                  href="/dashboard/billing"
+                  aria-label={`${creditBalance} GPU credits available; manage billing`}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-badge border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors hover:border-signal',
+                    creditBalance < 150
+                      ? 'border-state-warn bg-[color-mix(in_srgb,var(--state-warn)_12%,transparent)] text-state-warn'
+                      : 'border-hairline bg-well text-ink-secondary'
+                  )}
+                >
+                  <span>{creditBalance.toLocaleString()} CR</span>
+                  {creditBalance < 150 ? <span className="text-[10px] uppercase">· Need 150</span> : null}
+                </Link>
+              )}
+              <form
+                onSubmit={(e) => {
                 e.preventDefault();
                 const cleaned = handleInput.trim().toLowerCase();
                 if (cleaned) setHandle(cleaned);
@@ -845,7 +917,8 @@ export default function VoiceStudioPage() {
               <button type="submit" className="caliper-btn-ghost !px-2.5 !py-1 !text-[11px]">
                 Set
               </button>
-            </form>
+              </form>
+            </div>
           </div>
         </header>
 
@@ -1236,17 +1309,28 @@ export default function VoiceStudioPage() {
                     <Loader2 className="w-4 h-4 animate-spin" /> Dispatching…
                   </>
                 ) : (
-                  'Train Voice'
+                  'Train Voice · 150 credits'
                 )}
               </button>
+              <p className="text-[11px] font-mono text-ink-muted text-center">
+                Reserves 150 GPU credits on dispatch; auto-refunds if training fails.
+              </p>
 
               {trainNote && (
                 <p className="text-[11px] text-state-warn font-mono">{trainNote}</p>
               )}
 
               {trainError && (
-                <div className="rounded-control border border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-xs text-state-error">
-                  {trainError}
+                <div className="rounded-control border border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-xs text-state-error space-y-1.5">
+                  <p>{trainError}</p>
+                  {/credit|402|insufficient/i.test(trainError) && (
+                    <a
+                      href="/dashboard/billing"
+                      className="inline-block font-mono text-[10px] uppercase tracking-[0.06em] underline hover:text-ink-primary"
+                    >
+                      Top up GPU credits →
+                    </a>
+                  )}
                 </div>
               )}
 

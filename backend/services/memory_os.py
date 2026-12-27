@@ -755,7 +755,7 @@ async def reflect_on_memories(
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=6.0,
                 json={
-                    "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                    "model": os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b"),
                     "max_tokens": 260,
                     "temperature": 0.2,
                     "messages": [
