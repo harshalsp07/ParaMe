@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
@@ -9,6 +10,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from livekit import api as lk_api
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -418,3 +420,44 @@ async def release_takeover(
         "session_id": session_id,
         "is_active": False,
     }
+
+
+@router.get("/{session_id}/whisper/stream")
+async def stream_whisper_copilot(
+    session_id: str,
+    emotion: str = "neutral",
+    eot_prob: float = 0.0,
+    verified_live_human: bool = False,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner-only SSE endpoint surfacing visitor memory, sentiment & live reply suggestions."""
+    from services.whisper_copilot import build_whisper_payload
+
+    session = await _load_owned_session(db, session_id, user)
+    msg_res = await db.execute(
+        text(
+            """
+            SELECT message_text
+            FROM conversation_logs
+            WHERE session_id = :session_id AND persona_id = :persona_id AND sender_type = 'user'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """
+        ),
+        {"session_id": session_id, "persona_id": session.persona_id},
+    )
+    latest = msg_res.fetchone()
+    payload = build_whisper_payload(
+        session_id=session_id,
+        visitor_message=str(latest.message_text) if latest else "",
+        emotion_label=emotion,
+        eot_prob=eot_prob,
+        display_name=str(getattr(session, "display_name", "the creator")),
+        verified_live_human=verified_live_human,
+    )
+
+    async def _gen():
+        yield f"data: {json.dumps(payload)}\n\n"
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")

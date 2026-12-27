@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from db.session import AsyncSessionLocal
-from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover, ingest, flywheel, consent, killswitch, billing, interview, analytics, device_auth, privacy
+from routers import livekit_token, voice_upload, omnichannel, personas, chat, spotify_status, tts, voice_status, email, photos, notion, internal, jobs, voice_studio, songs, avatars, memories, takeover, ingest, flywheel, consent, killswitch, billing, interview, analytics, device_auth, privacy, assets3d, postcards, stages, pulse
 from services.dead_letter import prune_dead_letters, replay_due_dead_letters
 from services.env import extract_client_ip, get_env_name, is_production
 from services.redis_cache import shared_redis
@@ -310,6 +310,10 @@ app.include_router(billing.router)
 app.include_router(interview.router)
 app.include_router(analytics.router)
 app.include_router(privacy.router)
+app.include_router(assets3d.router)
+app.include_router(postcards.router)
+app.include_router(stages.router)
+app.include_router(pulse.router)
 
 from mcp_server import mount_mcp_if_available
 mount_mcp_if_available(app)

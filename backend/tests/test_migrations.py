@@ -92,6 +92,11 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
         "0013_dead_letter_backoff_and_worker.sql",
+        "0014_memory_os_v3_beliefs_and_relationships.sql",
+        "0015_twin_3d_assets_and_wardrobe.sql",
+        "0016_interactive_postcards.sql",
+        "0017_multi_twin_stages.sql",
+        "0018_live_pulse_presence.sql",
     ]
 
     assert (
@@ -226,10 +231,15 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
         "0013_dead_letter_backoff_and_worker.sql",
+        "0014_memory_os_v3_beliefs_and_relationships.sql",
+        "0015_twin_3d_assets_and_wardrobe.sql",
+        "0016_interactive_postcards.sql",
+        "0017_multi_twin_stages.sql",
+        "0018_live_pulse_presence.sql",
     ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 13
-    assert conn.commits == 13
+    assert conn.tx_count == 18
+    assert conn.commits == 18
     assert conn.rollbacks == 0
     assert conn.applied_versions == {
         "0001_init.sql",
@@ -245,14 +255,19 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
         "0013_dead_letter_backoff_and_worker.sql",
+        "0014_memory_os_v3_beliefs_and_relationships.sql",
+        "0015_twin_3d_assets_and_wardrobe.sql",
+        "0016_interactive_postcards.sql",
+        "0017_multi_twin_stages.sql",
+        "0018_live_pulse_presence.sql",
     }
-    assert len(conn.applied_sql) == 13
+    assert len(conn.applied_sql) == 18
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 13
-    assert conn.commits == 13
-    assert len(conn.applied_sql) == 13
+    assert conn.tx_count == 18
+    assert conn.commits == 18
+    assert len(conn.applied_sql) == 18
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
@@ -269,9 +284,14 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
         "0013_dead_letter_backoff_and_worker.sql",
+        "0014_memory_os_v3_beliefs_and_relationships.sql",
+        "0015_twin_3d_assets_and_wardrobe.sql",
+        "0016_interactive_postcards.sql",
+        "0017_multi_twin_stages.sql",
+        "0018_live_pulse_presence.sql",
     ]
-    assert partial_conn.tx_count == 12
-    assert partial_conn.commits == 12
+    assert partial_conn.tx_count == 17
+    assert partial_conn.commits == 17
     assert partial_conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
@@ -286,6 +306,11 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0011_rls_app_role_policies.sql",
         "0012_api_key_expiry_and_dead_letters.sql",
         "0013_dead_letter_backoff_and_worker.sql",
+        "0014_memory_os_v3_beliefs_and_relationships.sql",
+        "0015_twin_3d_assets_and_wardrobe.sql",
+        "0016_interactive_postcards.sql",
+        "0017_multi_twin_stages.sql",
+        "0018_live_pulse_presence.sql",
     }
 
 

@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PARAME CANONICAL POSTGRESQL + PGVECTOR DATABASE SCHEMA (0001 - 0013)
+-- PARAME CANONICAL POSTGRESQL + PGVECTOR DATABASE SCHEMA (0001 - 0018)
 -- AUTO-CONSOLIDATED FROM backend/db/migrations/*.sql
 -- Compatible with PostgreSQL 17 + pgvector (Neon / Supabase / Self-hosted)
 -- NOTE: Production deployments should apply incremental changes via:
@@ -1236,6 +1236,229 @@ DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parame_app') THEN
         GRANT EXECUTE ON FUNCTION claim_due_dead_letters(INT) TO parame_app;
+    END IF;
+END
+$$;
+
+
+-- ------------------------------------------------------------------------------
+-- Source migration: 0014_memory_os_v3_beliefs_and_relationships.sql
+-- ------------------------------------------------------------------------------
+-- ParaMe Migration 0014: Memory OS v3 (Style DNA, Era Bookmarks, Temporal Belief Revisions & Visitor Relationships)
+-- Preserves strict NOBYPASSRLS tenant isolation on parame_app.
+
+ALTER TABLE personas
+    ADD COLUMN IF NOT EXISTS style_dna JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS era_bookmarks JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS persona_belief_revisions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    persona_id UUID NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+    topic_key VARCHAR(120) NOT NULL,
+    memory_id UUID REFERENCES persona_memories(id) ON DELETE SET NULL,
+    previous_memory_id UUID REFERENCES persona_memories(id) ON DELETE SET NULL,
+    stance_summary TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.8 CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    valid_from TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    valid_until TIMESTAMPTZ,
+    contradiction_reason VARCHAR(240),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_belief_revisions_persona_topic
+    ON persona_belief_revisions (persona_id, topic_key, valid_from DESC);
+
+CREATE TABLE IF NOT EXISTS visitor_relationships (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    persona_id UUID NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+    visitor_id VARCHAR(64) NOT NULL,
+    familiarity_score REAL NOT NULL DEFAULT 0.1 CHECK (familiarity_score >= 0.0 AND familiarity_score <= 1.0),
+    interaction_count INTEGER NOT NULL DEFAULT 1 CHECK (interaction_count >= 0),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    preferred_topics JSONB NOT NULL DEFAULT '[]'::jsonb,
+    relationship_notes TEXT NOT NULL DEFAULT '',
+    consent_granted BOOLEAN NOT NULL DEFAULT true,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (persona_id, visitor_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_visitor_relationships_persona_seen
+    ON visitor_relationships (persona_id, last_seen_at DESC);
+
+ALTER TABLE persona_belief_revisions ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS persona_belief_revisions_tenant_policy ON persona_belief_revisions;
+CREATE POLICY persona_belief_revisions_tenant_policy ON persona_belief_revisions
+    FOR ALL
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+ALTER TABLE visitor_relationships ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS visitor_relationships_tenant_policy ON visitor_relationships;
+CREATE POLICY visitor_relationships_tenant_policy ON visitor_relationships
+    FOR ALL
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parame_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE persona_belief_revisions TO parame_app;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE visitor_relationships TO parame_app;
+    END IF;
+END
+$$;
+
+
+-- ------------------------------------------------------------------------------
+-- Source migration: 0015_twin_3d_assets_and_wardrobe.sql
+-- ------------------------------------------------------------------------------
+-- ParaMe Migration 0015: 3D Assets, Props, Wearables & Wardrobe Forge (TRELLIS.2-4B + SHARP/One2Scene)
+CREATE TABLE IF NOT EXISTS twin_3d_assets (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    persona_id UUID NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+    kind VARCHAR(24) NOT NULL CHECK (kind IN ('prop', 'wearable', 'furniture', 'pet', 'room_vignette')),
+    attach_slot VARCHAR(32),
+    title VARCHAR(100) NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    glb_r2_key TEXT,
+    spz_r2_key TEXT,
+    preview_png_key TEXT,
+    transform_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    is_equipped BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_twin_3d_assets_persona_equipped
+    ON twin_3d_assets (persona_id, is_equipped, created_at DESC);
+
+ALTER TABLE twin_3d_assets ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS twin_3d_assets_tenant_policy ON twin_3d_assets;
+CREATE POLICY twin_3d_assets_tenant_policy ON twin_3d_assets
+    FOR ALL
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parame_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE twin_3d_assets TO parame_app;
+    END IF;
+END
+$$;
+
+
+-- ------------------------------------------------------------------------------
+-- Source migration: 0016_interactive_postcards.sql
+-- ------------------------------------------------------------------------------
+-- ParaMe Migration 0016: Interactive Shareable 3D Web Postcards (/p/[postcardId])
+CREATE TABLE IF NOT EXISTS postcards (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    persona_id UUID NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+    title VARCHAR(120) NOT NULL,
+    audio_r2_key TEXT NOT NULL,
+    arkit_track_r2_key TEXT NOT NULL,
+    room_spz_r2_key TEXT,
+    camera_script_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0 AND duration_ms <= 120000),
+    is_public BOOLEAN NOT NULL DEFAULT true,
+    remix_count INTEGER NOT NULL DEFAULT 0 CHECK (remix_count >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_postcards_persona_created
+    ON postcards (persona_id, created_at DESC);
+
+ALTER TABLE postcards ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS postcards_tenant_policy ON postcards;
+CREATE POLICY postcards_tenant_policy ON postcards
+    FOR ALL
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parame_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE postcards TO parame_app;
+    END IF;
+END
+$$;
+
+
+-- ------------------------------------------------------------------------------
+-- Source migration: 0017_multi_twin_stages.sql
+-- ------------------------------------------------------------------------------
+-- ParaMe Migration 0017: Multi-Twin Dyadic Stage & Duets (/stage/[stageId])
+ALTER TABLE personas
+    ADD COLUMN IF NOT EXISTS allow_duet_collab BOOLEAN NOT NULL DEFAULT false;
+
+CREATE TABLE IF NOT EXISTS multi_twin_sessions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    host_persona_id UUID NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+    guest_persona_id UUID NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+    topic VARCHAR(200) NOT NULL,
+    mode VARCHAR(24) NOT NULL DEFAULT 'conversation' CHECK (mode IN ('conversation', 'debate', 'duet', 'time_capsule')),
+    turn_cap INTEGER NOT NULL DEFAULT 16 CHECK (turn_cap >= 2 AND turn_cap <= 32),
+    room_spz_r2_key TEXT,
+    status VARCHAR(20) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'cancelled')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_multi_twin_sessions_host
+    ON multi_twin_sessions (host_persona_id, created_at DESC);
+
+ALTER TABLE multi_twin_sessions ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS multi_twin_sessions_tenant_policy ON multi_twin_sessions;
+CREATE POLICY multi_twin_sessions_tenant_policy ON multi_twin_sessions
+    FOR ALL
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parame_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE multi_twin_sessions TO parame_app;
+    END IF;
+END
+$$;
+
+
+-- ------------------------------------------------------------------------------
+-- Source migration: 0018_live_pulse_presence.sql
+-- ------------------------------------------------------------------------------
+-- ParaMe Migration 0018: Privacy-First Live Pulse Presence
+-- Stores ONLY opt-in ambient cues (Spotify track label, calendar busy/free bool ONLY, 15s voice memo).
+CREATE TABLE IF NOT EXISTS persona_live_pulse (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    persona_id UUID NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+    kind VARCHAR(24) NOT NULL CHECK (kind IN ('spotify_status', 'calendar_busy', 'voice_memo')),
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (persona_id, kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_persona_live_pulse_expires
+    ON persona_live_pulse (expires_at);
+
+ALTER TABLE persona_live_pulse ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS persona_live_pulse_tenant_policy ON persona_live_pulse;
+CREATE POLICY persona_live_pulse_tenant_policy ON persona_live_pulse
+    FOR ALL
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parame_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE persona_live_pulse TO parame_app;
     END IF;
 END
 $$;

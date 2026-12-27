@@ -22,6 +22,8 @@ from gpu.build_face import (
 )
 from gpu.build_face_relight import HRAVATAR_RESOURCE_CONFIG, run_hravatar_relight_pipeline
 from gpu.build_full_body import LHM_RESOURCE_CONFIG, run_full_body_lhm_pipeline
+from gpu.generate_3d_asset import TRELLIS_RESOURCE_CONFIG, run_generate_3d_asset
+from gpu.generate_3d_room import ROOM_GEN_RESOURCE_CONFIG, run_generate_3d_room
 from gpu.speak_chatterbox import CHATTERBOX_RESOURCE_CONFIG, run_chatterbox_clip
 from gpu.common import SECRETS_NAME, WEIGHTS_MOUNT_PATH, WEIGHTS_VOLUME_NAME
 from gpu.sing import SING_RESOURCE_CONFIG, run_sing_pipeline, sing_image
@@ -282,6 +284,48 @@ if _modal is not None:
     )
     def speak_chatterbox(text: str, exaggeration: float = 0.65) -> bytes:
         return run_chatterbox_clip(text=text, exaggeration=exaggeration)
+
+    @app.function(
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **TRELLIS_RESOURCE_CONFIG,
+    )
+    def generate_3d_asset(
+        job_id: str,
+        handle: str,
+        asset_id: str,
+        kind: str,
+        prompt: str = "",
+        source_photo_key: str | None = None,
+    ) -> dict[str, Any]:
+        return run_generate_3d_asset(
+            job_id=job_id,
+            handle=handle,
+            asset_id=asset_id,
+            kind=kind,  # type: ignore[arg-type]
+            prompt=prompt,
+            source_photo_key=source_photo_key,
+        )
+
+    @app.function(
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **ROOM_GEN_RESOURCE_CONFIG,
+    )
+    def generate_3d_room(
+        job_id: str,
+        handle: str,
+        room_id: str,
+        photo_key: str,
+        mode: str = "sharp_diorama",
+    ) -> dict[str, Any]:
+        return run_generate_3d_room(
+            job_id=job_id,
+            handle=handle,
+            room_id=room_id,
+            photo_key=photo_key,
+            mode=mode,  # type: ignore[arg-type]
+        )
 else:
     app = None
     weights_volume = None
@@ -289,6 +333,8 @@ else:
     build_face = None
     build_face_relight = None
     build_full_body = None
+    generate_3d_asset = None
+    generate_3d_room = None
     speak_chatterbox = None
     PiperCPU = None
     KokoroCPU = None
