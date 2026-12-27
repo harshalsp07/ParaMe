@@ -153,9 +153,12 @@ CREDIT_PACKS: dict[str, CreditPackSpec] = {
 # Credit costs for GPU-backed operations (transparent & deterministic).
 CREDIT_COSTS: dict[str, int] = {
     "avatar_single_lam": 40,
-    "avatar_flashavatar_mv": 120,
     "avatar_hravatar_relight": 180,
-    "avatar_da3_fast": 60,
+    "avatar_full_body_lhm": 90,
+    "asset_trellis_3d": 25,
+    "room_sharp_3dgs": 10,
+    "room_one2scene_360": 50,
+    "voice_expressive_pack": 20,
     "voice_train_hd": 150,
     "song_generate": 35,
 }

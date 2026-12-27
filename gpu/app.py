@@ -20,6 +20,9 @@ from gpu.build_face import (
     build_face_image,
     run_build_face_pipeline,
 )
+from gpu.build_face_relight import HRAVATAR_RESOURCE_CONFIG, run_hravatar_relight_pipeline
+from gpu.build_full_body import LHM_RESOURCE_CONFIG, run_full_body_lhm_pipeline
+from gpu.speak_chatterbox import CHATTERBOX_RESOURCE_CONFIG, run_chatterbox_clip
 from gpu.common import SECRETS_NAME, WEIGHTS_MOUNT_PATH, WEIGHTS_VOLUME_NAME
 from gpu.sing import SING_RESOURCE_CONFIG, run_sing_pipeline, sing_image
 from gpu.speak_kokoro import (
@@ -231,11 +234,62 @@ if _modal is not None:
             payload=payload,
             volume=weights_volume,
         )
+
+    @app.function(
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **HRAVATAR_RESOURCE_CONFIG,
+    )
+    def build_face_relight(
+        job_id: str,
+        handle: str,
+        photo_key: str,
+        version: int,
+        bundle_key: str | None = None,
+    ) -> dict[str, Any]:
+        return run_hravatar_relight_pipeline(
+            job_id=job_id,
+            handle=handle,
+            photo_key=photo_key,
+            version=version,
+            bundle_key=bundle_key,
+        )
+
+    @app.function(
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **LHM_RESOURCE_CONFIG,
+    )
+    def build_full_body(
+        job_id: str,
+        handle: str,
+        photo_key: str,
+        version: int,
+        pose_bundle_key: str | None = None,
+    ) -> dict[str, Any]:
+        return run_full_body_lhm_pipeline(
+            job_id=job_id,
+            handle=handle,
+            photo_key=photo_key,
+            version=version,
+            pose_bundle_key=pose_bundle_key,
+        )
+
+    @app.function(
+        volumes={WEIGHTS_MOUNT_PATH: weights_volume},
+        secrets=[parame_secrets],
+        **CHATTERBOX_RESOURCE_CONFIG,
+    )
+    def speak_chatterbox(text: str, exaggeration: float = 0.65) -> bytes:
+        return run_chatterbox_clip(text=text, exaggeration=exaggeration)
 else:
     app = None
     weights_volume = None
     parame_secrets = None
     build_face = None
+    build_face_relight = None
+    build_full_body = None
+    speak_chatterbox = None
     PiperCPU = None
     KokoroCPU = None
     Qwen3TTSL4 = None

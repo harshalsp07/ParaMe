@@ -239,17 +239,16 @@ def test_build_request_validates_bundle_key_for_multiview_modes():
         avatars.AvatarBuildRequest(
             handle="harshal",
             photo_key="avatars/harshal/uploads/front.jpg",
-            mode="flashavatar_mv",
+            mode="hravatar_relight",
         )
     req = avatars.AvatarBuildRequest(
         handle="harshal",
         photo_key="avatars/harshal/uploads/front.jpg",
-        mode="hravatar_relight",
-        bundle_key="avatars/harshal/bundles/abc.zip",
-        look_name="Studio Hoodie",
+        mode="full_body_lhm",
+        look_name="Studio Full Body",
     )
-    assert req.mode == "hravatar_relight"
-    assert req.look_name == "Studio Hoodie"
+    assert req.mode == "full_body_lhm"
+    assert req.look_name == "Studio Full Body"
 
 
 @pytest.mark.asyncio
@@ -340,17 +339,18 @@ async def test_device_pair_rate_limit_and_api_url_validation(client_ctx):
 
 
 @pytest.mark.asyncio
-async def test_avatar_build_rejects_unimplemented_cloud_modes_with_501(client_ctx):
+async def test_avatar_build_rejects_retired_modes_with_422_and_zero_501(client_ctx):
     app, _db, _storage, _store = client_ctx
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.post(
-            "/api/avatars/build",
-            json={
-                "handle": "harshal",
-                "photo_key": "avatars/harshal/uploads/front.jpg",
-                "mode": "flashavatar_mv",
-                "bundle_key": "avatars/harshal/bundles/cap.zip",
-            },
-            headers={"Authorization": f"Bearer {_token('owner_1')}"},
-        )
-        assert res.status_code == 501
+        for retired in ("flashavatar_mv", "da3_fast"):
+            res = await client.post(
+                "/api/avatars/build",
+                json={
+                    "handle": "harshal",
+                    "photo_key": "avatars/harshal/uploads/front.jpg",
+                    "mode": retired,
+                    "bundle_key": "avatars/harshal/bundles/cap.zip",
+                },
+                headers={"Authorization": f"Bearer {_token('owner_1')}"},
+            )
+            assert res.status_code == 422

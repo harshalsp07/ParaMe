@@ -42,7 +42,12 @@ MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_BUNDLE_BYTES = 150 * 1024 * 1024
 MAX_GLB_BYTES = 25 * 1024 * 1024
 MAX_SCENE_SPLAT_BYTES = 25 * 1024 * 1024
-ALLOWED_BUILD_MODES = ("single_lam", "flashavatar_mv", "hravatar_relight", "da3_fast")
+ALLOWED_BUILD_MODES = ("single_lam", "hravatar_relight", "full_body_lhm")
+MODAL_FN_BY_MODE: dict[str, str] = {
+    "single_lam": "parame-voice:build_face",
+    "hravatar_relight": "parame-voice:build_face_relight",
+    "full_body_lhm": "parame-voice:build_full_body",
+}
 ALLOWED_SCENE_EXTENSIONS: dict[str, str] = {
     ".sog": "application/octet-stream",
     ".spz": "application/octet-stream",
@@ -153,7 +158,7 @@ class AvatarUploadRequest(BaseModel):
 class AvatarBuildRequest(BaseModel):
     handle: str
     photo_key: str
-    mode: Literal["single_lam", "flashavatar_mv", "hravatar_relight", "da3_fast"] = "single_lam"
+    mode: Literal["single_lam", "hravatar_relight", "full_body_lhm"] = "single_lam"
     bundle_key: str | None = None
     look_name: str | None = None
     c2pa_sha256: str | None = None
@@ -200,8 +205,8 @@ class AvatarBuildRequest(BaseModel):
             raise ValueError(f"photo_key must reside under {expected_prefix}")
         if self.bundle_key is not None and not self.bundle_key.startswith(expected_prefix):
             raise ValueError(f"bundle_key must reside under {expected_prefix}")
-        if self.mode != "single_lam" and not self.bundle_key:
-            raise ValueError(f"mode={self.mode} requires bundle_key")
+        if self.mode == "hravatar_relight" and not self.bundle_key:
+            raise ValueError("mode=hravatar_relight requires bundle_key")
         return self
 
 
@@ -277,31 +282,22 @@ async def list_avatar_build_modes():
                 "requires_bundle": False,
             },
             {
-                "id": "flashavatar_mv",
-                "label": "FlashAvatar Multi-View",
-                "license": "MIT",
-                "enabled": False,
-                "credits": CREDIT_COSTS["avatar_flashavatar_mv"],
-                "requires_bundle": True,
-                "status": "modal_worker_pending",
-            },
-            {
                 "id": "hravatar_relight",
                 "label": "HRAvatar Relightable 3DGS",
                 "license": "Apache-2.0",
-                "enabled": False,
+                "enabled": True,
                 "credits": CREDIT_COSTS["avatar_hravatar_relight"],
                 "requires_bundle": True,
-                "status": "modal_worker_pending",
+                "status": "ready",
             },
             {
-                "id": "da3_fast",
-                "label": "DA3 Fast Pose-Free",
+                "id": "full_body_lhm",
+                "label": "LHM++ Full-Body 3DGS Twin",
                 "license": "Apache-2.0",
-                "enabled": False,
-                "credits": CREDIT_COSTS["avatar_da3_fast"],
-                "requires_bundle": True,
-                "status": "modal_worker_pending",
+                "enabled": True,
+                "credits": CREDIT_COSTS["avatar_full_body_lhm"],
+                "requires_bundle": False,
+                "status": "ready",
             },
         ]
     }
@@ -554,15 +550,7 @@ async def trigger_avatar_build(
     storage: R2Storage = Depends(get_storage),
     manager: JobManager = Depends(get_job_manager),
 ):
-    """Validate uploaded photo, check GPU budget, create versioned avatar row, and spawn build_face."""
-    if req.mode != "single_lam":
-        raise HTTPException(
-            status_code=501,
-            detail=(
-                f"Cloud build mode '{req.mode}' is not yet enabled on Modal. "
-                "Use mode='single_lam' or upload a local GLB via /api/avatars/upload-glb."
-            ),
-        )
+    """Validate uploaded photo, check GPU budget, create versioned avatar row, and spawn Modal worker."""
     persona = await require_persona_owner(db, req.handle, user)
 
     try:
@@ -640,7 +628,7 @@ async def trigger_avatar_build(
         initial_metrics["c2pa_sha256"] = req.c2pa_sha256
 
     tenant_id = getattr(persona, "tenant_id", None)
-    credit_cost = int(CREDIT_COSTS.get("avatar_single_lam", 40))
+    credit_cost = int(CREDIT_COSTS.get(f"avatar_{req.mode}", CREDIT_COSTS["avatar_single_lam"]))
     credit_ref_id = str(avatar_id)
     reserved_credits = 0
     if tenant_id is not None:
@@ -685,8 +673,11 @@ async def trigger_avatar_build(
         or os.environ.get("API_BASE_URL", "").strip()
         or None
     )
+    default_fn = MODAL_FN_BY_MODE.get(req.mode, DEFAULT_MODAL_BUILD_FACE_FN)
     modal_fn_ref = (
-        os.environ.get("MODAL_BUILD_FACE_FN", "").strip() or DEFAULT_MODAL_BUILD_FACE_FN
+        os.environ.get(f"MODAL_BUILD_{req.mode.upper()}_FN", "").strip()
+        or (os.environ.get("MODAL_BUILD_FACE_FN", "").strip() if req.mode == "single_lam" else "")
+        or default_fn
     )
 
     traceparent, trace_req_id = make_traceparent()

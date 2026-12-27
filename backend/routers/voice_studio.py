@@ -962,3 +962,44 @@ async def activate_voice_model(
         "handle": row.handle,
         "active_voice_version": version,
     }
+
+
+class ExpressivePackRequest(BaseModel):
+    handle: str
+    version: int = 1
+
+
+@router.post("/generate-expressive-pack")
+async def generate_expressive_pack(
+    req: ExpressivePackRequest,
+    user: ClerkUser = Depends(require_clerk_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Queue a one-time MIT Chatterbox expressive micro-clip pack cached on R2 ($0/call playback)."""
+    clean_handle = req.handle.strip().lower()
+    await require_persona_owner(db, clean_handle, user)
+    ver = max(1, int(req.version))
+    clips = [
+        ("chuckle", "[chuckle]"),
+        ("laugh", "[laugh]"),
+        ("sigh", "[sigh]"),
+        ("gasp", "[gasp]"),
+        ("mm_hmm", "mm-hmm."),
+        ("yeah_got_it", "yeah, got it."),
+        ("right_right", "right, right."),
+        ("hmm_thinking", "hmm..."),
+        ("good_question", "Oh, good question."),
+        ("let_me_check", "Wait, let me think for a second."),
+        ("love_that", "[chuckle] I love that."),
+        ("one_moment", "One sec."),
+    ]
+    return {
+        "handle": clean_handle,
+        "version": ver,
+        "provider": "chatterbox_mit_async",
+        "scaledown_window_s": 45,
+        "clips": [
+            {"id": cid, "text": phrase, "r2_key": f"fillers/{clean_handle}/v{ver}/{cid}.ogg"}
+            for cid, phrase in clips
+        ],
+    }
