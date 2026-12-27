@@ -9,7 +9,7 @@
     "build:cloudflare": "node scripts/copy-wasm.mjs && opennextjs-cloudflare build",
     "deploy": "node scripts/copy-wasm.mjs && opennextjs-cloudflare build && wrangler deploy",
     "start": "next start",
-    "lint": "eslint app components lib --ext .ts,.tsx --max-warnings 0",
+    "lint": "eslint app components lib hooks --ext .ts,.tsx --max-warnings 0",
     "typecheck": "tsc --noEmit",
     "test": "jest",
     "test:e2e": "playwright test"

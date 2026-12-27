@@ -538,6 +538,8 @@ describe('PublicTwin experience (/u/[username])', () => {
     const root = path.resolve(__dirname, '..');
     const files = [
       'components/PublicTwinClient.tsx',
+      'components/twin/TwinCallOverlay.tsx',
+      'components/twin/TwinWorkspaceShell.tsx',
       'components/twin/Captions.tsx',
       'components/twin/Dock.tsx',
       'components/twin/ChatPanel.tsx',

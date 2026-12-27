@@ -24,9 +24,9 @@ describe('Captions', () => {
     expect(finalParagraph.className).toContain('text-ink-primary');
   });
 
-  test('PublicTwinClient streams transcription incrementally and preserves segment map', () => {
+  test('PublicTwinClient voice hook streams transcription incrementally and preserves segment map', () => {
     const source = fs.readFileSync(
-      path.join(process.cwd(), 'components', 'PublicTwinClient.tsx'),
+      path.join(process.cwd(), 'hooks', 'twin', 'useTwinVoiceCall.ts'),
       'utf8'
     );
     expect(source).not.toContain('reader.readAll()');
