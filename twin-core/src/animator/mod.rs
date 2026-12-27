@@ -225,6 +225,47 @@ impl Animator {
         self.override_blend = clamp_unit(blend);
     }
 
+    /// Pushes a Unified Dyadic Brain 59-dim frame (`bs_52` + `neck_yxz_3` + `gaze_rad_2` + `blink_2`)
+    /// so critically damped spring physics smoothly upsamples 30 Hz thermal-throttled ML to 60 Hz.
+    pub fn push_dyadic_frame(
+        &mut self,
+        _t_ms: f64,
+        bs_52: &[f32],
+        neck_yxz_3: &[f32],
+        gaze_rad_2: &[f32],
+        blink_2: &[f32],
+        blend: f32,
+    ) {
+        let count = bs_52.len().min(ARKIT_COUNT);
+        for (dst, &src) in self.override_weights[..count]
+            .iter_mut()
+            .zip(&bs_52[..count])
+        {
+            *dst = clamp_unit(src);
+        }
+        for dst in &mut self.override_weights[count..] {
+            *dst = 0.0;
+        }
+        if blink_2.len() >= 2 {
+            let bl = self.shapes.eye_blink_l;
+            let br = self.shapes.eye_blink_r;
+            self.override_weights[bl] = clamp_unit(self.override_weights[bl].max(clamp_unit(blink_2[0])));
+            self.override_weights[br] = clamp_unit(self.override_weights[br].max(clamp_unit(blink_2[1])));
+        }
+        if neck_yxz_3.len() >= 3 && !self.reduced_motion {
+            // Map gentle dyadic head yaw/pitch/roll hints into bounded visitor/gaze targets.
+            self.gaze_target_x = clamp_range(neck_yxz_3[0] / MAX_GAZE_YAW_RAD, -1.0, 1.0);
+            self.gaze_target_y = clamp_range(neck_yxz_3[1] / MAX_GAZE_PITCH_RAD, -1.0, 1.0);
+        }
+        if gaze_rad_2.len() >= 2 {
+            let gx = clamp_range(gaze_rad_2[0] / MAX_GAZE_YAW_RAD, -1.0, 1.0);
+            let gy = clamp_range(gaze_rad_2[1] / MAX_GAZE_PITCH_RAD, -1.0, 1.0);
+            self.gaze_target_x = clamp_range(self.gaze_target_x * 0.5 + gx * 0.5, -1.0, 1.0);
+            self.gaze_target_y = clamp_range(self.gaze_target_y * 0.5 + gy * 0.5, -1.0, 1.0);
+        }
+        self.override_blend = clamp_unit(blend);
+    }
+
     /// Pushes speech prosody energy in `[0.0, 1.0]` driving subtle brow raises and head nods.
     pub fn push_prosody(&mut self, _t_ms: f64, energy: f32) {
         self.prosody_energy = clamp_unit(energy);

@@ -363,3 +363,35 @@ fn supports_wp5_thinking_brow_glance_override_and_visitor_audio_features() {
     assert!(out.iter().all(|v| v.is_finite()));
     assert!((quat_norm(&out) - 1.0).abs() <= 1e-4);
 }
+
+#[test]
+fn push_dyadic_frame_upsamples_30hz_ml_via_springs_without_nans() {
+    let mut anim = Animator::new(7);
+    let mut bs = [0.0f32; 52];
+    let names = twin_core::timeline::ARKIT_NAMES;
+    let jaw_idx = names.iter().position(|n| *n == "jawOpen").unwrap();
+    let blink_l_idx = names.iter().position(|n| *n == "eyeBlinkLeft").unwrap();
+    let blink_r_idx = names.iter().position(|n| *n == "eyeBlinkRight").unwrap();
+    let smile_l_idx = names.iter().position(|n| *n == "mouthSmileLeft").unwrap();
+    bs[jaw_idx] = 0.7;
+    bs[smile_l_idx] = 0.5;
+    let neck = [0.15f32, -0.05, 0.02];
+    let gaze = [0.1f32, 0.04];
+    let blink = [0.95f32, 0.90];
+    anim.push_dyadic_frame(0.0, &bs, &neck, &gaze, &blink, 1.0);
+    let mut out = [0.0f32; 60];
+    for step in 0..10 {
+        anim.tick(step as f64 * 16.67, &mut out);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+    assert!(out[jaw_idx] > 0.2, "jawOpen should spring toward dyadic target");
+    assert!(
+        out[blink_l_idx] > 0.2 || out[blink_r_idx] > 0.2,
+        "blinks should track dyadic blink input"
+    );
+    // Non-finite input must remain clamped and safe.
+    bs[jaw_idx] = f32::NAN;
+    anim.push_dyadic_frame(200.0, &bs, &[f32::INFINITY; 3], &[f32::NEG_INFINITY; 2], &[f32::NAN; 2], 1.0);
+    anim.tick(216.67, &mut out);
+    assert!(out.iter().all(|v| v.is_finite()));
+}
