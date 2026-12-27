@@ -63,7 +63,13 @@ export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android31-clang"
 export ANDROID_NDK_HOME="$NDK_DIR"
 export ANDROID_NDK_ROOT="$NDK_DIR"
-export RUSTFLAGS="-C panic=abort -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--version-script=$BRUSH_DIR/apps/parame-brush-jni/exports.map"
+# Use CARGO_ENCODED_RUSTFLAGS (0x1f delimiter) so spaces in NV2_BUILD_ROOT (e.g. "New Volume") work cleanly.
+unset RUSTFLAGS
+export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s' \
+  -C panic=abort \
+  -C link-arg=-Wl,--gc-sections \
+  -C link-arg=-Wl,--icf=all \
+  -C "link-arg=-Wl,--version-script=$BRUSH_DIR/apps/parame-brush-jni/exports.map")"
 
 cargo build \
   --manifest-path "$BRUSH_DIR/Cargo.toml" \
@@ -86,8 +92,8 @@ fi
 echo "OK: libparame_brush.so passes <= 45 MiB gate (${ACTUAL_BYTES} bytes)"
 
 if command -v zstd >/dev/null 2>&1; then
-  zstd -19 -f "$SO_DST" -o "${SO_DST}.zst"
-  ls -lh "${SO_DST}.zst"
+  zstd -19 -f "$SO_DST" -o "$NV2/libparame_brush.so.zst"
+  ls -lh "$NV2/libparame_brush.so.zst"
 fi
 
 "$NDK_BIN/llvm-readelf" -Ws "$SO_DST" | grep "Java_app_parame_capture_brush_BrushNative_" | awk '{print $8}' | sort

@@ -100,18 +100,11 @@ async def get_postcard(postcard_id: uuid.UUID, db: AsyncSession = Depends(get_db
 @router.post("/{postcard_id}/remix")
 async def record_postcard_remix(postcard_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     res = await db.execute(
-        text(
-            """
-            UPDATE postcards
-            SET remix_count = remix_count + 1
-            WHERE id = :id AND is_public = true
-            RETURNING remix_count
-            """
-        ),
+        text("SELECT increment_public_postcard_remix(CAST(:id AS uuid)) AS remix_count"),
         {"id": str(postcard_id)},
     )
     row = res.fetchone()
-    if row is None:
+    if row is None or row.remix_count is None:
         raise HTTPException(status_code=404, detail="Postcard not found")
     await db.commit()
     return {"id": str(postcard_id), "remix_count": int(row.remix_count)}

@@ -136,13 +136,7 @@ async def advance_stage_turn(
     db: AsyncSession = Depends(get_db),
 ):
     """Arbitrate stereo-panned turn order (`±0.35`) for a live multi-twin or Time-Capsule stage."""
-    import sys
-    from pathlib import Path
-
-    repo_root = str(Path(__file__).resolve().parents[2])
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from agent.stage_arbitrator import StageArbitrator
+    from services.stage_arbitrator import StageArbitrator
 
     stage = await get_stage(stage_id, db)
     arb = StageArbitrator(

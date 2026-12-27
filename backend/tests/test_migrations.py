@@ -97,6 +97,7 @@ def test_migrations_idempotent_and_pgbouncer_args(monkeypatch):
         "0016_interactive_postcards.sql",
         "0017_multi_twin_stages.sql",
         "0018_live_pulse_presence.sql",
+        "0019_public_postcard_stage_rls.sql",
     ]
 
     assert (
@@ -236,10 +237,11 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0016_interactive_postcards.sql",
         "0017_multi_twin_stages.sql",
         "0018_live_pulse_presence.sql",
+        "0019_public_postcard_stage_rls.sql",
     ]
     assert len(conn.ddl_calls) == 1
-    assert conn.tx_count == 18
-    assert conn.commits == 18
+    assert conn.tx_count == 19
+    assert conn.commits == 19
     assert conn.rollbacks == 0
     assert conn.applied_versions == {
         "0001_init.sql",
@@ -260,14 +262,15 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0016_interactive_postcards.sql",
         "0017_multi_twin_stages.sql",
         "0018_live_pulse_presence.sql",
+        "0019_public_postcard_stage_rls.sql",
     }
-    assert len(conn.applied_sql) == 18
+    assert len(conn.applied_sql) == 19
 
     second = await migrate.apply_migrations(conn)
     assert second == []
-    assert conn.tx_count == 18
-    assert conn.commits == 18
-    assert len(conn.applied_sql) == 18
+    assert conn.tx_count == 19
+    assert conn.commits == 19
+    assert len(conn.applied_sql) == 19
 
     partial_conn = FakeAsyncConnection(initial_versions={"0001_init.sql"})
     partial = await migrate.apply_migrations(partial_conn)
@@ -289,9 +292,10 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0016_interactive_postcards.sql",
         "0017_multi_twin_stages.sql",
         "0018_live_pulse_presence.sql",
+        "0019_public_postcard_stage_rls.sql",
     ]
-    assert partial_conn.tx_count == 17
-    assert partial_conn.commits == 17
+    assert partial_conn.tx_count == 18
+    assert partial_conn.commits == 18
     assert partial_conn.applied_versions == {
         "0001_init.sql",
         "0002_digital_self.sql",
@@ -311,6 +315,7 @@ async def test_apply_migrations_idempotent_and_transaction_per_file():
         "0016_interactive_postcards.sql",
         "0017_multi_twin_stages.sql",
         "0018_live_pulse_presence.sql",
+        "0019_public_postcard_stage_rls.sql",
     }
 
 

@@ -18,7 +18,7 @@ api.harshalsp.com {
     }
 
     @sse {
-        path /api/jobs/*/events /api/twin/chat/stream /api/tts/stream
+        path /api/jobs/*/events /api/twin/chat/stream /api/tts/stream /api/takeover/*/whisper/stream
     }
     handle @sse {
         reverse_proxy backend:8000 {
@@ -55,7 +55,7 @@ api.harshalsp.com {
     }
 
     @sse {
-        path /api/jobs/*/events /api/twin/chat/stream /api/tts/stream
+        path /api/jobs/*/events /api/twin/chat/stream /api/tts/stream /api/takeover/*/whisper/stream
     }
     handle @sse {
         reverse_proxy backend:8000 {
