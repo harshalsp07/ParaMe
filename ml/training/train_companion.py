@@ -51,11 +51,13 @@ def _companion_loss(
     h0 = model.init_hidden(batch_size=mel.shape[0], device=device, dtype=mel.dtype)
     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
         emo_p, vad_p, eot_p, bc_p, _ = model(mel, h0)
-        emo_tgt_seq = emo_tgt.unsqueeze(1).expand_as(emo_p)
-        loss_emo = (-(emo_tgt_seq * torch.log(emo_p.float().clamp_min(1e-7))).sum(dim=-1, keepdim=True) * mask).sum() / denom
-        loss_vad = (F.binary_cross_entropy(vad_p.float().clamp(1e-6, 1.0 - 1e-6), vad_tgt.float(), reduction="none") * mask).sum() / denom
-        loss_eot = (F.binary_cross_entropy(eot_p.float().clamp(1e-6, 1.0 - 1e-6), eot_tgt.float(), reduction="none") * mask).sum() / denom
-        loss_bc = (F.binary_cross_entropy(bc_p.float().clamp(1e-6, 1.0 - 1e-6), bc_tgt.float(), reduction="none") * mask).sum() / denom
+    # Compute BCE/NLL outside autocast in FP32 to satisfy PyTorch AMP safety checks.
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        emo_tgt_seq = emo_tgt.float().unsqueeze(1).expand_as(emo_p)
+        loss_emo = (-(emo_tgt_seq * torch.log(emo_p.float().clamp_min(1e-7))).sum(dim=-1, keepdim=True) * mask.float()).sum() / denom.float()
+        loss_vad = (F.binary_cross_entropy(vad_p.float().clamp(1e-6, 1.0 - 1e-6), vad_tgt.float(), reduction="none") * mask.float()).sum() / denom.float()
+        loss_eot = (F.binary_cross_entropy(eot_p.float().clamp(1e-6, 1.0 - 1e-6), eot_tgt.float(), reduction="none") * mask.float()).sum() / denom.float()
+        loss_bc = (F.binary_cross_entropy(bc_p.float().clamp(1e-6, 1.0 - 1e-6), bc_tgt.float(), reduction="none") * mask.float()).sum() / denom.float()
         loss = loss_emo + 1.5 * loss_vad + 1.5 * loss_eot + 1.0 * loss_bc
     return loss, {
         "total": float(loss.detach().item()),

@@ -312,17 +312,180 @@ def run_dyadic_training(
         committer.stop()
 
 
+@app.function(
+    image=train_image,
+    gpu=["L4", "A10G"],
+    cpu=4.0,
+    memory=16384,
+    timeout=2400,  # 40 min hard cap (~$0.10-$0.20 expected)
+    retries=0,
+    volumes={"/vol": vol},
+    secrets=[parame_hf],
+)
+def finish_best_and_companion(*, companion_max_steps: int = 8000) -> dict[str, Any]:
+    """Export the saved best student checkpoint (`step=9000`) and train + export the tiny companion."""
+    os.chdir("/root")
+    PERSIST_ROOT.mkdir(parents=True, exist_ok=True)
+    log_dir = PERSIST_ROOT / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "modal_export_companion.log"
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[logging.StreamHandler(), logging.FileHandler(log_file, encoding="utf-8")],
+        force=True,
+    )
+    logger = logging.getLogger("parame.modal_finish")
+
+    import torch
+
+    from ml.colab.sync import HFHubSync
+    from ml.export.export_onnx import (
+        export_companion_suite,
+        export_dyadic_student_suite,
+        load_companion_from_checkpoint,
+        load_student_from_checkpoint,
+    )
+    from ml.export.verify_onnx import publish_model_artifacts, verify_companion_onnx, verify_dyadic_onnx
+    from ml.training.train_companion import train_companion
+
+    hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
+    model_repo = (os.environ.get("HF_MODEL_REPO") or HF_MODEL_REPO).strip()
+    model_sync = HFHubSync(model_repo, hf_token, repo_type="model", private=False) if hf_token else None
+
+    t0 = time.monotonic()
+    committer = _VolumeCommitter(vol, interval_s=120.0)
+    committer.start()
+    summary: dict[str, Any] = {
+        "status": "running",
+        "mode": "finish_best",
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
+        "has_hf_token": bool(hf_token),
+        "persist_root": str(PERSIST_ROOT),
+    }
+
+    try:
+        shards_dir = PERSIST_ROOT / "shards"
+        shard_paths = _download_public_shards(shards_dir, expected_min=83)
+        summary["num_shards"] = len(shard_paths)
+
+        # 1. Export & verify best student checkpoint if not already exported on the persistent volume.
+        best_student_ckpt = PERSIST_ROOT / "checkpoints" / "dyadic_student_v1" / "checkpoint_best.pt"
+        if not best_student_ckpt.exists():
+            raise FileNotFoundError(f"Missing best student checkpoint: {best_student_ckpt}")
+        raw_ckpt = torch.load(best_student_ckpt, map_location="cpu", weights_only=False)
+        s_exp_dir = PERSIST_ROOT / "export" / "student"
+        if (s_exp_dir / "dyadic_brain_int8.onnx").exists() and (s_exp_dir / "verification_report.json").exists():
+            logger.info("Student ONNX suite already exported and verified on volume; skipping re-export.")
+            s_reports = json.loads((s_exp_dir / "verification_report.json").read_text(encoding="utf-8"))
+            summary["student"] = {
+                "source_checkpoint": str(best_student_ckpt),
+                "global_step": raw_ckpt.get("global_step"),
+                "best_val_loss": raw_ckpt.get("best_val_metric"),
+                "cached": True,
+                "onnx_reports": s_reports,
+            }
+        else:
+            logger.info(
+                "Loaded student checkpoint_best.pt | global_step=%s best_val_metric=%s",
+                raw_ckpt.get("global_step"),
+                raw_ckpt.get("best_val_metric"),
+            )
+            student = load_student_from_checkpoint(best_student_ckpt)
+            s_exp = export_dyadic_student_suite(student, s_exp_dir)
+            s_reports = {
+                prec: verify_dyadic_onnx(path, s_exp["hidden_shape"], check_size_gate=(prec == "int8"))
+                for prec, path in s_exp["artifacts"].items()
+            }
+            publish_model_artifacts(
+                s_exp_dir,
+                s_reports,
+                model_sync,
+                remote_subdir="onnx/student",
+                write_readme=True,
+                readme_title="ParaMe Unified Dyadic Browser Avatar Brain",
+            )
+            summary["student"] = {
+                "source_checkpoint": str(best_student_ckpt),
+                "global_step": raw_ckpt.get("global_step"),
+                "best_val_loss": raw_ckpt.get("best_val_metric"),
+                "num_params": student.count_parameters(),
+                "onnx_reports": s_reports,
+            }
+            logger.info("Student ONNX reports: %s", json.dumps({k: {"passed": v.get("passed"), "size_mb": v.get("size_mb"), "latency_ms": v.get("latency_ms_per_frame")} for k, v in s_reports.items()}))
+            committer.commit_now()
+
+        # 2. Train & export lightweight TinyUserEmotionEoT companion (240K params).
+        logger.info("=== PHASE 3: TinyUserEmotionEoT Companion (%d steps) ===", companion_max_steps)
+        c_res = train_companion(
+            "ml/configs/phase3_companion.yaml",
+            shard_paths,
+            PERSIST_ROOT,
+            model_hf_sync=model_sync,
+            max_steps_override=companion_max_steps,
+        )
+        committer.commit_now()
+
+        companion = load_companion_from_checkpoint(c_res["checkpoint_path"])
+        c_exp_dir = PERSIST_ROOT / "export" / "companion"
+        c_exp = export_companion_suite(companion, c_exp_dir)
+        c_reports = {
+            prec: verify_companion_onnx(path, c_exp["hidden_shape"], max_size_mb=3.0 if prec == "int8" else 10.0)
+            for prec, path in c_exp["artifacts"].items()
+        }
+        publish_model_artifacts(
+            c_exp_dir,
+            c_reports,
+            model_sync,
+            remote_subdir="onnx/companion",
+            write_readme=False,
+        )
+        summary["companion"] = {
+            "status": c_res.get("status"),
+            "global_step": c_res.get("global_step"),
+            "num_params": c_res.get("num_params"),
+            "best_val_loss": c_res.get("best_loss"),
+            "final_val": c_res.get("final_val"),
+            "onnx_reports": c_reports,
+        }
+        logger.info("Companion ONNX reports: %s", json.dumps({k: {"passed": v.get("passed"), "size_mb": v.get("size_mb"), "latency_ms": v.get("latency_ms_per_frame")} for k, v in c_reports.items()}))
+
+        summary["status"] = "completed"
+        summary["elapsed_s"] = round(time.monotonic() - t0, 1)
+        summary_path = PERSIST_ROOT / "run_summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        if model_sync and model_sync.enabled:
+            model_sync.upload_file(log_file, "logs/modal_export_companion.log", "publish modal export+companion log")
+            model_sync.upload_file(summary_path, "logs/modal_run_summary.json", "publish modal run summary")
+        logger.info("=== FINISH_BEST COMPLETE in %.1fs ===", summary["elapsed_s"])
+        return summary
+    except Exception as exc:
+        summary["status"] = "failed"
+        summary["error"] = f"{type(exc).__name__}: {exc}"
+        summary["elapsed_s"] = round(time.monotonic() - t0, 1)
+        (PERSIST_ROOT / "run_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        logger.exception("finish_best_and_companion failed")
+        raise
+    finally:
+        committer.stop()
+
+
 @app.local_entrypoint()
 def main(
+    mode: str = "finish_best",
     student_steps: int = 60000,
-    companion_steps: int = 25000,
+    companion_steps: int = 8000,
     skip_ablations: bool = False,
     ablation_steps: int = 2000,
 ) -> None:
-    res = run_dyadic_training.remote(
-        student_max_steps=student_steps,
-        companion_max_steps=companion_steps,
-        run_ablations=not skip_ablations,
-        ablation_eval_steps=ablation_steps,
-    )
+    if mode == "finish_best":
+        res = finish_best_and_companion.remote(companion_max_steps=companion_steps)
+    else:
+        res = run_dyadic_training.remote(
+            student_max_steps=student_steps,
+            companion_max_steps=companion_steps,
+            run_ablations=not skip_ablations,
+            ablation_eval_steps=ablation_steps,
+        )
     print(json.dumps(res, indent=2))
