@@ -45,7 +45,7 @@ AUDIOSEAL_FRAME_SAMPLES_16K = 320
 AUDIOSEAL_FRAME_SAMPLES_24K = 480  # 320 * (24000 / 16000) = exact 20 ms window
 
 QWEN3_TTS_RESOURCE_CONFIG: dict[str, Any] = {
-    "gpu": "L4",
+    "gpu": ["L4", "A10G"],
     "scaledown_window": 300,
     "timeout": 120,
 }
@@ -134,21 +134,43 @@ class ResidualAudioSealStream:
 
 
 def load_audioseal_watermarker() -> WatermarkFrameFn:
-    """Load Meta AudioSeal 0.2 causal streaming generator (16 kHz, 320-sample frames)."""
+    """Load Meta AudioSeal 0.2 causal streaming generator (16 kHz) supporting full-clip or frame calls."""
     import torch  # type: ignore[import-not-found]
     from audioseal import AudioSeal  # type: ignore[import-not-found]
 
-    generator = AudioSeal.load_generator(AUDIOSEAL_MODEL_NAME)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    generator = AudioSeal.load_generator(AUDIOSEAL_MODEL_NAME).to(device)
     generator.eval()
 
-    def _watermark_16k(frame_320: list[float]) -> list[float]:
+    def _watermark_16k(frame_samples: list[float]) -> list[float]:
         with torch.no_grad():
-            wav = torch.tensor(frame_320, dtype=torch.float32).view(1, 1, AUDIOSEAL_FRAME_SAMPLES_16K)
+            wav = torch.tensor(frame_samples, dtype=torch.float32, device=device).view(1, 1, -1)
             wm = generator.get_watermark(wav, sample_rate=AUDIOSEAL_SAMPLE_RATE)
             out = (wav + wm).squeeze(0).squeeze(0).cpu().tolist()
         return [float(x) for x in out]
 
+    _watermark_16k.supports_batch = True  # type: ignore[attr-defined]
     return _watermark_16k
+
+
+def apply_residual_audioseal_24k(
+    samples_24k: list[float],
+    watermark_fn: WatermarkFrameFn,
+) -> list[float]:
+    """Apply AudioSeal 16 kHz residual watermark onto 24 kHz audio (preserving >8 kHz sibilance)."""
+    if not samples_24k:
+        return []
+    if getattr(watermark_fn, "supports_batch", False):
+        in_16k = _downsample_24k_to_16k(samples_24k)
+        wm_16k = watermark_fn(in_16k)
+        residual_16k = [wm_16k[i] - in_16k[i] for i in range(len(in_16k))]
+        residual_24k = _upsample_16k_to_24k(residual_16k, len(samples_24k))
+        return [
+            max(-1.0, min(1.0, samples_24k[i] + residual_24k[i]))
+            for i in range(len(samples_24k))
+        ]
+    wm_stream = ResidualAudioSealStream(watermark_fn)
+    return wm_stream.push_24k(samples_24k) + wm_stream.flush_eos()
 
 
 def _load_qwen3tts_model(
@@ -160,6 +182,10 @@ def _load_qwen3tts_model(
     import torch  # type: ignore[import-not-found]
     from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
     from qwen_tts import Qwen3TTSModel  # type: ignore[import-not-found]
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     target_dir = Path(model_dir)
     sentinel_path = target_dir / QWEN3_TTS_SENTINEL_FILE
@@ -179,6 +205,7 @@ def _load_qwen3tts_model(
         str(target_dir),
         device_map="cuda:0",
         dtype=torch.bfloat16,
+        attn_implementation="sdpa",
     )
 
 
@@ -189,6 +216,42 @@ def _samples_to_pcm16(samples: list[float]) -> bytes:
     return array.array("h", (int(round(s * 32767.0)) for s in clamped)).tobytes()
 
 
+_PROMPT_CACHE_MAX = 8
+_prompt_cache_lock = __import__("threading").Lock()
+_prompt_cache: "dict[str, Any]" = {}
+
+
+def _get_or_create_voice_prompt(engine: Any, primary_ref: ReferenceClip) -> Any | None:
+    """Cache precomputed Qwen3-TTS voice clone prompts keyed by ref audio + transcript hash."""
+    if not callable(getattr(engine, "create_voice_clone_prompt", None)):
+        return None
+    import hashlib
+
+    key = hashlib.sha256(
+        primary_ref.wav_bytes + b"\x00" + (primary_ref.transcript or "").encode("utf-8")
+    ).hexdigest()
+    with _prompt_cache_lock:
+        cached = _prompt_cache.get(key)
+        if cached is not None:
+            return cached
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(primary_ref.wav_bytes)
+        ref_path = Path(tmp.name)
+    try:
+        prompt = engine.create_voice_clone_prompt(
+            ref_audio=str(ref_path),
+            ref_text=primary_ref.transcript or None,
+            x_vector_only_mode=not bool(primary_ref.transcript),
+        )
+    finally:
+        ref_path.unlink(missing_ok=True)
+    with _prompt_cache_lock:
+        if len(_prompt_cache) >= _PROMPT_CACHE_MAX:
+            _prompt_cache.pop(next(iter(_prompt_cache)))
+        _prompt_cache[key] = prompt
+    return prompt
+
+
 def _run_qwen3tts_backend(
     engine: Any,
     refs: Sequence[ReferenceClip],
@@ -197,20 +260,28 @@ def _run_qwen3tts_backend(
     *,
     watermark_fn: WatermarkFrameFn | None = None,
 ) -> tuple[bytes, str, int]:
-    """Run Qwen3-TTS zero-shot cloning, optional residual AudioSeal, and encode Ogg/Opus."""
+    """Run Qwen3-TTS zero-shot cloning (cached prompt), optional residual AudioSeal, and encode Ogg/Opus."""
     primary_ref = refs[0]
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        tmp.write(primary_ref.wav_bytes)
-        ref_path = Path(tmp.name)
-    try:
+    voice_prompt = _get_or_create_voice_prompt(engine, primary_ref)
+    if voice_prompt is not None:
         wavs, sr = engine.generate_voice_clone(
             text=clean_text,
             language=language or "English",
-            ref_audio=str(ref_path),
-            ref_text=primary_ref.transcript or None,
+            voice_clone_prompt=voice_prompt,
         )
-    finally:
-        ref_path.unlink(missing_ok=True)
+    else:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp.write(primary_ref.wav_bytes)
+            ref_path = Path(tmp.name)
+        try:
+            wavs, sr = engine.generate_voice_clone(
+                text=clean_text,
+                language=language or "English",
+                ref_audio=str(ref_path),
+                ref_text=primary_ref.transcript or None,
+            )
+        finally:
+            ref_path.unlink(missing_ok=True)
 
     if not wavs:
         raise RuntimeError("Qwen3-TTS produced empty audio")
@@ -221,8 +292,7 @@ def _run_qwen3tts_backend(
         raise RuntimeError("Qwen3-TTS returned zero samples")
 
     if watermark_fn is not None and sample_rate == QWEN3_TTS_SAMPLE_RATE:
-        wm_stream = ResidualAudioSealStream(watermark_fn)
-        samples = wm_stream.push_24k(samples) + wm_stream.flush_eos()
+        samples = apply_residual_audioseal_24k(samples, watermark_fn)
 
     limited = soft_limit_pcm_float(samples)
     if not isinstance(limited, list):
@@ -309,8 +379,8 @@ def build_qwen3tts_image(modal_mod: Any):
             "pip install --no-cache-dir /opt/qwen3-tts",
         )
         .pip_install(
-            "torch>=2.4.0",
-            "torchaudio>=2.4.0",
+            "torch>=2.7,<2.9",
+            "torchaudio>=2.7,<2.9",
             "audioseal>=0.2.0",
             "boto3>=1.35.0",
             "fastapi>=0.115.0",
@@ -319,6 +389,9 @@ def build_qwen3tts_image(modal_mod: Any):
             "pydantic>=2.7.0",
             "soundfile>=0.12.1",
             "numpy>=1.26.0",
+        )
+        .run_commands(
+            "python -c \"import torch; from audioseal import AudioSeal; assert hasattr(torch.jit, 'script'); print('QWEN3_AUDIOSEAL_OK', torch.__version__)\"",
         )
         .add_local_python_source("gpu")
     )
@@ -412,6 +485,41 @@ def create_qwen3tts_app(service: Qwen3TTSService | None = None):
     return app
 
 
+def _warmup_qwen3tts_runtime(engine: Any, watermark_fn: WatermarkFrameFn | None) -> None:
+    """Best-effort one-time CUDA/cuDNN + AudioSeal warmup so turn 1 avoids JIT stalls."""
+    try:
+        import math
+        import struct
+        import wave
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            wav_path = Path(tmp.name)
+        try:
+            sr = QWEN3_TTS_SAMPLE_RATE
+            frames = struct.pack(
+                f"<{sr}h",
+                *(int(4000 * math.sin(2.0 * math.pi * 220.0 * i / sr)) for i in range(sr)),
+            )
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(frames)
+            engine.generate_voice_clone(
+                text="Hi.",
+                language="English",
+                ref_audio=str(wav_path),
+                ref_text="Hi.",
+                max_new_tokens=8,
+            )
+        finally:
+            wav_path.unlink(missing_ok=True)
+        if watermark_fn is not None:
+            apply_residual_audioseal_24k([0.0] * 2400, watermark_fn)
+    except Exception as exc:
+        logger.warning("Qwen3-TTS warmup skipped: %s", type(exc).__name__)
+
+
 def start_qwen3tts_service(volume: Any | None = None) -> Qwen3TTSService:
     """Initialize Qwen3-TTS L4 runtime + optional AudioSeal watermarker inside Modal container."""
     t0 = time.monotonic()
@@ -419,6 +527,7 @@ def start_qwen3tts_service(volume: Any | None = None) -> Qwen3TTSService:
     audioseal_enabled = os.environ.get("AUDIOSEAL_ENABLED", "1").strip() not in ("0", "false", "no")
     engine = _load_qwen3tts_model(model_dir, volume=volume)
     watermark_fn = load_audioseal_watermarker() if audioseal_enabled else None
+    _warmup_qwen3tts_runtime(engine, watermark_fn)
     cold_ms = int(round((time.monotonic() - t0) * 1000.0))
     return Qwen3TTSService(
         ref_cache=ReferenceCache(),

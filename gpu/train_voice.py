@@ -73,10 +73,20 @@ TOP_SPEECH_REFS = 3
 SING_REF_MAX_SECONDS = 20.0
 MIN_SINGING_SECONDS_FOR_RVC = 180.0
 PIPER_SAMPLE_RATE = 22050
-TARGET_LUFS = -20.0
+TARGET_LUFS = -19.0
+STUDIO_AUDIO_FILTER = (
+    f"highpass=f=80,afftdn=nr=10:nf=-50:tn=1,"
+    f"loudnorm=I={TARGET_LUFS}:TP=-1.5:LRA=11,"
+    "alimiter=limit=0.89:attack=5:release=50"
+)
+T1_REF_SAMPLE_RATE = 24000
 MAX_PIPER_EPOCHS = 120
 RVC_EPOCHS = 200
 SUBPROCESS_TIMEOUT_SECONDS = 3600
+GROQ_WHISPER_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+MAX_SEGMENT_SECONDS = 12.0
+MIN_SEGMENT_SECONDS = 1.5
 
 PIPELINE_STAGES: tuple[str, ...] = (
     "consent_check",
@@ -101,6 +111,7 @@ EmbedderFn = Callable[[Path], Sequence[float]]
 WebhookFn = Callable[[str, dict[str, Any]], Any]
 ConsentVerifyFn = Callable[[str, dict[str, Any], str | None], Any]
 BaseCheckpointDownloaderFn = Callable[[Path], bool]
+TranscriberFn = Callable[[Path], dict[str, Any] | None]
 
 
 class ConsentMismatchError(RuntimeError):
@@ -418,14 +429,9 @@ def _emit_webhook(
     webhook_fn(url, body)
 
 
-def _preprocess_wav_for_piper(src: Path, dst: Path, runner: RunnerFn) -> None:
-    """Resample to 22.05 kHz mono, trim silence, and normalize loudness to -20 LUFS."""
+def _clean_wav_studio(src: Path, dst: Path, sample_rate: int, runner: RunnerFn) -> None:
+    """Highpass, gently denoise, loudness-normalize (-19 LUFS), and peak-limit without clipping quiet speech."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    af_chain = (
-        "silenceremove=start_periods=1:start_threshold=-45dB:detection=peak,"
-        "areverse,silenceremove=start_periods=1:start_threshold=-45dB:detection=peak,areverse,"
-        f"loudnorm=I={TARGET_LUFS}:TP=-1.5:LRA=11"
-    )
     runner(
         [
             "ffmpeg",
@@ -437,13 +443,230 @@ def _preprocess_wav_for_piper(src: Path, dst: Path, runner: RunnerFn) -> None:
             "-ac",
             "1",
             "-ar",
-            str(PIPER_SAMPLE_RATE),
+            str(sample_rate),
             "-af",
-            af_chain,
+            STUDIO_AUDIO_FILTER,
             str(dst),
         ],
         None,
     )
+
+
+def _preprocess_wav_for_piper(src: Path, dst: Path, runner: RunnerFn) -> None:
+    """Resample to 22.05 kHz mono with studio denoise, normalization, and peak limiting."""
+    _clean_wav_studio(src, dst, PIPER_SAMPLE_RATE, runner)
+
+
+def _slice_wav_segment(
+    src: Path,
+    dst: Path,
+    start_s: float,
+    end_s: float,
+    sample_rate: int,
+    runner: RunnerFn,
+) -> None:
+    """Extract and studio-clean a timestamped speech segment into a mono WAV."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dur_s = max(0.2, float(end_s) - float(start_s))
+    runner(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{max(0.0, float(start_s)):.3f}",
+            "-t",
+            f"{dur_s:.3f}",
+            "-i",
+            str(src),
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "-af",
+            STUDIO_AUDIO_FILTER,
+            str(dst),
+        ],
+        None,
+    )
+
+
+def _split_long_segment(
+    start_s: float,
+    end_s: float,
+    text: str,
+    *,
+    words: Sequence[dict[str, Any]] | None = None,
+    min_s: float = MIN_SEGMENT_SECONDS,
+    max_s: float = MAX_SEGMENT_SECONDS,
+) -> list[tuple[float, float, str]]:
+    """Split an overlong Whisper segment (> max_s) cleanly on word/punctuation boundaries."""
+    dur = end_s - start_s
+    if dur <= max_s:
+        return [(start_s, end_s, text)] if dur >= min_s else []
+
+    if words:
+        span_words = []
+        for w in words:
+            try:
+                ws = float(w["start"])
+                we = float(w["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            wtxt = str(w.get("word") or "").strip()
+            if not wtxt or we <= start_s - 0.1 or ws >= end_s + 0.1:
+                continue
+            span_words.append((max(start_s, ws), min(end_s, we), wtxt))
+        if span_words:
+            parts: list[tuple[float, float, str]] = []
+            buf: list[tuple[float, float, str]] = []
+            for idx, item in enumerate(span_words):
+                buf.append(item)
+                buf_dur = buf[-1][1] - buf[0][0]
+                is_punct = item[2].endswith((".", "?", "!", ",", ";"))
+                next_gap = (span_words[idx + 1][0] - item[1]) if idx + 1 < len(span_words) else 9.0
+                if buf_dur >= max_s or (buf_dur >= 6.0 and (is_punct or next_gap >= 0.25)):
+                    seg_txt = " ".join(x[2] for x in buf).replace("|", " ").strip()
+                    if seg_txt and (buf[-1][1] - buf[0][0]) >= min_s:
+                        parts.append((buf[0][0], buf[-1][1], seg_txt))
+                    buf = []
+            if buf:
+                seg_txt = " ".join(x[2] for x in buf).replace("|", " ").strip()
+                buf_dur = buf[-1][1] - buf[0][0]
+                if seg_txt and buf_dur >= min_s:
+                    parts.append((buf[0][0], buf[-1][1], seg_txt))
+                elif seg_txt and parts and (buf[-1][1] - parts[-1][0]) <= max_s + 3.0:
+                    parts[-1] = (parts[-1][0], buf[-1][1], f"{parts[-1][2]} {seg_txt}".strip())
+            if parts:
+                return parts
+
+    # Fallback: split proportionally by whitespace/punctuation when word timestamps are absent.
+    tokens = text.split()
+    if len(tokens) < 2:
+        return []
+    n_chunks = max(2, int(math.ceil(dur / max_s)))
+    target_chars = max(1.0, len(text) / n_chunks)
+    total_chars = max(1, len(text))
+    chunks: list[tuple[float, float, str]] = []
+    cur_tokens: list[str] = []
+    chars_before = 0
+    cur_chars = 0
+    for tok in tokens:
+        cur_tokens.append(tok)
+        cur_chars += len(tok) + 1
+        at_punct = tok.endswith((".", "?", "!", ",", ";"))
+        remaining_tokens = len(tokens) - (sum(len(c[2].split()) for c in chunks) + len(cur_tokens))
+        if remaining_tokens > 0 and (cur_chars >= target_chars or (at_punct and cur_chars >= target_chars * 0.7)):
+            seg_txt = " ".join(cur_tokens).strip()
+            s = start_s + dur * (chars_before / total_chars)
+            e = start_s + dur * ((chars_before + cur_chars) / total_chars)
+            if seg_txt and (e - s) >= min_s:
+                chunks.append((s, e, seg_txt))
+            chars_before += cur_chars
+            cur_tokens = []
+            cur_chars = 0
+    if cur_tokens:
+        seg_txt = " ".join(cur_tokens).strip()
+        s = start_s + dur * (chars_before / total_chars)
+        e = end_s
+        if seg_txt and (e - s) >= min_s:
+            chunks.append((s, e, seg_txt))
+    return chunks
+
+
+def _merge_whisper_segments(
+    raw_segments: Sequence[dict[str, Any]],
+    *,
+    words: Sequence[dict[str, Any]] | None = None,
+    min_s: float = MIN_SEGMENT_SECONDS,
+    max_s: float = MAX_SEGMENT_SECONDS,
+) -> list[tuple[float, float, str]]:
+    """Split overlong Whisper segments and merge short adjacent ones into 1.5–12 s utterances."""
+    cleaned: list[tuple[float, float, str]] = []
+    for seg in raw_segments:
+        txt = str(seg.get("text") or "").replace("|", " ").replace("\n", " ").strip()
+        if not txt:
+            continue
+        try:
+            start_s = max(0.0, float(seg["start"]))
+            end_s = float(seg["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end_s <= start_s:
+            continue
+        if (end_s - start_s) > max_s:
+            cleaned.extend(
+                _split_long_segment(
+                    start_s,
+                    end_s,
+                    txt,
+                    words=words,
+                    min_s=min_s,
+                    max_s=max_s,
+                )
+            )
+        else:
+            cleaned.append((start_s, end_s, txt))
+
+    if not cleaned:
+        return []
+
+    merged: list[tuple[float, float, str]] = []
+    cur_start, cur_end, cur_text = cleaned[0]
+    for start_s, end_s, txt in cleaned[1:]:
+        gap_s = max(0.0, start_s - cur_end)
+        combined_dur = end_s - cur_start
+        if (cur_end - cur_start) < 4.5 and gap_s <= 1.2 and combined_dur <= max_s:
+            cur_end = end_s
+            cur_text = f"{cur_text} {txt}".strip()
+        else:
+            if min_s <= (cur_end - cur_start) <= max_s + 2.0:
+                merged.append((cur_start, cur_end, cur_text))
+            cur_start, cur_end, cur_text = start_s, end_s, txt
+    if min_s <= (cur_end - cur_start) <= max_s + 2.0:
+        merged.append((cur_start, cur_end, cur_text))
+    return merged
+
+
+def _default_groq_transcriber(audio_path: Path) -> dict[str, Any] | None:
+    """Best-effort Groq Whisper verbose_json transcription with 429 retry backoff."""
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return None
+    try:
+        import httpx  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    wav_bytes = audio_path.read_bytes()
+    for attempt in range(3):
+        try:
+            resp = httpx.post(
+                GROQ_WHISPER_URL,
+                headers={"Authorization": f"Bearer {api_key}"},
+                files=[
+                    ("file", (audio_path.name, wav_bytes, "audio/wav")),
+                    ("model", (None, GROQ_WHISPER_MODEL)),
+                    ("response_format", (None, "verbose_json")),
+                    ("timestamp_granularities[]", (None, "segment")),
+                    ("timestamp_granularities[]", (None, "word")),
+                ],
+                timeout=90.0,
+            )
+            if resp.status_code == 429 and attempt < 2:
+                time.sleep(8.0 * (attempt + 1))
+                continue
+            if resp.status_code != 200:
+                logger.warning("Groq Whisper transcription returned %s for %s", resp.status_code, audio_path.name)
+                return None
+            return resp.json()
+        except Exception as exc:
+            logger.warning("Groq Whisper transcription error for %s: %s", audio_path.name, type(exc).__name__)
+            if attempt < 2:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+    return None
 
 
 def _trim_sing_ref_wav(src: Path, dst: Path, duration_s: float, runner: RunnerFn) -> Path:
@@ -500,6 +723,7 @@ def run_train_voice_pipeline(
     webhook_fn: WebhookFn | None = None,
     consent_verify_fn: ConsentVerifyFn | None = None,
     base_checkpoint_downloader: BaseCheckpointDownloaderFn | None = None,
+    transcriber: TranscriberFn | None = None,
     volume: Any | None = None,
     workdir: Path | None = None,
     weights_dir: Path | None = None,
@@ -546,6 +770,11 @@ def run_train_voice_pipeline(
         base_checkpoint_downloader
         if base_checkpoint_downloader is not None
         else _default_base_checkpoint_downloader
+    )
+    asr_transcriber: TranscriberFn | None = (
+        transcriber
+        if transcriber is not None
+        else (_default_groq_transcriber if runner is None else None)
     )
     sampler = rng if rng is not None else random.Random()
 
@@ -661,16 +890,43 @@ def run_train_voice_pipeline(
                     handle,
                 )
 
-        # 2. Reference selection (top 3 speech refs -> t1_ref, cleanest singing ref -> seed_vc_ref)
+        # 2. Reference selection (top 3 speech refs -> studio-cleaned 24 kHz t1_ref, cleanest singing ref -> seed_vc_ref)
         _report_stage("picking_refs", {"consent_cosine": round(mean_cosine, 4)})
         top_speech = rank_speech_takes(speech_takes, limit=TOP_SPEECH_REFS)
         ref_pairs = s1mini_ref_keys(handle, count=len(top_speech))
         t1_ref_keys: list[str] = []
         speech_index_by_key = {key: idx for idx, key in enumerate(speech_keys)}
-        for take, (wav_key, txt_key) in zip(top_speech, ref_pairs):
+        clean_ref_dir = root_dir / "refs_clean"
+        asr_cache: dict[int, dict[str, Any] | None] = {}
+        precomputed_asr = payload.get("asr_by_key") if isinstance(payload.get("asr_by_key"), dict) else {}
+
+        def _get_asr(src_idx: int) -> dict[str, Any] | None:
+            if src_idx in asr_cache:
+                return asr_cache[src_idx]
+            take_key = str(speech_takes[src_idx].get("r2_key") or "")
+            if take_key and isinstance(precomputed_asr.get(take_key), dict):
+                asr_cache[src_idx] = precomputed_asr[take_key]
+                return asr_cache[src_idx]
+            if asr_transcriber is None:
+                return None
+            asr_cache[src_idx] = asr_transcriber(downloaded_speech[src_idx])
+            return asr_cache[src_idx]
+
+        for ref_i, (take, (wav_key, txt_key)) in enumerate(zip(top_speech, ref_pairs)):
             src_idx = speech_index_by_key[take["r2_key"]]
-            wav_bytes = downloaded_speech[src_idx].read_bytes()
-            txt_bytes = str(take.get("transcript") or "").strip().encode("utf-8")
+            cleaned_ref_path = clean_ref_dir / f"ref_{ref_i + 1}.wav"
+            _clean_wav_studio(downloaded_speech[src_idx], cleaned_ref_path, T1_REF_SAMPLE_RATE, exec_runner)
+            wav_bytes = cleaned_ref_path.read_bytes()
+            ref_transcript = str(take.get("transcript") or "").strip()
+            prompt_id = str(take.get("prompt_id") or "")
+            # Only transcribe free-form interview takes or missing transcripts; exact-script
+            # takes keep canonical text so ASR typos never corrupt rare words or homophones.
+            if not ref_transcript or prompt_id.startswith("interview_"):
+                asr_res = _get_asr(src_idx)
+                asr_text = str((asr_res or {}).get("text") or "").strip()
+                if asr_text:
+                    ref_transcript = asr_text
+            txt_bytes = ref_transcript.encode("utf-8")
             storage.put_bytes(storage.private_bucket, wav_key, wav_bytes, content_type="audio/wav")
             storage.put_bytes(storage.private_bucket, txt_key, txt_bytes, content_type="text/plain; charset=utf-8")
             t1_ref_keys.append(wav_key)
@@ -707,22 +963,58 @@ def run_train_voice_pipeline(
         piper_epochs = adaptive_piper_epochs(speech_duration_s)
         _report_stage("training_piper", {"piper_epochs": piper_epochs})
 
-        # Prefer exact-script takes for Piper alignment whenever >= 3 exist, because
-        # free-form interview answers carry question text rather than spoken transcripts.
-        exact_indices = [
-            idx
-            for idx, take in enumerate(speech_takes)
-            if not str(take.get("prompt_id") or "").startswith("interview_")
-        ]
-        piper_indices = exact_indices if len(exact_indices) >= 3 else list(range(len(speech_takes)))
-        piper_takes = [speech_takes[idx] for idx in piper_indices]
-
+        # Build studio-cleaned, verbatim-aligned Piper training dataset.
+        # For free-form interview_* takes, transcribe + segment via Whisper when available
+        # so ~80% of recorded creator speech is preserved instead of discarded.
         piper_wav_dir = root_dir / "piper_dataset" / "wavs"
         piper_wavs: list[Path] = []
-        for out_idx, src_idx in enumerate(piper_indices):
-            out_wav = piper_wav_dir / f"utt_{out_idx:04d}.wav"
+        piper_takes: list[dict[str, Any]] = []
+        utt_idx = 0
+
+        for src_idx, take in enumerate(speech_takes):
+            prompt_id = str(take.get("prompt_id") or "")
+            is_interview = prompt_id.startswith("interview_")
+            asr_res = _get_asr(src_idx) if is_interview else None
+
+            if is_interview:
+                segs = _merge_whisper_segments(
+                    list((asr_res or {}).get("segments") or []),
+                    words=list((asr_res or {}).get("words") or []) or None,
+                )
+                if segs:
+                    for start_s, end_s, seg_text in segs:
+                        out_wav = piper_wav_dir / f"utt_{utt_idx:04d}.wav"
+                        _slice_wav_segment(
+                            downloaded_speech[src_idx],
+                            out_wav,
+                            start_s,
+                            end_s,
+                            PIPER_SAMPLE_RATE,
+                            exec_runner,
+                        )
+                        piper_wavs.append(out_wav)
+                        piper_takes.append({**take, "transcript": seg_text})
+                        utt_idx += 1
+                    continue
+                # Fallback: keep interview takes only if we lack >= 3 exact-script takes.
+                exact_count = sum(
+                    1 for t in speech_takes if not str(t.get("prompt_id") or "").startswith("interview_")
+                )
+                if exact_count >= 3:
+                    continue
+
+            transcript = str(take.get("transcript") or "").strip()
+            if not transcript and asr_transcriber is not None:
+                fallback_asr = _get_asr(src_idx)
+                transcript = str((fallback_asr or {}).get("text") or "").strip()
+            out_wav = piper_wav_dir / f"utt_{utt_idx:04d}.wav"
             _preprocess_wav_for_piper(downloaded_speech[src_idx], out_wav, exec_runner)
             piper_wavs.append(out_wav)
+            piper_takes.append({**take, "transcript": transcript})
+            utt_idx += 1
+
+        if not piper_takes:
+            raise RuntimeError("No valid speech utterances prepared for Piper training")
 
         metadata_csv = root_dir / "piper_dataset" / "metadata.csv"
         _write_piper_metadata(piper_takes, piper_wavs, metadata_csv)
@@ -743,8 +1035,8 @@ def run_train_voice_pipeline(
         piper_export_dir.mkdir(parents=True, exist_ok=True)
         piper_onnx_path = piper_export_dir / "model.onnx"
         piper_json_path = piper_export_dir / "model.onnx.json"
-        piper_batch_size = max(1, min(16, len(piper_takes)))
-        piper_num_test = 1 if len(piper_takes) >= 2 else 0
+        piper_batch_size = max(1, min(8, len(piper_takes)))
+        piper_num_test = max(1, min(3, len(piper_takes) // 10)) if len(piper_takes) >= 2 else 0
 
         exec_runner(
             [

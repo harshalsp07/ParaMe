@@ -45,8 +45,8 @@ OPUS_MEDIA_TYPE = "audio/ogg; codecs=opus"
 MP3_MEDIA_TYPE = "audio/mpeg"
 
 _WS_COLLAPSE_RE = re.compile(r"\s+")
-_MODAL_T1_TIMEOUT = httpx.Timeout(connect=1.8, read=12.0, write=3.0, pool=1.8)
-_MODAL_T2_TIMEOUT = httpx.Timeout(connect=2.0, read=10.0, write=3.0, pool=2.0)
+_MODAL_T1_TIMEOUT = httpx.Timeout(connect=1.8, read=25.0, write=3.0, pool=1.8)
+_MODAL_T2_TIMEOUT = httpx.Timeout(connect=2.0, read=20.0, write=3.0, pool=2.0)
 _WARM_TRIGGER_TIMEOUT = httpx.Timeout(connect=1.5, read=2.5, write=1.5, pool=1.5)
 
 _modal_clients: dict[tuple[str, int], httpx.AsyncClient] = {}
@@ -241,13 +241,24 @@ def _internal_headers() -> dict[str, str]:
     return {"X-Internal-Secret": secret} if secret else {}
 
 
+def _active_t1_env_var() -> str:
+    """Return the env var holding the active Modal T1 endpoint URL."""
+    t1_pref = os.environ.get("VOICE_T1_PROVIDER", "").strip().lower()
+    if t1_pref in ("qwen3tts", "modal_qwen3tts") or (
+        not os.environ.get("MODAL_S1MINI_URL", "").strip()
+        and os.environ.get("MODAL_QWEN3TTS_URL", "").strip()
+    ):
+        return "MODAL_QWEN3TTS_URL"
+    return "MODAL_S1MINI_URL"
+
+
 async def t1_endpoint_warm(
     timeout_s: float = T1_WARM_TIMEOUT_S,
     *,
     client: httpx.AsyncClient | None = None,
 ) -> bool:
-    """Return True if the Modal speak_s1mini endpoint responds healthy within timeout."""
-    base_url = os.environ.get("MODAL_S1MINI_URL", "").strip().rstrip("/")
+    """Return True if the active Modal T1 endpoint responds healthy within timeout."""
+    base_url = os.environ.get(_active_t1_env_var(), "").strip().rstrip("/")
     if not base_url:
         return False
 
@@ -278,9 +289,15 @@ async def t1_endpoint_warm(
 
 async def _default_trigger_warm(tier: Tier) -> bool:
     if tier == "t1":
-        base_url = os.environ.get("MODAL_S1MINI_URL", "").strip().rstrip("/")
+        base_url = os.environ.get(_active_t1_env_var(), "").strip().rstrip("/")
     elif tier == "t2":
-        base_url = os.environ.get("MODAL_PIPER_URL", "").strip().rstrip("/")
+        use_kokoro = (
+            os.environ.get("VOICE_T2_PROVIDER", "").strip().lower() == "kokoro"
+            and bool(os.environ.get("MODAL_KOKORO_URL", "").strip())
+        )
+        base_url = os.environ.get(
+            "MODAL_KOKORO_URL" if use_kokoro else "MODAL_PIPER_URL", ""
+        ).strip().rstrip("/")
     else:
         return False
 
@@ -848,17 +865,8 @@ class TTSRouter:
             if tier == "t1":
                 if self._t1_synth_fn is not None:
                     return await self._t1_synth_fn(handle, version, clean_text)
-                t1_env = (
-                    "MODAL_QWEN3TTS_URL"
-                    if os.environ.get("VOICE_T1_PROVIDER", "").strip().lower() == "qwen3tts"
-                    or (
-                        not os.environ.get("MODAL_S1MINI_URL", "").strip()
-                        and os.environ.get("MODAL_QWEN3TTS_URL", "").strip()
-                    )
-                    else "MODAL_S1MINI_URL"
-                )
                 return await _default_synth_modal(
-                    t1_env,
+                    _active_t1_env_var(),
                     handle,
                     version,
                     clean_text,

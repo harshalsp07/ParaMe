@@ -584,7 +584,7 @@ def test_app_config_and_pinned_shas():
     from gpu.speak_s1mini import FISH_SPEECH_COMMIT_SHA, FISH_SPEECH_REPO_URL
 
     assert gpu_app.PIPER_CONFIG == {"cpu": 2.0, "memory": 1024, "scaledown_window": 300}
-    assert gpu_app.S1MINI_CONFIG == {"gpu": "L4", "scaledown_window": 300}
+    assert gpu_app.S1MINI_CONFIG == {"gpu": ["L4", "A10G"], "scaledown_window": 300}
     assert PIPER_REPO_URL == "https://github.com/OHF-Voice/piper1-gpl.git"
     assert FISH_SPEECH_REPO_URL == "https://github.com/fishaudio/fish-speech.git"
     assert HEX40_RE.match(PIPER_COMMIT_SHA), f"Expected 40-char SHA, got {PIPER_COMMIT_SHA!r}"
@@ -1022,3 +1022,52 @@ def test_encode_pcm_to_ogg_opus_uses_high_quality_48khz_opus(monkeypatch):
     assert cmd[cmd.index("-application") + 1] == "audio"
     ar_values = [cmd[i + 1] for i, token in enumerate(cmd) if token == "-ar"]
     assert "24000" in ar_values and ar_values[-1] == "48000"
+
+
+def test_apply_residual_audioseal_24k_batch_and_stream_paths():
+    from gpu.speak_qwen3tts import apply_residual_audioseal_24k
+
+    samples_24k = [0.25 * ((i % 7) - 3) / 3.0 for i in range(960)]
+    calls: list[int] = []
+
+    def _batch_wm(xs: list[float]) -> list[float]:
+        calls.append(len(xs))
+        return [x + 0.01 for x in xs]
+
+    _batch_wm.supports_batch = True  # type: ignore[attr-defined]
+    out_batch = apply_residual_audioseal_24k(samples_24k, _batch_wm)
+    assert calls == [640]
+    assert len(out_batch) == 960
+    assert abs(out_batch[100] - (samples_24k[100] + 0.01)) < 1e-6
+
+    stream_calls: list[int] = []
+
+    def _stream_wm(xs: list[float]) -> list[float]:
+        stream_calls.append(len(xs))
+        return [x + 0.01 for x in xs]
+
+    out_stream = apply_residual_audioseal_24k(samples_24k, _stream_wm)
+    assert stream_calls == [320, 320]
+    assert len(out_stream) == 960
+    assert abs(out_stream[100] - (samples_24k[100] + 0.01)) < 1e-6
+
+
+def test_qwen3tts_voice_prompt_cache_reuses_prompt():
+    from gpu.speak_qwen3tts import _get_or_create_voice_prompt, _prompt_cache
+    from gpu.speak_s1mini import ReferenceClip
+
+    _prompt_cache.clear()
+    calls = 0
+
+    class _FakeEngine:
+        def create_voice_clone_prompt(self, **_kwargs: Any) -> dict[str, str]:
+            nonlocal calls
+            calls += 1
+            return {"id": f"prompt-{calls}"}
+
+    clip = ReferenceClip(index=1, wav_bytes=b"RIFFuniq", transcript="Hello world.")
+    eng = _FakeEngine()
+    p1 = _get_or_create_voice_prompt(eng, clip)
+    p2 = _get_or_create_voice_prompt(eng, clip)
+    assert p1 == p2 == {"id": "prompt-1"}
+    assert calls == 1

@@ -25,6 +25,7 @@ from gpu.common import (
     encode_pcm_to_ogg_opus,
     make_internal_secret_dependency,
     piper_model_keys,
+    soft_limit_pcm_float,
     validate_handle,
     validate_text,
     validate_version,
@@ -437,9 +438,24 @@ def _default_synth_backend(
             phonemes.extend(str(sym) for sym in row)
 
     pcm_chunks: list[bytes] = []
+    syn_config = None
+    try:
+        from piper_tts import SynthesisConfig  # type: ignore[import-not-found]
+
+        noise_scale = float(os.environ.get("PIPER_NOISE_SCALE", "0.55"))
+        noise_w_scale = float(os.environ.get("PIPER_NOISE_W_SCALE", "0.65"))
+        syn_config = SynthesisConfig(noise_scale=noise_scale, noise_w_scale=noise_w_scale)
+    except Exception:
+        syn_config = None
+
     # Prefer Piper's synthesize() stream when available (piper1-gpl yields AudioChunk objects).
     if hasattr(voice, "synthesize"):
-        for chunk in voice.synthesize(clean_text):
+        synth_iter = (
+            voice.synthesize(clean_text, syn_config=syn_config)
+            if syn_config is not None
+            else voice.synthesize(clean_text)
+        )
+        for chunk in synth_iter:
             raw = getattr(chunk, "audio_int16_bytes", None)
             if raw is None and isinstance(chunk, (bytes, bytearray)):
                 raw = bytes(chunk)
@@ -458,6 +474,16 @@ def _default_synth_backend(
     pcm_bytes = b"".join(pcm_chunks)
     if not pcm_bytes:
         raise RuntimeError("Piper produced empty audio")
+
+    # Apply -1 dBTP soft limiter so hot Piper peaks never hard-clip during Opus encoding.
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        arr = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
+        limited = soft_limit_pcm_float(arr)
+        pcm_bytes = np.clip(np.rint(limited * 32767.0), -32767, 32767).astype("<i2").tobytes()
+    except ImportError:
+        pass
 
     total_samples = len(pcm_bytes) // 2
     duration_ms = max(0, int(round(total_samples / sample_rate * 1000.0)))

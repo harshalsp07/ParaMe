@@ -178,6 +178,11 @@ def build_kokoro_image(modal_mod: Any):
             "pydantic>=2.7.0",
             "soundfile>=0.12.1",
         )
+        .run_commands(
+            # Pin torch/torchaudio < 2.9 because AudioSeal imports @torch.jit.script (removed in torch 2.13+).
+            "pip install --no-cache-dir --force-reinstall 'torch>=2.7,<2.9' 'torchaudio>=2.7,<2.9'",
+            "python -c \"import torch; from audioseal import AudioSeal; assert hasattr(torch.jit, 'script'); print('KOKORO_AUDIOSEAL_OK', torch.__version__)\"",
+        )
         .add_local_python_source("gpu")
     )
 

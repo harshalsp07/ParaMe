@@ -1509,3 +1509,66 @@ def test_default_base_checkpoint_downloader_defaults_to_piper_dataset(monkeypatc
         "filename": "en/en_US/lessac/medium/epoch=2164-step=1355540.ckpt",
         "repo_type": "dataset",
     }
+
+
+def test_merge_whisper_segments_splits_overlong_segments_with_and_without_words():
+    from gpu import train_voice
+
+    words = []
+    t = 0.0
+    for i in range(40):
+        txt = f"word{i}." if i in (9, 19, 29, 39) else f"word{i}"
+        words.append({"start": t, "end": t + 0.7, "word": txt})
+        t += 0.74
+    long_text = " ".join(w["word"] for w in words)
+    segs = train_voice._merge_whisper_segments(
+        [{"start": 0.0, "end": t, "text": long_text}],
+        words=words,
+        min_s=1.5,
+        max_s=12.0,
+    )
+    assert len(segs) >= 3
+    for s, e, txt in segs:
+        assert 1.5 <= (e - s) <= 14.0
+        assert txt
+
+    segs_no_words = train_voice._merge_whisper_segments(
+        [{"start": 25.0, "end": 54.44, "text": long_text}],
+        min_s=1.5,
+        max_s=12.0,
+    )
+    assert len(segs_no_words) >= 3
+    total_dur = sum(e - s for s, e, _ in segs_no_words)
+    assert total_dur > 25.0
+
+
+def test_default_groq_transcriber_encodes_httpx_multipart_properly(monkeypatch, tmp_path):
+    import types
+    from gpu import train_voice
+
+    wav = tmp_path / "clip.wav"
+    wav.write_bytes(b"RIFFtest")
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    seen: dict[str, Any] = {}
+
+    fake_httpx = types.ModuleType("httpx")
+
+    def _fake_post(url: str, **kwargs: Any) -> Any:
+        seen["url"] = url
+        seen["kwargs"] = kwargs
+        return SimpleNamespace(status_code=200, json=lambda: {"text": "ok", "segments": [], "words": []})
+
+    fake_httpx.post = _fake_post  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+
+    res = train_voice._default_groq_transcriber(wav)
+    assert res == {"text": "ok", "segments": [], "words": []}
+    assert "data" not in seen["kwargs"]
+    field_names = [item[0] for item in seen["kwargs"]["files"]]
+    assert field_names == [
+        "file",
+        "model",
+        "response_format",
+        "timestamp_granularities[]",
+        "timestamp_granularities[]",
+    ]

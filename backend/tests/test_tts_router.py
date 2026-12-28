@@ -1085,3 +1085,38 @@ async def test_t3_cache_does_not_collide_across_different_voices():
     assert res_default_2.cached is True
     assert res_default_2.audio == f"{DEFAULT_EDGE_VOICE}:Same text".encode("utf-8")
 
+
+async def test_t1_provider_routing_and_warm_respect_qwen3tts(monkeypatch):
+    from services import tts
+
+    monkeypatch.setenv("VOICE_T1_PROVIDER", "qwen3tts")
+    monkeypatch.setenv("MODAL_S1MINI_URL", "https://s1mini.example.test")
+    monkeypatch.setenv("MODAL_QWEN3TTS_URL", "https://qwen3.example.test")
+    monkeypatch.setenv("INTERNAL_API_SECRET", "internal-tok")
+    assert tts._active_t1_env_var() == "MODAL_QWEN3TTS_URL"
+
+    seen_urls: list[str] = []
+
+    class _FakeClient:
+        def __init__(self, **_kwargs: Any):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args: Any):
+            return None
+
+        async def post(self, url: str, **_kwargs: Any):
+            seen_urls.append(url)
+            return httpx.Response(200, json={"ready": True})
+
+    monkeypatch.setattr(tts.httpx, "AsyncClient", _FakeClient)
+    assert await tts._default_trigger_warm("t1") is True
+    assert seen_urls == ["https://qwen3.example.test/warm"]
+
+    monkeypatch.setenv("VOICE_T2_PROVIDER", "kokoro")
+    monkeypatch.setenv("MODAL_KOKORO_URL", "https://kokoro.example.test")
+    assert await tts._default_trigger_warm("t2") is True
+    assert seen_urls[-1] == "https://kokoro.example.test/warm"
+

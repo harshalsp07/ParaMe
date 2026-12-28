@@ -23,6 +23,7 @@ from services.tts import (
     TTSError,
     TTSRouter,
     Tier,
+    _active_t1_env_var,
     validate_tier,
 )
 
@@ -256,10 +257,15 @@ async def warm_voice(
     target_tier: Tier | None = None
     if snapshot.t1_ref_version is not None:
         allowed, _pct = await budget.allow(db, "modal", T1_EST_COST_CENTS)
-        if allowed and os.environ.get("MODAL_S1MINI_URL", "").strip():
+        if allowed and os.environ.get(_active_t1_env_var(), "").strip():
             target_tier = "t1"
         elif snapshot.t2_piper_version is not None:
-            if not os.environ.get("MODAL_PIPER_URL", "").strip():
+            use_kokoro = (
+                os.environ.get("VOICE_T2_PROVIDER", "").strip().lower() == "kokoro"
+                and bool(os.environ.get("MODAL_KOKORO_URL", "").strip())
+            )
+            t2_env = "MODAL_KOKORO_URL" if use_kokoro else "MODAL_PIPER_URL"
+            if not os.environ.get(t2_env, "").strip():
                 return VoiceWarmResponse(tier="t2", warming=False)
             target_tier = "t2"
     elif snapshot.t2_piper_version is not None:

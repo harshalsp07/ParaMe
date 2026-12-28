@@ -39,7 +39,7 @@ S1MINI_SENTINEL_FILE = "codec.pth"
 FISH_SPEECH_LICENSE = "Fish Audio Community / Research License"
 
 S1MINI_RESOURCE_CONFIG: dict[str, Any] = {
-    "gpu": "L4",
+    "gpu": ["L4", "A10G"],
     "scaledown_window": 300,
 }
 
