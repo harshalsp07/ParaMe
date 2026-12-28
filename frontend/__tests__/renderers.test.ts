@@ -369,6 +369,31 @@ describe('FaceRenderer implementations', () => {
       expect(expr?.[name]).toBeCloseTo(frame.blendshapes[idx], 5);
     });
 
+    // Upstream LAM mutates the returned expression object in-place (jawOpen *= 1.2);
+    // verify repeated reads return a fresh snapshot without compounding.
+    if (expr) {
+      expr.jawOpen = expr.jawOpen * 1.2;
+      expr.mouthClose = expr.mouthClose * 0.2;
+    }
+    const exprAfterMutation = capturedGetExpressionData?.();
+    const jawIdx = ARKIT_NAMES.indexOf('jawOpen');
+    const closeIdx = ARKIT_NAMES.indexOf('mouthClose');
+    expect(exprAfterMutation?.jawOpen).toBeCloseTo(frame.blendshapes[jawIdx], 5);
+    expect(exprAfterMutation?.mouthClose).toBeCloseTo(frame.blendshapes[closeIdx], 5);
+
+    // setMode maps TwinStage modes onto LAM chatState values
+    const getChatState = getInstance.mock.calls[0][2]?.getChatState;
+    splatRenderer.setMode('listening');
+    expect(getChatState?.()).toBe('Listening');
+    splatRenderer.setMode('thinking');
+    expect(getChatState?.()).toBe('Thinking');
+    splatRenderer.setMode('speaking');
+    expect(getChatState?.()).toBe('Responding');
+    splatRenderer.setMode('singing');
+    expect(getChatState?.()).toBe('Responding');
+    splatRenderer.setMode('idle');
+    expect(getChatState?.()).toBe('Idle');
+
     // Does not spawn duplicate rAF loops when upstream is already self-driven
     splatRenderer.render();
     expect(mockInstance.render).not.toHaveBeenCalled();

@@ -130,6 +130,8 @@ export function TwinStage({
   const canvasHostRef = React.useRef<HTMLDivElement | null>(null);
 
   const animatorRef = React.useRef<AnimatorHandle>(animator);
+  const rendererInstanceRef = React.useRef<FaceRenderer | null>(null);
+  const modeRef = React.useRef<ModeName>(mode);
   const onStatsRef = React.useRef(onRendererStats);
   const onFallbackRef = React.useRef(onRendererFallback);
   const onCanvasReadyRef = React.useRef(onCanvasReady);
@@ -139,6 +141,7 @@ export function TwinStage({
   const lastGazeSentMsRef = React.useRef(0);
 
   animatorRef.current = animator;
+  modeRef.current = mode;
   onStatsRef.current = onRendererStats;
   onFallbackRef.current = onRendererFallback;
   onCanvasReadyRef.current = onCanvasReady;
@@ -228,9 +231,10 @@ export function TwinStage({
     setProbeResolved(true);
   }, [hasSplatAsset, assetUrl, rendererOverride]);
 
-  // Forward mode changes directly to the live animator without remounting the canvas.
+  // Forward mode changes directly to the live animator and renderer without remounting the canvas.
   React.useEffect(() => {
     animatorRef.current.set_mode(MODE_NAME_TO_ID[mode]);
+    rendererInstanceRef.current?.setMode?.(mode);
   }, [mode, animator]);
 
   // Forward mood changes directly to the live animator without remounting the canvas.
@@ -422,6 +426,7 @@ export function TwinStage({
         }
 
         renderer = nextRenderer;
+        rendererInstanceRef.current = nextRenderer;
         const { width, height } = getHostSize();
         renderer.resize(width, height, qualityMonitor.getDpr());
 
@@ -442,6 +447,7 @@ export function TwinStage({
         }
 
         animatorRef.current.set_reduced_motion(reducedMotionRef.current);
+        nextRenderer.setMode?.(modeRef.current);
         lastTickMs = null;
         rafId = window.requestAnimationFrame(tick);
       } catch (err) {
@@ -470,6 +476,9 @@ export function TwinStage({
         resizeObserver = null;
       }
       if (renderer) {
+        if (rendererInstanceRef.current === renderer) {
+          rendererInstanceRef.current = null;
+        }
         renderer.dispose();
         renderer = null;
       }

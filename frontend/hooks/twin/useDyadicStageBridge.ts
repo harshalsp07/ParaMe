@@ -2,7 +2,7 @@
 
 import * as React from 'react';
 import { VoiceBus, type LipSyncFrame, type PlaybackState } from '@/lib/twin/voice-bus';
-import { loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-loader';
+import { ARKIT_COUNT, VISEME_COUNT, loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-loader';
 import { DYADIC_DEFAULT_MODELS, DYADIC_MODE, isDyadicBrainEnabled } from '@/lib/dyadic-brain/config';
 import { ActiveListeningEngine } from '@/lib/dyadic-brain/active-listening';
 import { DyadicBrainController, type DyadicTelemetry } from '@/lib/dyadic-brain/controller';
@@ -233,24 +233,52 @@ export function useDyadicStageBridge({
   }, [dyadicEnabled, mode, dyadicMicTrack, dyadicRemoteTrack]);
 
   // Wire VoiceBus frames to WASM Animator + VU Ribbon energy
+  const lastRemoteVoiceMsRef = React.useRef<number>(0);
+  const [remoteVoiceActive, setRemoteVoiceActive] = React.useState(false);
+
   React.useEffect(() => {
     const bus = voiceBusRef.current;
     if (!bus) {
       return;
     }
     let lastEnergyUpdate = 0;
+    let hadArkitOverride = false;
+    let voiceHoldTimer: number | null = null;
+    const zeroVisemes = new Float32Array(VISEME_COUNT);
+    const zeroArkit = new Float32Array(ARKIT_COUNT);
+
+    const clearVoiceHold = () => {
+      if (voiceHoldTimer !== null) {
+        window.clearTimeout(voiceHoldTimer);
+        voiceHoldTimer = null;
+      }
+    };
 
     const unsubFrame = bus.onFrame((frame: LipSyncFrame) => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const anim = wasmAnimatorRef.current;
       if (anim) {
         anim.push_prosody(frame.tMs, frame.energy);
         if (frame.source === 'arkit' && frame.arkit) {
+          hadArkitOverride = true;
           anim.push_arkit_override(frame.tMs, frame.arkit, 1);
         } else {
+          if (hadArkitOverride) {
+            hadArkitOverride = false;
+            anim.push_arkit_override(frame.tMs, zeroArkit, 0);
+          }
           anim.push_visemes(frame.tMs, frame.visemes);
         }
       }
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (frame.energy > 0.015) {
+        lastRemoteVoiceMsRef.current = now;
+        setRemoteVoiceActive(true);
+        clearVoiceHold();
+        voiceHoldTimer = window.setTimeout(() => {
+          voiceHoldTimer = null;
+          setRemoteVoiceActive(false);
+        }, 700);
+      }
       if (now - lastEnergyUpdate >= 60) {
         lastEnergyUpdate = now;
         setEnergy(frame.energy);
@@ -260,21 +288,36 @@ export function useDyadicStageBridge({
     const unsubState = bus.onPlaybackState((next: PlaybackState) => {
       setPlaybackState(next);
       if (next === 'idle') {
+        clearVoiceHold();
+        setRemoteVoiceActive(false);
         setEnergy(0);
+        const anim = wasmAnimatorRef.current;
+        if (anim) {
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          anim.push_visemes(now, zeroVisemes);
+          anim.push_prosody(now, 0);
+          if (hadArkitOverride) {
+            hadArkitOverride = false;
+            anim.push_arkit_override(now, zeroArkit, 0);
+          }
+        }
       }
     });
 
     return () => {
+      clearVoiceHold();
       unsubFrame();
       unsubState();
     };
   }, []);
 
-  // Resolve TwinStage mode deterministically from active signals
+  // Resolve TwinStage mode deterministically from active signals.
+  // During an open LiveKit call, `playbackState` stays 'speaking' while the remote audio track
+  // is attached, so gate body-gesture mode on recent remote audio activity with a 700 ms hold.
   React.useEffect(() => {
     if (isSinging || playbackState === 'singing') {
       setMode('singing');
-    } else if (playbackState === 'speaking') {
+    } else if (playbackState === 'speaking' && (callState !== 'connected' || remoteVoiceActive)) {
       setMode('speaking');
     } else if (isStreaming) {
       setMode('thinking');
@@ -283,7 +326,7 @@ export function useDyadicStageBridge({
     } else {
       setMode('idle');
     }
-  }, [isSinging, playbackState, isStreaming, isTyping, callState]);
+  }, [isSinging, playbackState, isStreaming, isTyping, callState, remoteVoiceActive]);
 
   // Direct twin gaze down-right toward chat composer while typing
   React.useEffect(() => {

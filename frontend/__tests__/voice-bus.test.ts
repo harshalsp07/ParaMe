@@ -659,9 +659,54 @@ describe('VoiceBus', () => {
     harness.flushRaf(16);
     expect(frames.length).toBeGreaterThan(0);
     expect(frames[0].energy).toBeGreaterThan(0);
+    // Amplitude fallback drives jaw/aa viseme when HeadAudio is unavailable
+    expect(frames[0].visemes[10]).toBeGreaterThan(0.15);
     harness.ctx.createdSources[0].triggerEnded();
     await p;
     warnSpy.mockRestore();
+  });
+
+  it('passes responsive low-latency options to HeadAudio and falls back to RMS when HeadAudio emits silence', async () => {
+    let receivedOptions: Record<string, unknown> | undefined;
+    const frames: LipSyncFrame[] = [];
+    const silentBus = new VoiceBus({
+      createAudioContext: () => harness.ctx as unknown as AudioContext,
+      loadHeadAudio: async () =>
+        class extends FakeHeadAudio {
+          constructor(audioCtx: AudioContext, options?: Record<string, unknown>) {
+            super(audioCtx);
+            receivedOptions = options;
+            this.update = jest.fn((_dt: number) => undefined); // emits no visemes
+          }
+        } as unknown as new (audioCtx: AudioContext, options?: Record<string, unknown>) => AudioNode & {
+          onvalue: ((key: string, value: number) => void) | null;
+          onended: (() => void) | null;
+          loadModel(url: string): Promise<void>;
+          start(): void;
+          stop(): void;
+          resetAll(): void;
+          update(dt: number): void;
+        },
+      nowMs: () => 0,
+    });
+    silentBus.onFrame((f) => frames.push(f));
+    await silentBus.unlock();
+
+    expect(receivedOptions?.visemeMinMs).toBeLessThanOrEqual(60);
+    expect(receivedOptions?.visemeRampMs).toBeLessThanOrEqual(50);
+    expect((receivedOptions?.parameterData as { vadGateActiveDb?: number })?.vadGateActiveDb).toBeLessThanOrEqual(-45);
+
+    const p = silentBus.playSentence(makeAudioBufferWithDuration(0.4), 'audio/mpeg');
+    await flushMicrotasks(12);
+    // Advance past the 120 ms grace window while HeadAudio remains silent on active energy
+    for (let i = 0; i < 9; i += 1) {
+      harness.flushRaf(16);
+    }
+    const last = frames[frames.length - 1];
+    expect(last.energy).toBeGreaterThan(0);
+    expect(last.visemes[10]).toBeGreaterThan(0.15);
+    harness.ctx.createdSources[0].triggerEnded();
+    await p;
   });
 
   it('transitions song to idle on natural completion and allows replay', async () => {

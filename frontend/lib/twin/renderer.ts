@@ -37,6 +37,8 @@ export interface FaceRenderer {
   dispose(): void;
   /** Optional readiness signal for renderers that finish uploading scenes asynchronously after load(). */
   isReady?(): boolean;
+  /** Optional conversational state hook (e.g. idle, listening, thinking, speaking, singing). */
+  setMode?(mode: string): void;
 }
 
 export function createAbortError(message = 'The operation was aborted.'): Error {

@@ -173,8 +173,9 @@ export class SplatFaceRenderer implements FaceRenderer {
   private readonly alpha: number;
   private readonly statsTracker = createFrameStatsTracker();
 
-  /** Preallocated ARKit-52 map read every frame by LAM_WebRender's `getExpressionData` callback. */
+  /** Preallocated ARKit-52 map written by `apply()` and shallow-copied on read so upstream LAM cannot mutate it in place. */
   private readonly expressionMap: Record<string, number>;
+  private readonly expressionSnapshot: Record<string, number>;
   private readonly latestHead = new Float32Array([0, 0, 0, 1]);
   private readonly latestEyeL = new Float32Array(2);
   private readonly latestEyeR = new Float32Array(2);
@@ -208,13 +209,33 @@ export class SplatFaceRenderer implements FaceRenderer {
     this.alpha = options.alpha ?? 0;
 
     this.expressionMap = {};
+    this.expressionSnapshot = {};
     for (let i = 0; i < ARKIT_NAMES.length; i += 1) {
       this.expressionMap[ARKIT_NAMES[i]] = 0;
+      this.expressionSnapshot[ARKIT_NAMES[i]] = 0;
     }
   }
 
   setChatState(state: LamChatState): void {
     this.chatState = state;
+  }
+
+  setMode(mode: string): void {
+    switch (mode) {
+      case 'listening':
+        this.chatState = 'Listening';
+        break;
+      case 'thinking':
+        this.chatState = 'Thinking';
+        break;
+      case 'speaking':
+      case 'singing':
+        this.chatState = 'Responding';
+        break;
+      default:
+        this.chatState = 'Idle';
+        break;
+    }
   }
 
   getIrisOcclusion(): unknown {
@@ -278,7 +299,9 @@ export class SplatFaceRenderer implements FaceRenderer {
             this.onProgress?.(percent);
           },
           getChatState: () => this.chatState,
-          getExpressionData: () => this.expressionMap,
+          // Return a preallocated copy: upstream LAM multiplies `expressionData` in place by
+          // `motionConfig.scale` every frame (e.g. jawOpen *= 1.2), which otherwise compounds exponentially.
+          getExpressionData: () => Object.assign(this.expressionSnapshot, this.expressionMap),
         });
 
         if (!nextInstance) {

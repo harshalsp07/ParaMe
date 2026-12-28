@@ -11,7 +11,7 @@ import {
 } from '@/lib/api';
 import type { AvatarAsset } from '@/lib/twin/renderer';
 import { VoiceBus, type LipSyncFrame, type PlaybackState } from '@/lib/twin/voice-bus';
-import { loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-loader';
+import { ARKIT_COUNT, VISEME_COUNT, loadTwinCore, type TwinAnimator } from '@/lib/twin/wasm-loader';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { SongPlayer } from '@/components/twin/SongPlayer';
 import { TwinStage, type AnimatorHandle } from '@/components/twin/TwinStage';
@@ -132,13 +132,21 @@ export function SongPageClient({
     setVoiceBus(bus);
 
     let lastEnergyUpdate = 0;
+    let hadArkitOverride = false;
+    const zeroVisemes = new Float32Array(VISEME_COUNT);
+    const zeroArkit = new Float32Array(ARKIT_COUNT);
     const unsubFrame = bus.onFrame((frame: LipSyncFrame) => {
       const anim = wasmAnimatorRef.current;
       if (anim) {
         anim.push_prosody(frame.tMs, frame.energy);
         if (frame.source === 'arkit' && frame.arkit) {
+          hadArkitOverride = true;
           anim.push_arkit_override(frame.tMs, frame.arkit, 1);
         } else {
+          if (hadArkitOverride) {
+            hadArkitOverride = false;
+            anim.push_arkit_override(frame.tMs, zeroArkit, 0);
+          }
           anim.push_visemes(frame.tMs, frame.visemes);
         }
       }
@@ -153,6 +161,16 @@ export function SongPageClient({
       if (next === 'idle') {
         setIsSinging(false);
         setEnergy(0);
+        const anim = wasmAnimatorRef.current;
+        if (anim) {
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          anim.push_visemes(now, zeroVisemes);
+          anim.push_prosody(now, 0);
+          if (hadArkitOverride) {
+            hadArkitOverride = false;
+            anim.push_arkit_override(now, zeroArkit, 0);
+          }
+        }
       } else if (next === 'singing') {
         setIsSinging(true);
       }

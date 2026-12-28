@@ -140,6 +140,7 @@ export class VoiceBus {
 
   private readonly headAudioVisemes = new Float32Array(VISEME_COUNT);
   private readonly headAudioConsumers = new Set<'sentence' | 'remote' | 'song'>();
+  private headAudioSilentMs = 0;
   private readonly visemeScratch = new Float32Array(VISEME_COUNT);
   private readonly zeroVisemes = new Float32Array(VISEME_COUNT);
   private readonly arkitScratch = new Float32Array(ARKIT_COUNT);
@@ -232,7 +233,18 @@ export class VoiceBus {
           try {
             await ctx.audioWorklet.addModule(this.workletUrl);
             const HeadAudioCtor = await this.loadHeadAudio();
-            const headAudio = new HeadAudioCtor(ctx);
+            const headAudio = new HeadAudioCtor(ctx, {
+              visemeMinMs: 55,
+              visemeRampMs: 45,
+              visemeMaxs: [
+                0.8, 0.72, 0.68, 0.78, 0.72, 0.8, 0.65, 0.65,
+                0.68, 0.78, 0.68, 0.68, 0.68, 0.68, 0.65,
+              ],
+              parameterData: {
+                vadGateActiveDb: -48,
+                vadGateInactiveDb: -56,
+              },
+            });
             headAudio.onvalue = (key: string, value: number) => {
               if (this.headAudioConsumers.size === 0) {
                 return;
@@ -934,6 +946,7 @@ export class VoiceBus {
 
   private resetHeadAudioState(): void {
     this.headAudioVisemes.fill(0);
+    this.headAudioSilentMs = 0;
     const internal = this.headAudio as (HeadAudioNodeLike & {
       visemeAlphas?: number[];
       visemeActive?: number;
@@ -1059,11 +1072,37 @@ export class VoiceBus {
     if (source === 'headaudio') {
       if (this.headAudio) {
         this.headAudio.update(dtMs);
+        this.visemeScratch.set(this.headAudioVisemes);
+      } else {
+        this.visemeScratch.fill(0);
+      }
+      // If HeadAudio is unavailable or misses soft/non-English syllables while speech audio
+      // is clearly playing, drive a proportional jaw/aa envelope from RMS so lips never freeze.
+      let maxActive = 0;
+      for (let i = 1; i < VISEME_COUNT; i += 1) {
+        if (this.visemeScratch[i] > maxActive) {
+          maxActive = this.visemeScratch[i];
+        }
+      }
+      if (!this.headAudio) {
+        if (energy > 0.025) {
+          const rmsJaw = clampUnit((energy - 0.02) * 4.5);
+          this.visemeScratch[10] = Math.min(0.75, rmsJaw);
+        }
+      } else if (maxActive < 0.15 && energy > 0.025) {
+        this.headAudioSilentMs += dtMs;
+        // Wait 120 ms so HeadAudio gets priority for crisp consonants and initial FFT windows.
+        if (this.headAudioSilentMs >= 120) {
+          const rmsJaw = clampUnit((energy - 0.02) * 4.5);
+          this.visemeScratch[10] = Math.max(this.visemeScratch[10], Math.min(0.75, rmsJaw));
+        }
+      } else {
+        this.headAudioSilentMs = 0;
       }
       const frame: LipSyncFrame = {
         tMs: nowMs,
         source: 'headaudio',
-        visemes: this.headAudio ? this.headAudioVisemes : this.zeroVisemes,
+        visemes: this.visemeScratch,
         arkit: null,
         energy,
       };
