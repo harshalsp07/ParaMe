@@ -383,6 +383,35 @@ async def test_credit_ledger_double_entry_idempotency_and_refund():
 
 
 @pytest.mark.asyncio
+async def test_credits_service_sets_tenant_rls_context(monkeypatch):
+    import services.credits as credits_mod
+
+    db = _LedgerFakeDB()
+    tid = str(uuid.uuid4())
+    seen: list[str] = []
+
+    async def _record_tenant(_db, tenant_id, *, force: bool = False):
+        seen.append(str(tenant_id))
+
+    monkeypatch.setattr(credits_mod, "set_tenant_local", _record_tenant)
+
+    assert await credits_mod.get_credit_balance(db, tid) == 0
+    await credits_mod.reserve_for_tenant_job(
+        db,
+        tenant_id=tid,
+        credits=50,
+        job_id="job_rls_1",
+        description="RLS context check",
+    )
+    await credits_mod.list_ledger_entries(db, tenant_id=tid)
+    await credits_mod.refund_credits(db, tenant_id=tid, credits=50, job_id="job_rls_1")
+
+    assert seen
+    assert all(val == tid for val in seen)
+    assert len(seen) >= 4
+
+
+@pytest.mark.asyncio
 async def test_billing_catalog_razorpay_stripe_and_sandbox_webhooks(wave2_ctx):
     app, db, _tid, _store = wave2_ctx
     headers = {"Authorization": f"Bearer {_token('user_alpha')}"}

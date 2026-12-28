@@ -10,6 +10,8 @@ from typing import Any, Literal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from db.tenant import set_tenant_local
+
 LedgerEntryType = Literal["grant", "purchase", "reserve", "commit", "refund", "adjust"]
 
 
@@ -28,6 +30,7 @@ class LedgerMutationResult:
 
 
 async def get_credit_balance(db: AsyncSession, tenant_id: str | uuid.UUID) -> int:
+    await set_tenant_local(db, tenant_id)
     res = await db.execute(
         text(
             """
@@ -66,6 +69,7 @@ async def lock_tenant_ledger(db: AsyncSession, tenant_id: str | uuid.UUID) -> st
 
     Returns the tenant's current `plan_tier` when a tenant row exists, or None otherwise.
     """
+    await set_tenant_local(db, tenant_id)
     res = await db.execute(
         text(
             """
@@ -330,6 +334,7 @@ async def ensure_monthly_starter_credits(
         return None
     if (plan_tier or "free").strip().lower() != "free":
         return None
+    await set_tenant_local(db, tenant_id)
     existing = await db.execute(
         text(
             """
@@ -363,6 +368,7 @@ async def list_ledger_entries(
     limit: int = 25,
 ) -> list[dict[str, Any]]:
     capped = max(1, min(int(limit), 100))
+    await set_tenant_local(db, tenant_id)
     res = await db.execute(
         text(
             """
