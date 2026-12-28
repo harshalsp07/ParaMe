@@ -1160,13 +1160,14 @@ async def test_train_payload_bridges_canonical_transcripts_to_pipeline(monkeypat
         assert r_bad.status_code == 422
         assert "speech_999" in r_bad.text
 
-    # Valid catalog prompts flow end-to-end from /api/voice/train -> run_train_voice_pipeline
+    # Valid catalog prompts (script + interview) flow end-to-end from /api/voice/train -> run_train_voice_pipeline
     db = _FakeDB(
         personas=[persona],
         voice_takes=[
             _make_take(persona["id"], "harshal", "consent", "consent_1", 8.0),
-            _make_take(persona["id"], "harshal", "speech", "speech_001", 160.0),
-            _make_take(persona["id"], "harshal", "speech", "speech_002", 160.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_001", 120.0),
+            _make_take(persona["id"], "harshal", "speech", "speech_002", 120.0),
+            _make_take(persona["id"], "harshal", "speech", "interview_002", 80.0),
         ],
     )
     mgr = _FakeJobManager()
@@ -1181,12 +1182,14 @@ async def test_train_payload_bridges_canonical_transcripts_to_pipeline(monkeypat
     assert payload["consent_take"]["transcript"]
     assert payload["speech_takes"][0]["transcript"] == voice_studio.SPEECH_SENTENCES[0]
     assert payload["speech_takes"][1]["transcript"] == voice_studio.SPEECH_SENTENCES[1]
+    assert payload["speech_takes"][2]["transcript"] == voice_studio.INTERVIEW_PROMPT_MAP["interview_002"]
 
     r2 = _MemoryR2(
         {
             ("parame-private", payload["consent_take"]["r2_key"]): b"RIFFconsent",
             ("parame-private", payload["speech_takes"][0]["r2_key"]): b"RIFFs1",
             ("parame-private", payload["speech_takes"][1]["r2_key"]): b"RIFFs2",
+            ("parame-private", payload["speech_takes"][2]["r2_key"]): b"RIFFs3",
         }
     )
 
@@ -1221,11 +1224,16 @@ async def test_train_payload_bridges_canonical_transcripts_to_pipeline(monkeypat
     )
 
     ref1_txt = r2.store[("parame-private", "voice/harshal/refs/ref_1.txt")].decode("utf-8")
-    assert ref1_txt in {voice_studio.SPEECH_SENTENCES[0], voice_studio.SPEECH_SENTENCES[1]}
+    assert ref1_txt in {
+        voice_studio.SPEECH_SENTENCES[0],
+        voice_studio.SPEECH_SENTENCES[1],
+        voice_studio.INTERVIEW_PROMPT_MAP["interview_002"],
+    }
     meta_lines = (workdir / "piper_dataset" / "metadata.csv").read_text(encoding="utf-8").strip().splitlines()
-    assert len(meta_lines) == 2
+    assert len(meta_lines) == 3
     assert meta_lines[0] == f"utt_0000|{voice_studio.SPEECH_SENTENCES[0]}"
     assert meta_lines[1] == f"utt_0001|{voice_studio.SPEECH_SENTENCES[1]}"
+    assert meta_lines[2] == f"utt_0002|{voice_studio.INTERVIEW_PROMPT_MAP['interview_002']}"
 
     # Direct pipeline call rejects empty speech transcript upfront
     with pytest.raises(ValueError, match="transcript"):

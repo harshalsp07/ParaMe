@@ -685,7 +685,7 @@ def _resolve_transcript(row: Any, persona: Any) -> str:
     kind = str(row.kind)
     prompt_id = str(row.prompt_id)
     if kind == "speech":
-        transcript = SPEECH_PROMPT_MAP.get(prompt_id)
+        transcript = SPEECH_PROMPT_MAP.get(prompt_id) or INTERVIEW_PROMPT_MAP.get(prompt_id)
         if not transcript:
             raise HTTPException(
                 status_code=422,
