@@ -232,8 +232,15 @@ def _default_runner(cmd: Sequence[str], cwd: Path | None = None) -> subprocess.C
         timeout=SUBPROCESS_TIMEOUT_SECONDS,
     )
     if proc.returncode != 0:
-        logger.error("Subprocess failed rc=%s cmd=%s stderr=%s", proc.returncode, cmd[0], proc.stderr[-500:])
-        raise RuntimeError(f"Training command failed: {cmd[0]} (exit {proc.returncode})")
+        tail_err = (proc.stderr or "").strip()[-800:]
+        tail_out = (proc.stdout or "").strip()[-400:]
+        detail = tail_err or tail_out
+        logger.error("Subprocess failed rc=%s cmd=%s stderr=%s", proc.returncode, cmd[0], detail)
+        raise RuntimeError(
+            f"Training command failed: {cmd[0]} (exit {proc.returncode}): {detail}"
+            if detail
+            else f"Training command failed: {cmd[0]} (exit {proc.returncode})"
+        )
     return proc
 
 
@@ -469,7 +476,7 @@ def _write_piper_metadata(takes: Sequence[dict[str, Any]], wav_paths: Sequence[P
         transcript = str(take.get("transcript") or "").replace("|", " ").replace("\n", " ").strip()
         if not transcript:
             raise ValueError(f"Missing transcript for speech take {take.get('prompt_id', wav_path.stem)}")
-        lines.append(f"{wav_path.stem}|{transcript}")
+        lines.append(f"{wav_path.name}|{transcript}")
     meta_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -700,15 +707,25 @@ def run_train_voice_pipeline(
         piper_epochs = adaptive_piper_epochs(speech_duration_s)
         _report_stage("training_piper", {"piper_epochs": piper_epochs})
 
+        # Prefer exact-script takes for Piper alignment whenever >= 3 exist, because
+        # free-form interview answers carry question text rather than spoken transcripts.
+        exact_indices = [
+            idx
+            for idx, take in enumerate(speech_takes)
+            if not str(take.get("prompt_id") or "").startswith("interview_")
+        ]
+        piper_indices = exact_indices if len(exact_indices) >= 3 else list(range(len(speech_takes)))
+        piper_takes = [speech_takes[idx] for idx in piper_indices]
+
         piper_wav_dir = root_dir / "piper_dataset" / "wavs"
         piper_wavs: list[Path] = []
-        for idx in range(len(speech_takes)):
-            out_wav = piper_wav_dir / f"utt_{idx:04d}.wav"
-            _preprocess_wav_for_piper(downloaded_speech[idx], out_wav, exec_runner)
+        for out_idx, src_idx in enumerate(piper_indices):
+            out_wav = piper_wav_dir / f"utt_{out_idx:04d}.wav"
+            _preprocess_wav_for_piper(downloaded_speech[src_idx], out_wav, exec_runner)
             piper_wavs.append(out_wav)
 
         metadata_csv = root_dir / "piper_dataset" / "metadata.csv"
-        _write_piper_metadata(speech_takes, piper_wavs, metadata_csv)
+        _write_piper_metadata(piper_takes, piper_wavs, metadata_csv)
 
         base_ckpt = resolved_weights_dir / "piper" / "base_en" / "model.ckpt"
         if not base_ckpt.exists():
@@ -719,27 +736,47 @@ def run_train_voice_pipeline(
                 raise RuntimeError("Base Piper English checkpoint is unavailable")
 
         piper_ckpt_dir = root_dir / "piper_runs"
+        piper_cache_dir = root_dir / "piper_cache"
         piper_export_dir = root_dir / "piper_export"
+        piper_ckpt_dir.mkdir(parents=True, exist_ok=True)
+        piper_cache_dir.mkdir(parents=True, exist_ok=True)
+        piper_export_dir.mkdir(parents=True, exist_ok=True)
         piper_onnx_path = piper_export_dir / "model.onnx"
         piper_json_path = piper_export_dir / "model.onnx.json"
+        piper_batch_size = max(1, min(16, len(piper_takes)))
+        piper_num_test = 1 if len(piper_takes) >= 2 else 0
 
         exec_runner(
             [
                 PIPER_PYTHON_BIN,
                 "-m",
-                "piper.train",
+                "piper_tts.train",
                 "fit",
+                "--data.voice_name",
+                handle,
                 "--data.csv_path",
                 str(metadata_csv),
                 "--data.audio_dir",
                 str(piper_wav_dir),
-                "--data.sample_rate",
+                "--model.sample_rate",
                 str(PIPER_SAMPLE_RATE),
+                "--data.espeak_voice",
+                "en-us",
+                "--data.cache_dir",
+                str(piper_cache_dir),
+                "--data.config_path",
+                str(piper_json_path),
+                "--data.batch_size",
+                str(piper_batch_size),
+                "--data.num_test_examples",
+                str(piper_num_test),
+                "--data.num_workers",
+                "0",
+                "--model.warmstart_ckpt",
+                str(base_ckpt),
                 "--trainer.max_epochs",
                 str(piper_epochs),
-                "--ckpt_path",
-                str(base_ckpt),
-                "--default_root_dir",
+                "--trainer.default_root_dir",
                 str(piper_ckpt_dir),
             ],
             None,
@@ -749,7 +786,7 @@ def run_train_voice_pipeline(
             [
                 PIPER_PYTHON_BIN,
                 "-m",
-                "piper.train.export_onnx",
+                "piper_tts.train.export_onnx",
                 "--checkpoint",
                 str(trained_ckpt),
                 "--output-file",
@@ -975,6 +1012,24 @@ def build_train_voice_image(modal_mod: Any):
             f"git clone {SPEECHBRAIN_REPO_URL} /opt/speechbrain",
             f"git -C /opt/speechbrain checkout {SPEECHBRAIN_COMMIT_SHA}",
             "pip install --no-cache-dir /opt/speechbrain boto3 httpx huggingface_hub torchaudio",
+        )
+        .run_commands(
+            # Pin torch/torchaudio < 2.9 in isolated Piper venv (PyTorch 2.13 removed torch.jit.script).
+            "/opt/piper-venv/bin/pip install --no-cache-dir --force-reinstall --index-url https://download.pytorch.org/whl/cu128 'torch>=2.7,<2.9' 'torchaudio>=2.7,<2.9'",
+            "/opt/piper-venv/bin/python -c \"import torch, torchaudio, piper_tts.train.__main__, piper_tts.train.export_onnx; assert hasattr(torch.jit, 'script'); print('PIPER_VENV_OK', torch.__version__, torchaudio.__version__)\"",
+        )
+        .run_commands(
+            # Compile Piper's Cython monotonic_align extension into the installed venv package.
+            (
+                "cd /opt/piper1-gpl/src/piper_tts/train/vits/monotonic_align && "
+                "rm -rf build core.c monotonic_align piper_tts && "
+                "mkdir -p piper_tts/train/vits/monotonic_align && "
+                "/opt/piper-venv/bin/python setup.py build_ext --inplace && "
+                "DST=$(/opt/piper-venv/bin/python -c \"import os, piper_tts; print(os.path.join(os.path.dirname(piper_tts.__file__), 'train/vits/monotonic_align'))\") && "
+                "mkdir -p \"$DST/monotonic_align\" && "
+                "cp piper_tts/train/vits/monotonic_align/core*.so \"$DST/monotonic_align/\" && "
+                "/opt/piper-venv/bin/python -c \"from piper_tts.train.vits.monotonic_align import maximum_path; print('MONOTONIC_ALIGN_OK', maximum_path)\""
+            ),
         )
         .add_local_python_source("gpu")
     )

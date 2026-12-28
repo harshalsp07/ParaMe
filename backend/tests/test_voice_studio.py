@@ -912,8 +912,8 @@ def test_train_voice_full_pipeline_stages_refs_rvc_and_volume_commit(tmp_path):
         if cmd[0] == "ffmpeg":
             Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
             Path(cmd[-1]).write_bytes(b"RIFF22050")
-        elif "piper.train" in joined and "fit" in cmd:
-            ckpt_idx = cmd.index("--default_root_dir") + 1
+        elif "piper_tts.train" in joined and "fit" in cmd:
+            ckpt_idx = cmd.index("--trainer.default_root_dir") + 1
             ckpt = Path(cmd[ckpt_idx]) / "last.ckpt"
             ckpt.parent.mkdir(parents=True, exist_ok=True)
             ckpt.write_bytes(b"piper-ckpt")
@@ -1019,8 +1019,8 @@ def test_train_voice_skips_rvc_when_singing_under_3_min(tmp_path):
         if cmd[0] == "ffmpeg":
             Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
             Path(cmd[-1]).write_bytes(b"RIFF22050")
-        elif "piper.train" in joined and "fit" in cmd:
-            ckpt = Path(cmd[cmd.index("--default_root_dir") + 1]) / "last.ckpt"
+        elif "piper_tts.train" in joined and "fit" in cmd:
+            ckpt = Path(cmd[cmd.index("--trainer.default_root_dir") + 1]) / "last.ckpt"
             ckpt.parent.mkdir(parents=True, exist_ok=True)
             ckpt.write_bytes(b"ckpt")
         elif "export_onnx" in joined:
@@ -1198,8 +1198,8 @@ async def test_train_payload_bridges_canonical_transcripts_to_pipeline(monkeypat
         if cmd[0] == "ffmpeg":
             Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
             Path(cmd[-1]).write_bytes(b"RIFF22050")
-        elif "piper.train" in joined and "fit" in cmd:
-            ckpt = Path(cmd[cmd.index("--default_root_dir") + 1]) / "last.ckpt"
+        elif "piper_tts.train" in joined and "fit" in cmd:
+            ckpt = Path(cmd[cmd.index("--trainer.default_root_dir") + 1]) / "last.ckpt"
             ckpt.parent.mkdir(parents=True, exist_ok=True)
             ckpt.write_bytes(b"ckpt")
         elif "export_onnx" in joined:
@@ -1231,9 +1231,9 @@ async def test_train_payload_bridges_canonical_transcripts_to_pipeline(monkeypat
     }
     meta_lines = (workdir / "piper_dataset" / "metadata.csv").read_text(encoding="utf-8").strip().splitlines()
     assert len(meta_lines) == 3
-    assert meta_lines[0] == f"utt_0000|{voice_studio.SPEECH_SENTENCES[0]}"
-    assert meta_lines[1] == f"utt_0001|{voice_studio.SPEECH_SENTENCES[1]}"
-    assert meta_lines[2] == f"utt_0002|{voice_studio.INTERVIEW_PROMPT_MAP['interview_002']}"
+    assert meta_lines[0] == f"utt_0000.wav|{voice_studio.SPEECH_SENTENCES[0]}"
+    assert meta_lines[1] == f"utt_0001.wav|{voice_studio.SPEECH_SENTENCES[1]}"
+    assert meta_lines[2] == f"utt_0002.wav|{voice_studio.INTERVIEW_PROMPT_MAP['interview_002']}"
 
     # Direct pipeline call rejects empty speech transcript upfront
     with pytest.raises(ValueError, match="transcript"):
@@ -1315,8 +1315,8 @@ def test_train_voice_trims_sing_ref_over_20s(tmp_path):
             out_path = Path(cmd[-1])
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(b"RIFFsing_trimmed_20s" if "-t" in cmd else b"RIFF22050")
-        elif "piper.train" in joined and "fit" in cmd:
-            ckpt = Path(cmd[cmd.index("--default_root_dir") + 1]) / "last.ckpt"
+        elif "piper_tts.train" in joined and "fit" in cmd:
+            ckpt = Path(cmd[cmd.index("--trainer.default_root_dir") + 1]) / "last.ckpt"
             ckpt.parent.mkdir(parents=True, exist_ok=True)
             ckpt.write_bytes(b"ckpt")
         elif "export_onnx" in joined:
