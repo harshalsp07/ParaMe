@@ -592,24 +592,27 @@ async def entrypoint(ctx: JobContext) -> None:
             memory_cache=memory_cache,
             on_timings=_on_brain_timings,
         )
-        if is_direct_fish_enabled():
+        twin_tts: Any = TwinTTS(
+            api_base_url=BACKEND_API_URL,
+            persona_handle=persona_handle,
+            voice=voice,
+            client=http_client,
+            on_ttfb=_on_tts_ttfb,
+        )
+        # Check persona's active voice tier first so DirectFishTTS never overrides a trained clone.
+        resolved_tier = await twin_tts.resolve_tier()
+        if is_direct_fish_enabled() and resolved_tier in ("fish_api", "t3"):
             fish_ref = str(voice_cfg.get("fish_ref_id") or "").strip() or None
-            twin_tts: Any = DirectFishTTS(
+            twin_tts = DirectFishTTS(
                 reference_id=fish_ref,
                 client=http_client,
                 on_ttfb=_on_tts_ttfb,
             )
-            logger.info("Using DirectFishTTS model=%s (raw 24kHz PCM streaming)", twin_tts.model)
-        else:
-            twin_tts = TwinTTS(
-                api_base_url=BACKEND_API_URL,
-                persona_handle=persona_handle,
-                voice=voice,
-                client=http_client,
-                on_ttfb=_on_tts_ttfb,
+            logger.info(
+                "Using DirectFishTTS model=%s tier=%s (raw 24kHz PCM streaming)",
+                twin_tts.model,
+                resolved_tier,
             )
-            # Fetch initial voice tier hint once; TwinTTS confirms and locks the real X-TTS-Tier on turn 1.
-            await twin_tts.resolve_tier()
 
         stt = build_stt(persona, display_name)
         stt_provider = str(getattr(stt, "_parame_provider", resolve_stt_provider(persona)))

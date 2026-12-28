@@ -406,8 +406,8 @@ def _default_model_loader(
     handle: str,
     version: int,
 ) -> dict[str, Any]:
-    """Load a Piper ONNX voice from disk using `piper` (OHF-Voice/piper1-gpl)."""
-    from piper import PiperVoice  # type: ignore[import-not-found]
+    """Load a Piper ONNX voice from disk using `piper_tts` (OHF-Voice/piper1-gpl)."""
+    from piper_tts import PiperVoice  # type: ignore[import-not-found]
 
     config_path = onnx_path.with_suffix(".onnx.json")
     voice = PiperVoice.load(str(onnx_path), config_path=str(config_path), use_cuda=False)
@@ -689,6 +689,7 @@ def build_piper_image(modal_mod: Any):
             f"git clone {PIPER_REPO_URL} /opt/piper1-gpl",
             f"git -C /opt/piper1-gpl checkout {PIPER_COMMIT_SHA}",
             "pip install --no-cache-dir /opt/piper1-gpl onnxruntime fastapi boto3 httpx pydantic",
+            "python -c \"from piper_tts import PiperVoice; print('PIPER_TTS_OK')\"",
         )
         .add_local_python_source("gpu")
     )
