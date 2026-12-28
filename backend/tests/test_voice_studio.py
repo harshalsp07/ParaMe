@@ -673,11 +673,15 @@ async def test_voice_script_counts_and_uniqueness(monkeypatch):
         assert resp.status_code == 200
         body = resp.json()
 
-        assert body["counts"] == {"speech": 240, "singing": 12, "consent": 1}
+        assert body["counts"] == {"interview": 12, "speech": 240, "singing": 12, "consent": 1}
+        interview = body["interview_prompts"]
         speech = body["speech_prompts"]
         singing = body["singing_prompts"]
         consent = body["consent_template"]
 
+        assert len(interview) == 12
+        assert len({p["id"] for p in interview}) == 12
+        assert all(p["id"].startswith("interview_") and p["topic"] and p["coach_tip"] and p["target_seconds"] >= 20 for p in interview)
         assert len(speech) == 240
         assert len({p["id"] for p in speech}) == 240
         assert len({p["text"].strip().lower() for p in speech}) == 240

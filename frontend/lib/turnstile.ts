@@ -1,15 +1,20 @@
 /**
  * Lightweight lazy-loaded Cloudflare Turnstile helper (zero npm dependencies).
  *
- * Uses `appearance: "interaction-only"` and `execution: "execute"` so real
- * visitors see zero chrome unless Cloudflare requests an interactive challenge.
- * Tokens are single-use; each protected call executes and resets cleanly.
+ * Uses `appearance: "interaction-only"` and `execution: "render"` so real
+ * visitors see zero chrome unless Cloudflare asks for an interactive check,
+ * avoids the async render()+execute() race, and gives humans enough time to
+ * finish interactive checks instead of failing prematurely with HTTP 403.
  */
 
 const TURNSTILE_SCRIPT_ID = 'cf-turnstile-api-script';
 const TURNSTILE_SCRIPT_SRC =
   'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-const TOKEN_TIMEOUT_MS = 10_000;
+const SCRIPT_TIMEOUT_MS = 15_000;
+const CHALLENGE_TIMEOUT_MS = 45_000;
+
+export const TURNSTILE_CLIENT_ERROR_MESSAGE =
+  'Bot verification did not complete. Please allow challenges.cloudflare.com (or pause ad/privacy blockers for this site) and try again.';
 
 interface TurnstileRenderOptions {
   sitekey: string;
@@ -18,15 +23,17 @@ interface TurnstileRenderOptions {
   appearance?: 'always' | 'execute' | 'interaction-only';
   execution?: 'render' | 'execute';
   size?: 'normal' | 'flexible' | 'compact';
+  retry?: 'auto' | 'never';
+  'retry-interval'?: number;
   callback?: (token: string) => void;
-  'error-callback'?: () => void;
+  'error-callback'?: (errorCode?: string) => boolean | void;
   'expired-callback'?: () => void;
   'timeout-callback'?: () => void;
 }
 
 interface TurnstileGlobal {
   render: (container: HTMLElement, options: TurnstileRenderOptions) => string;
-  execute: (widgetId: string) => void;
+  execute?: (widgetId: string) => void;
   reset: (widgetId: string) => void;
   remove: (widgetId: string) => void;
 }
@@ -73,7 +80,7 @@ function loadTurnstileScript(): Promise<TurnstileGlobal | null> {
       resolve(null);
     };
 
-    const timer = window.setTimeout(fail, TOKEN_TIMEOUT_MS);
+    const timer = window.setTimeout(fail, SCRIPT_TIMEOUT_MS);
     const onLoad = () => {
       window.clearTimeout(timer);
       finish();
@@ -128,7 +135,10 @@ async function executeTurnstileOnce(action: string): Promise<string | null> {
   }
 
   const turnstile = await loadTurnstileScript();
-  if (!turnstile) return null;
+  if (!turnstile) {
+    console.warn('[Turnstile] api.js failed to load or timed out');
+    return null;
+  }
 
   const container = ensureContainer();
   let widgetId: string | null = null;
@@ -149,7 +159,10 @@ async function executeTurnstileOnce(action: string): Promise<string | null> {
       resolve(token);
     };
 
-    const timer = window.setTimeout(() => done(null), TOKEN_TIMEOUT_MS);
+    const timer = window.setTimeout(() => {
+      console.warn(`[Turnstile] challenge timed out after ${CHALLENGE_TIMEOUT_MS}ms (action=${action})`);
+      done(null);
+    }, CHALLENGE_TIMEOUT_MS);
 
     try {
       widgetId = turnstile.render(container, {
@@ -157,15 +170,27 @@ async function executeTurnstileOnce(action: string): Promise<string | null> {
         action,
         theme: getPreferredTheme(),
         appearance: 'interaction-only',
-        execution: 'execute',
+        execution: 'render',
         size: 'normal',
+        retry: 'auto',
+        'retry-interval': 1500,
         callback: (token) => done(token || null),
-        'error-callback': () => done(null),
-        'expired-callback': () => done(null),
-        'timeout-callback': () => done(null),
+        'error-callback': (errorCode) => {
+          console.warn(`[Turnstile] error-callback code=${errorCode ?? 'unknown'} action=${action}`);
+          done(null);
+          return true;
+        },
+        'expired-callback': () => {
+          console.warn(`[Turnstile] token expired (action=${action})`);
+          done(null);
+        },
+        'timeout-callback': () => {
+          console.warn(`[Turnstile] widget timeout-callback (action=${action})`);
+          done(null);
+        },
       });
-      turnstile.execute(widgetId);
-    } catch {
+    } catch (err) {
+      console.warn('[Turnstile] render threw', err);
       done(null);
     }
   });

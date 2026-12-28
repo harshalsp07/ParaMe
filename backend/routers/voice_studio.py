@@ -334,8 +334,98 @@ SINGING_PROMPTS: tuple[str, ...] = (
     "Sing your favorite sixteen-second melody a cappella with clear lyrics and expressive dynamics.",
 )
 
+INTERVIEW_PROMPTS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "interview_001",
+        "topic": "Warm Intro",
+        "target_seconds": 30,
+        "text": "Hey! Pretend we just met at a coffee shop—tell me who you are, what you're into lately, and what keeps you curious.",
+        "coach_tip": "Talk like you're chatting with a friend, not reading a bio. Let your natural greeting pace come through.",
+    },
+    {
+        "id": "interview_002",
+        "topic": "Origin Story",
+        "target_seconds": 40,
+        "text": "What's a turning point or childhood moment that unexpectedly shaped how you think or what you love building?",
+        "coach_tip": "Include real pauses while remembering—pauses make cloned voices sound genuinely human.",
+    },
+    {
+        "id": "interview_003",
+        "topic": "Passionate Deep-Dive",
+        "target_seconds": 45,
+        "text": "Pick one hobby, project, or rabbit hole you could rant about for an hour. Explain why it's awesome to a complete beginner.",
+        "coach_tip": "Let your energy and speed pick up naturally when you get excited about a detail.",
+    },
+    {
+        "id": "interview_004",
+        "topic": "Humor & Laughs",
+        "target_seconds": 35,
+        "text": "Tell me about a funny mistake, awkward moment, or ridiculous plan that still makes you smile every time it comes up.",
+        "coach_tip": "Smile lightly while speaking and chuckle if it feels natural—captures bright warmth and resonance.",
+    },
+    {
+        "id": "interview_005",
+        "topic": "Calm Advice",
+        "target_seconds": 35,
+        "text": "Imagine a close friend calls you stressed out late at night after a rough week. What would you say to help them breathe and reset?",
+        "coach_tip": "Speak softer, warmer, and a touch slower so your twin learns empathetic reassurance.",
+    },
+    {
+        "id": "interview_006",
+        "topic": "Strong Opinion",
+        "target_seconds": 35,
+        "text": "What's an opinion or hot take you genuinely believe that a lot of people disagree with—and why do you stand by it?",
+        "coach_tip": "Lean into clear consonant emphasis and steady conviction without shouting or clipping.",
+    },
+    {
+        "id": "interview_007",
+        "topic": "Numbers & Details",
+        "target_seconds": 30,
+        "text": "Walk through a favorite trip, build, or milestone using real numbers—dates, costs, hours spent, distances, or exact scores.",
+        "coach_tip": "Natural numbers, percentages, and acronyms dramatically sharpen everyday TTS clarity.",
+    },
+    {
+        "id": "interview_008",
+        "topic": "Curious Questions",
+        "target_seconds": 30,
+        "text": "Ask me four or five genuine questions you love asking someone new—about their dreams, weird habits, favorite food, or music.",
+        "coach_tip": "Let your pitch rise naturally at the end of every question so your twin doesn't sound flat.",
+    },
+    {
+        "id": "interview_009",
+        "topic": "Vivid Story",
+        "target_seconds": 45,
+        "text": "Describe a favorite evening or place so vividly I can picture the lighting, sounds, smells, and who was sitting beside you.",
+        "coach_tip": "Unpack rich adjectives and flowing sentences for smooth breath rhythm and storytelling cadence.",
+    },
+    {
+        "id": "interview_010",
+        "topic": "Big Excitement",
+        "target_seconds": 30,
+        "text": "Imagine you just got amazing news you worked months for—react out loud and describe the first thing you'd tell everyone!",
+        "coach_tip": "Use upbeat dynamics and varied pitch while keeping peak loudness under -0.5 dB.",
+    },
+    {
+        "id": "interview_011",
+        "topic": "Code-Switch / Names",
+        "target_seconds": 30,
+        "text": "Share a favorite everyday expression, family saying, hometown spot, or quick bilingual phrase (e.g., Hinglish or another language you speak).",
+        "coach_tip": "Helps your voice clone nail your real accent, local names, and mixed-language phrasing.",
+    },
+    {
+        "id": "interview_012",
+        "topic": "Late-Night Sign-Off",
+        "target_seconds": 25,
+        "text": "It's late, we've been talking for hours, and it's time to wrap up. Say goodbye naturally and drop one last thought for me to sleep on.",
+        "coach_tip": "Relax your shoulders and land softly on the final sentence—captures a natural closing cadence.",
+    },
+)
+
 SPEECH_PROMPT_MAP: dict[str, str] = {
     f"speech_{idx:03d}": prompt for idx, prompt in enumerate(SPEECH_SENTENCES, start=1)
+}
+INTERVIEW_PROMPT_MAP: dict[str, str] = {
+    str(item["id"]): str(item["text"]) for item in INTERVIEW_PROMPTS
 }
 SINGING_PROMPT_MAP: dict[str, str] = {
     f"singing_{idx:03d}": prompt for idx, prompt in enumerate(SINGING_PROMPTS, start=1)
@@ -465,9 +555,11 @@ async def get_voice_script(
     ]
     return {
         "consent_template": CONSENT_TEMPLATE,
+        "interview_prompts": list(INTERVIEW_PROMPTS),
         "speech_prompts": speech_prompts,
         "singing_prompts": singing_prompts,
         "counts": {
+            "interview": len(INTERVIEW_PROMPTS),
             "speech": len(speech_prompts),
             "singing": len(singing_prompts),
             "consent": 1,

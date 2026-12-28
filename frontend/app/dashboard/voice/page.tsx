@@ -30,10 +30,13 @@ import {
   uploadBlobWithProgress,
   type JobStreamEvent,
   type TakeKind,
+  type VoiceInterviewPromptItem,
   type VoiceModelRecord,
   type VoicePromptItem,
   type VoiceScriptResponse,
 } from '@/lib/api';
+
+type StudioTab = 'consent' | 'interview' | 'speech' | 'singing';
 import {
   analyzeTake,
   encodeMonoWav16,
@@ -163,7 +166,8 @@ export default function VoiceStudioPage() {
   const [scriptLoading, setScriptLoading] = useState(false);
   const [scriptError, setScriptError] = useState<string | null>(null);
 
-  const [activeKind, setActiveKind] = useState<TakeKind>('consent');
+  const [activeTab, setActiveTab] = useState<StudioTab>('consent');
+  const activeKind: TakeKind = activeTab === 'interview' ? 'speech' : activeTab;
   const [promptIndex, setPromptIndex] = useState(0);
   const [savedTakes, setSavedTakes] = useState<Record<string, SavedTakeRecord>>({});
 
@@ -356,9 +360,9 @@ export default function VoiceStudioPage() {
     };
   }, [cleanupAudioGraph]);
 
-  const currentPrompts: VoicePromptItem[] = useMemo(() => {
+  const currentPrompts: (VoicePromptItem | VoiceInterviewPromptItem)[] = useMemo(() => {
     if (!script) return [];
-    if (activeKind === 'consent') {
+    if (activeTab === 'consent') {
       const today = new Date().toISOString().slice(0, 10);
       const name = user?.fullName || user?.firstName || handle || 'Creator';
       const text = script.consent_template
@@ -367,25 +371,41 @@ export default function VoiceStudioPage() {
         .replace('{handle}', handle || 'creator');
       return [{ id: CONSENT_PROMPT_ID, text }];
     }
-    return activeKind === 'speech' ? script.speech_prompts : script.singing_prompts;
-  }, [script, activeKind, user, handle]);
+    if (activeTab === 'interview') {
+      return script.interview_prompts ?? [];
+    }
+    return activeTab === 'speech' ? script.speech_prompts : script.singing_prompts;
+  }, [script, activeTab, user, handle]);
 
   const activePrompt = currentPrompts[promptIndex] ?? null;
+  const activeInterviewPrompt: VoiceInterviewPromptItem | null =
+    activeTab === 'interview' && activePrompt && 'topic' in activePrompt
+      ? activePrompt
+      : null;
   const activeSavedRecord = activePrompt ? savedTakes[`${activeKind}:${activePrompt.id}`] : undefined;
 
-  // Duration summaries across accepted takes
+  // Duration summaries across accepted takes (interview takes upload as kind="speech" and count toward training)
   const totals = useMemo(() => {
     const records = Object.values(savedTakes);
     const consentCount = records.filter((r) => r.kind === 'consent').length;
-    const speechSeconds = records
-      .filter((r) => r.kind === 'speech')
-      .reduce((acc, r) => acc + r.durationS, 0);
-    const speechCount = records.filter((r) => r.kind === 'speech').length;
+    const speechRecords = records.filter((r) => r.kind === 'speech');
+    const speechSeconds = speechRecords.reduce((acc, r) => acc + r.durationS, 0);
+    const interviewCount = speechRecords.filter((r) => r.promptId.startsWith('interview_')).length;
+    const scriptSpeechCount = speechRecords.length - interviewCount;
+    const speechCount = speechRecords.length;
     const singingSeconds = records
       .filter((r) => r.kind === 'singing')
       .reduce((acc, r) => acc + r.durationS, 0);
     const singingCount = records.filter((r) => r.kind === 'singing').length;
-    return { consentCount, speechSeconds, speechCount, singingSeconds, singingCount };
+    return {
+      consentCount,
+      speechSeconds,
+      speechCount,
+      interviewCount,
+      scriptSpeechCount,
+      singingSeconds,
+      singingCount,
+    };
   }, [savedTakes]);
 
   const minSpeechSeconds = script?.recommendations.min_speech_seconds ?? 300;
@@ -821,9 +841,9 @@ export default function VoiceStudioPage() {
     [playingChannel]
   );
 
-  const switchKind = (kind: TakeKind) => {
+  const switchTab = (tab: StudioTab) => {
     if (isRecording) return;
-    setActiveKind(kind);
+    setActiveTab(tab);
     setPromptIndex(0);
     redoTake();
   };
@@ -955,7 +975,7 @@ export default function VoiceStudioPage() {
             <div className="flex items-center justify-between">
               <span className="caliper-label">02 / SPEECH TAKES</span>
               <span className="font-mono text-[11px] tabular-nums text-ink-secondary">
-                {totals.speechCount} / {script?.counts.speech ?? 240}
+                {totals.interviewCount} interview · {totals.scriptSpeechCount} script
               </span>
             </div>
             <div className="font-mono text-lg tabular-nums">
@@ -1005,20 +1025,21 @@ export default function VoiceStudioPage() {
           <section className="lg:col-span-7 space-y-4">
             {/* Script Category Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex border border-hairline bg-chassis p-1 rounded-control gap-1">
+              <div className="inline-flex flex-wrap border border-hairline bg-chassis p-1 rounded-control gap-1">
                 {([
                   ['consent', 'Consent (1)'],
-                  ['speech', `Speech (${script?.counts.speech ?? 240})`],
+                  ['interview', `Interview (${script?.counts.interview ?? 12})`],
+                  ['speech', `Script (${script?.counts.speech ?? 240})`],
                   ['singing', `Singing (${script?.counts.singing ?? 12})`],
-                ] as const).map(([kind, label]) => (
+                ] as const).map(([tab, label]) => (
                   <button
-                    key={kind}
+                    key={tab}
                     type="button"
-                    onClick={() => switchKind(kind)}
+                    onClick={() => switchTab(tab)}
                     disabled={isRecording}
                     className={cn(
                       'px-3 py-1.5 rounded-badge font-mono text-[11px] uppercase tracking-[0.06em] transition-colors',
-                      activeKind === kind
+                      activeTab === tab
                         ? 'bg-signal text-signal-ink font-semibold'
                         : 'text-ink-secondary hover:text-ink-primary hover:bg-raised'
                     )}
@@ -1108,9 +1129,37 @@ export default function VoiceStudioPage() {
                 ) : scriptError ? (
                   <div className="text-xs text-state-error font-mono">{scriptError}</div>
                 ) : activePrompt ? (
-                  <p className="text-xl md:text-2xl font-medium leading-snug tracking-[-0.01em] text-ink-primary">
-                    {activePrompt.text}
-                  </p>
+                  <div className="space-y-4">
+                    {activeInterviewPrompt && (
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em]">
+                        <span className="rounded-badge border border-signal bg-[color-mix(in_srgb,var(--accent-signal)_12%,transparent)] px-2 py-0.5 text-signal">
+                          {activeInterviewPrompt.topic}
+                        </span>
+                        <span className="rounded-badge border border-hairline bg-well px-2 py-0.5 text-ink-secondary">
+                          AIM ~{activeInterviewPrompt.target_seconds}s · COUNTS TOWARD VOICE CLONE
+                        </span>
+                      </div>
+                    )}
+                    <p className="text-xl md:text-2xl font-medium leading-snug tracking-[-0.01em] text-ink-primary">
+                      {activePrompt.text}
+                    </p>
+                    {activeInterviewPrompt && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-hairline/60 text-xs text-ink-secondary">
+                        <span>
+                          <strong className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted mr-1.5">
+                            Coach Tip:
+                          </strong>
+                          {activeInterviewPrompt.coach_tip}
+                        </span>
+                        <Link
+                          href="/dashboard/interview"
+                          className="font-mono text-[10px] uppercase tracking-[0.06em] text-signal hover:underline shrink-0"
+                        >
+                          Memory Interview →
+                        </Link>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <p className="text-sm text-ink-muted">No prompts available.</p>
                 )}

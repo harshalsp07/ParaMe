@@ -1,5 +1,9 @@
 import type { PhonemeEvent } from '@/lib/twin/voice-bus';
-import { getTurnstileToken } from '@/lib/turnstile';
+import {
+  getTurnstileSiteKey,
+  getTurnstileToken,
+  TURNSTILE_CLIENT_ERROR_MESSAGE,
+} from '@/lib/turnstile';
 
 export const API_BASE =
   typeof window !== 'undefined'
@@ -768,11 +772,19 @@ export interface VoicePromptItem {
   text: string;
 }
 
+export interface VoiceInterviewPromptItem extends VoicePromptItem {
+  topic: string;
+  target_seconds: number;
+  coach_tip: string;
+}
+
 export interface VoiceScriptResponse {
   consent_template: string;
+  interview_prompts?: VoiceInterviewPromptItem[];
   speech_prompts: VoicePromptItem[];
   singing_prompts: VoicePromptItem[];
   counts: {
+    interview?: number;
     speech: number;
     singing: number;
     consent: number;
@@ -1604,6 +1616,9 @@ export const api = {
     signal: AbortSignal
   ): Promise<void> {
     const turnstileToken = await getTurnstileToken('chat_stream');
+    if (getTurnstileSiteKey() && !turnstileToken) {
+      throw new Error(TURNSTILE_CLIENT_ERROR_MESSAGE);
+    }
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
@@ -1995,6 +2010,14 @@ export const api = {
     async create(req: CreateSongRequest): Promise<CreateSongResult> {
       try {
         const turnstileToken = await getTurnstileToken('song_create');
+        if (getTurnstileSiteKey() && !turnstileToken) {
+          return {
+            data: null,
+            error: TURNSTILE_CLIENT_ERROR_MESSAGE,
+            status: 403,
+            code: 'TURNSTILE_CLIENT_FAILED',
+          };
+        }
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (turnstileToken) {
           headers['X-Turnstile-Token'] = turnstileToken;
@@ -2173,6 +2196,9 @@ export const api = {
 
   getLivekitToken: async (handle: string, roomName?: string) => {
     const turnstileToken = await getTurnstileToken('livekit_token');
+    if (getTurnstileSiteKey() && !turnstileToken) {
+      return { data: null, error: TURNSTILE_CLIENT_ERROR_MESSAGE };
+    }
     return request<LivekitTokenResponse>(`/api/livekit/token`, {
       method: 'POST',
       body: JSON.stringify({

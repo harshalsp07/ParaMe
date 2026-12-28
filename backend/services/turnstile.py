@@ -32,11 +32,18 @@ async def verify_turnstile_token(
             logger.warning("TURNSTILE_SECRET_KEY is unset in production; bot protection is bypassed.")
         return True
     clean_token = (token or "").strip()
-    if not clean_token or len(clean_token) > MAX_TURNSTILE_TOKEN_LENGTH:
+    if not clean_token:
+        logger.warning("Turnstile rejected: missing_token (expected_action=%s)", expected_action or "<any>")
+        return False
+    if len(clean_token) > MAX_TURNSTILE_TOKEN_LENGTH:
+        logger.warning("Turnstile rejected: token_too_long len=%d", len(clean_token))
         return False
 
     payload = {"secret": secret, "response": clean_token}
-    if remote_ip:
+    # Optional remoteip binding: default off because dual-stack IPv4/IPv6 users
+    # frequently solve the Turnstile challenge on IPv6 and hit the API on IPv4.
+    verify_remote_ip = os.environ.get("TURNSTILE_VERIFY_REMOTEIP", "").strip() == "1"
+    if verify_remote_ip and remote_ip and remote_ip != "unknown":
         payload["remoteip"] = remote_ip
 
     owns = client is None
@@ -46,6 +53,15 @@ async def verify_turnstile_token(
         resp.raise_for_status()
         data = resp.json()
         if not (isinstance(data, dict) and data.get("success") is True):
+            error_codes = data.get("error-codes") if isinstance(data, dict) else None
+            reported_host = data.get("hostname") if isinstance(data, dict) else None
+            logger.warning(
+                "Turnstile rejected by siteverify: error_codes=%s host=%s expected_action=%s remote_ip_sent=%s",
+                error_codes,
+                reported_host or "<missing>",
+                expected_action or "<any>",
+                "remoteip" in payload,
+            )
             return False
         if expected_action:
             reported_action = str(data.get("action") or "").strip()

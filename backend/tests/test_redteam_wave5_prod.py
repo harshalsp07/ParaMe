@@ -165,6 +165,22 @@ async def test_turnstile_length_and_action_checks(monkeypatch):
         assert await verify_turnstile_token("ok", expected_action="livekit_token", client=hc) is True
         assert await verify_turnstile_token("ok", expected_action="wrong_action", client=hc) is False
 
+    seen_payloads: list[str] = []
+
+    def inspect_handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"success": True, "hostname": "parame.harshalsp.com"})
+
+    monkeypatch.delenv("TURNSTILE_VERIFY_REMOTEIP", raising=False)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(inspect_handler)) as hc:
+        assert await verify_turnstile_token("ok", remote_ip="2001:db8::1", client=hc) is True
+    assert "remoteip=" not in seen_payloads[-1]
+
+    monkeypatch.setenv("TURNSTILE_VERIFY_REMOTEIP", "1")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(inspect_handler)) as hc:
+        assert await verify_turnstile_token("ok", remote_ip="203.0.113.7", client=hc) is True
+    assert "remoteip=203.0.113.7" in seen_payloads[-1]
+
 
 def test_unified_env_and_proxy_ip_helpers(monkeypatch):
     monkeypatch.delenv("ENVIRONMENT", raising=False)
