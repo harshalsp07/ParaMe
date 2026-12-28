@@ -1108,7 +1108,7 @@ def test_train_voice_pinned_shas_and_main_mount():
     assert HEX40_RE.match(train_voice.PIPER_COMMIT_SHA)
     assert HEX40_RE.match(train_voice.APPLIO_COMMIT_SHA)
     assert HEX40_RE.match(train_voice.SPEECHBRAIN_COMMIT_SHA)
-    assert train_voice.TRAIN_VOICE_RESOURCE_CONFIG == {"gpu": "L4", "timeout": 5400}
+    assert train_voice.TRAIN_VOICE_RESOURCE_CONFIG == {"gpu": ["L4", "A10G"], "timeout": 5400}
 
     # Verify backend/main.py imports voice_studio and mounts voice_studio.router via AST
     source = (BACKEND_DIR / "main.py").read_text(encoding="utf-8")
@@ -1478,3 +1478,34 @@ async def test_confirm_take_rejects_missing_r2_object_422(monkeypatch):
         r = await client.post("/api/voice/takes/confirm", headers=headers, json=body)
         assert r.status_code == 503
         assert db_err.voice_takes == []
+
+
+def test_default_base_checkpoint_downloader_defaults_to_piper_dataset(monkeypatch, tmp_path):
+    import types
+    from gpu import train_voice
+
+    monkeypatch.delenv("PIPER_BASE_CHECKPOINT_REPO", raising=False)
+    monkeypatch.delenv("PIPER_BASE_CHECKPOINT_FILE", raising=False)
+    monkeypatch.delenv("PIPER_BASE_CHECKPOINT_REPO_TYPE", raising=False)
+
+    src_ckpt = tmp_path / "cached.ckpt"
+    src_ckpt.write_bytes(b"ckpt-data")
+    seen: dict[str, Any] = {}
+
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def _fake_download(**kwargs: Any) -> str:
+        seen.update(kwargs)
+        return str(src_ckpt)
+
+    fake_hf.hf_hub_download = _fake_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    dest = tmp_path / "vol" / "piper" / "base_en" / "model.ckpt"
+    assert train_voice._default_base_checkpoint_downloader(dest) is True
+    assert dest.read_bytes() == b"ckpt-data"
+    assert seen == {
+        "repo_id": "rhasspy/piper-checkpoints",
+        "filename": "en/en_US/lessac/medium/epoch=2164-step=1355540.ckpt",
+        "repo_type": "dataset",
+    }

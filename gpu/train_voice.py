@@ -59,7 +59,7 @@ PIPER_PYTHON_BIN = "/opt/piper-venv/bin/python"
 APPLIO_CORE_PATH = "/opt/applio/core.py"
 
 TRAIN_VOICE_RESOURCE_CONFIG: dict[str, Any] = {
-    "gpu": "L4",
+    "gpu": ["L4", "A10G"],
     "timeout": 5400,
 }
 
@@ -237,6 +237,49 @@ def _default_runner(cmd: Sequence[str], cwd: Path | None = None) -> subprocess.C
     return proc
 
 
+def _load_audio_tensor(audio_path: Path) -> tuple[Any, int]:
+    """Load WAV audio as a float32 `(channels, samples)` tensor without requiring torchcodec."""
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        import torchaudio  # type: ignore[import-not-found]
+
+        signal, sample_rate = torchaudio.load(str(audio_path))
+        return signal, int(sample_rate)
+
+    try:
+        import soundfile as sf  # type: ignore[import-not-found]
+
+        data, sample_rate = sf.read(str(audio_path), dtype="float32", always_2d=True)
+        return torch.from_numpy(data.T.copy()), int(sample_rate)
+    except ImportError:
+        pass
+
+    import wave
+    import numpy as np  # type: ignore[import-not-found]
+
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            sample_rate = wf.getframerate()
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            frames = wf.readframes(wf.getnframes())
+        if sampwidth == 2:
+            arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+        elif sampwidth == 4:
+            arr = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+        elif sampwidth == 1:
+            arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+        return torch.from_numpy(arr.reshape(-1, channels).T.copy()), int(sample_rate)
+    except (wave.Error, ValueError, OSError):
+        import torchaudio  # type: ignore[import-not-found]
+
+        signal, sample_rate = torchaudio.load(str(audio_path))
+        return signal, int(sample_rate)
+
+
 def _prepare_ecapa_signal(signal: Any, sample_rate: int, torchaudio_mod: Any) -> Any:
     """Downmix multi-channel audio to mono (1, N) and resample to 16 kHz for ECAPA-TDNN."""
     if signal.ndim == 1:
@@ -273,7 +316,7 @@ def _make_default_embedder(weights_dir: Path, volume: Any | None = None) -> Embe
 
         import torchaudio  # type: ignore[import-not-found]
 
-        signal, sample_rate = torchaudio.load(str(audio_path))
+        signal, sample_rate = _load_audio_tensor(audio_path)
         mono_16k = _prepare_ecapa_signal(signal, sample_rate, torchaudio)
         emb = classifier.encode_batch(mono_16k)
         raw_list = emb.squeeze().tolist()
@@ -284,18 +327,24 @@ def _make_default_embedder(weights_dir: Path, volume: Any | None = None) -> Embe
     return _embed
 
 
+DEFAULT_PIPER_BASE_REPO = "rhasspy/piper-checkpoints"
+DEFAULT_PIPER_BASE_FILE = "en/en_US/lessac/medium/epoch=2164-step=1355540.ckpt"
+DEFAULT_PIPER_BASE_REPO_TYPE = "dataset"
+
+
 def _default_base_checkpoint_downloader(dest_ckpt: Path) -> bool:
     """Download a base English Piper checkpoint when absent from the weights volume."""
-    repo_id = os.environ.get("PIPER_BASE_CHECKPOINT_REPO", "").strip()
-    filename = os.environ.get("PIPER_BASE_CHECKPOINT_FILE", "").strip()
-    if not repo_id or not filename:
-        logger.warning("PIPER_BASE_CHECKPOINT_REPO/FILE unset; expecting pre-cached %s", dest_ckpt)
-        return False
+    repo_id = os.environ.get("PIPER_BASE_CHECKPOINT_REPO", "").strip() or DEFAULT_PIPER_BASE_REPO
+    filename = os.environ.get("PIPER_BASE_CHECKPOINT_FILE", "").strip() or DEFAULT_PIPER_BASE_FILE
+    repo_type = (
+        os.environ.get("PIPER_BASE_CHECKPOINT_REPO_TYPE", "").strip()
+        or (DEFAULT_PIPER_BASE_REPO_TYPE if repo_id == DEFAULT_PIPER_BASE_REPO else "model")
+    )
 
     from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
     dest_ckpt.parent.mkdir(parents=True, exist_ok=True)
-    downloaded = Path(hf_hub_download(repo_id=repo_id, filename=filename))
+    downloaded = Path(hf_hub_download(repo_id=repo_id, filename=filename, repo_type=repo_type))
     shutil.copy2(downloaded, dest_ckpt)
     return dest_ckpt.exists()
 
