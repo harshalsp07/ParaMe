@@ -46,10 +46,10 @@ export function MemoryDrawer({
         </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4">
+      <div className="flex-1 overflow-y-auto overscroll-contain p-4">
         {loading ? (
           <div className="py-12 text-center font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
-            Loading memories...
+            Loading memories…
           </div>
         ) : memories.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 py-12 text-center">
@@ -73,6 +73,8 @@ export function MemoryDrawer({
                       <img
                         src={memory.image_url}
                         alt={memory.caption || 'Memory photo'}
+                        width={640}
+                        height={400}
                         className="h-full w-full object-cover"
                       />
                     </div>

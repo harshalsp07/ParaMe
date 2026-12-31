@@ -5,6 +5,7 @@ import {
   ArrowDown,
   Check,
   Copy,
+  Loader2,
   Mic,
   MicOff,
   Pencil,
@@ -18,7 +19,12 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import type { MemoryRecord } from '@/lib/api';
+import { api, type MemoryRecord } from '@/lib/api';
+import {
+  getTurnstileSiteKey,
+  getTurnstileToken,
+  TURNSTILE_CLIENT_ERROR_MESSAGE,
+} from '@/lib/turnstile';
 import { cn } from '@/lib/utils';
 import {
   claimOfflineFlushLock,
@@ -33,12 +39,18 @@ import {
 
 export type ChatPhase = 'idle' | 'recalling' | 'thinking' | 'speaking';
 
+export interface FlywheelOffer {
+  question_draft: string;
+  prompt: string;
+}
+
 export interface ChatMessageItem {
   id: string;
   sender: 'user' | 'twin';
   text: string;
   streaming?: boolean;
   memories?: MemoryRecord[];
+  flywheelOffer?: FlywheelOffer;
   source?: 'text' | 'voice';
   feedback?: 'like_me' | 'ai_slop';
   provider?: string;
@@ -47,6 +59,7 @@ export interface ChatMessageItem {
 
 export interface ChatPanelProps {
   displayName: string;
+  personaHandle?: string;
   messages: ChatMessageItem[];
   inputValue: string;
   onInputChange: (value: string) => void;
@@ -202,8 +215,34 @@ function phaseLabel(phase: ChatPhase, isStreaming: boolean): string {
   return 'READY';
 }
 
+function formatAskError(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Could not send your question right now. Please try again.';
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as { detail?: unknown; message?: unknown };
+    if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
+      return parsed.detail.trim();
+    }
+    if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      return parsed.message.trim();
+    }
+  } catch {
+    // Plain-text error message.
+  }
+  return trimmed;
+}
+
+type EscalationState =
+  | { status: 'idle' }
+  | { status: 'sending' }
+  | { status: 'sent'; outcome: 'queued' | 'already_queued'; displayName: string }
+  | { status: 'error'; message: string };
+
 export function ChatPanel({
   displayName,
+  personaHandle,
   messages,
   inputValue,
   onInputChange,
@@ -234,6 +273,7 @@ export function ChatPanel({
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
   const [dictating, setDictating] = React.useState(false);
   const [dictateHint, setDictateHint] = React.useState<string | null>(null);
+  const [escalations, setEscalations] = React.useState<Record<string, EscalationState>>({});
 
   const resolvedStarters =
     starterPrompts && starterPrompts.length > 0
@@ -464,6 +504,61 @@ export function ChatPanel({
     }
   };
 
+  const handleEscalateQuestion = React.useCallback(
+    async (msg: ChatMessageItem) => {
+      const question = msg.flywheelOffer?.question_draft?.trim();
+      const targetHandle = (personaHandle ?? '').trim().toLowerCase();
+      if (!question || !targetHandle) {
+        setEscalations((prev) => ({
+          ...prev,
+          [msg.id]: {
+            status: 'error',
+            message: 'Unable to identify this twin right now. Please try again.',
+          },
+        }));
+        return;
+      }
+
+      setEscalations((prev) => ({ ...prev, [msg.id]: { status: 'sending' } }));
+
+      const turnstileToken = await getTurnstileToken('flywheel_ask');
+      if (getTurnstileSiteKey() && !turnstileToken) {
+        setEscalations((prev) => ({
+          ...prev,
+          [msg.id]: { status: 'error', message: TURNSTILE_CLIENT_ERROR_MESSAGE },
+        }));
+        return;
+      }
+
+      const { data, error: askError } = await api.flywheel.ask({
+        persona_handle: targetHandle,
+        question,
+        turnstile_token: turnstileToken ?? undefined,
+      });
+
+      if (askError || !data) {
+        setEscalations((prev) => ({
+          ...prev,
+          [msg.id]: {
+            status: 'error',
+            message: formatAskError(askError ?? ''),
+          },
+        }));
+        return;
+      }
+
+      setEscalations((prev) => ({
+        ...prev,
+        [msg.id]: {
+          status: 'sent',
+          outcome: data.status === 'already_queued' ? 'already_queued' : 'queued',
+          displayName: data.display_name || displayName,
+        },
+      }));
+    },
+    [displayName, personaHandle]
+  );
+
   return (
     <section
       aria-label="Chat with twin"
@@ -585,9 +680,9 @@ export function ChatPanel({
                     onClick={() => onEditResend(m)}
                     aria-label="Edit message"
                     title="Edit & resend"
-                    className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] text-ink-muted transition-colors hover:bg-raised hover:text-ink-primary"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] text-ink-muted transition-colors hover:bg-raised hover:text-ink-primary"
                   >
-                    <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                    <Pencil className="h-3 w-3" aria-hidden="true" />
                   </button>
                 )}
 
@@ -597,12 +692,12 @@ export function ChatPanel({
                       type="button"
                       onClick={() => void handleCopy(m.id, m.text)}
                       aria-label="Copy message"
-                      className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] text-ink-muted transition-colors hover:bg-raised hover:text-ink-primary"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] text-ink-muted transition-colors hover:bg-raised hover:text-ink-primary"
                     >
                       {copiedId === m.id ? (
-                        <Check className="h-3 w-3 text-state-live" aria-hidden="true" />
+                        <Check className="h-3.5 w-3.5 text-state-live" aria-hidden="true" />
                       ) : (
-                        <Copy className="h-3 w-3" aria-hidden="true" />
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
                     </button>
                     {onFeedback && (
@@ -613,13 +708,13 @@ export function ChatPanel({
                           aria-label="Sounds like them"
                           aria-pressed={m.feedback === 'like_me'}
                           className={cn(
-                            'inline-flex h-5 w-5 items-center justify-center rounded-[4px] transition-colors',
+                            'inline-flex h-7 w-7 items-center justify-center rounded-[4px] transition-colors',
                             m.feedback === 'like_me'
                               ? 'bg-signal-wash text-signal'
                               : 'text-ink-muted hover:bg-raised hover:text-ink-primary'
                           )}
                         >
-                          <ThumbsUp className="h-3 w-3" aria-hidden="true" />
+                          <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
@@ -627,13 +722,13 @@ export function ChatPanel({
                           aria-label="Feels robotic"
                           aria-pressed={m.feedback === 'ai_slop'}
                           className={cn(
-                            'inline-flex h-5 w-5 items-center justify-center rounded-[4px] transition-colors',
+                            'inline-flex h-7 w-7 items-center justify-center rounded-[4px] transition-colors',
                             m.feedback === 'ai_slop'
                               ? 'bg-[color-mix(in_srgb,var(--state-warn)_18%,transparent)] text-state-warn'
                               : 'text-ink-muted hover:bg-raised hover:text-ink-primary'
                           )}
                         >
-                          <ThumbsDown className="h-3 w-3" aria-hidden="true" />
+                          <ThumbsDown className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </>
                     )}
@@ -667,6 +762,64 @@ export function ChatPanel({
                   ))}
                 </div>
               )}
+
+              {m.sender === 'twin' && !m.streaming && m.flywheelOffer?.question_draft?.trim() && (() => {
+                const esc = escalations[m.id] ?? { status: 'idle' };
+                const promptText =
+                  m.flywheelOffer.prompt?.trim() ||
+                  `Not sure on that one — ask the real ${displayName}?`;
+                return (
+                  <div
+                    data-testid="flywheel-offer-row"
+                    className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2 text-[11.5px]"
+                  >
+                    {esc.status === 'sent' ? (
+                      <p role="status" className="inline-flex items-center gap-1.5 text-state-live">
+                        <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          {esc.outcome === 'already_queued'
+                            ? `Already in ${esc.displayName}'s queue.`
+                            : `Sent to ${esc.displayName} — they can answer in their vault.`}
+                        </span>
+                      </p>
+                    ) : esc.status === 'error' ? (
+                      <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                        <span role="alert" className="min-w-0 flex-1 text-state-error">
+                          {esc.message}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleEscalateQuestion(m)}
+                          className="inline-flex h-7 shrink-0 items-center rounded-[var(--radius-badge)] border border-[color-mix(in_srgb,var(--state-error)_50%,transparent)] px-2.5 font-mono text-[10px] uppercase tracking-[0.06em] text-state-error transition-colors duration-150 ease-detent hover:bg-[color-mix(in_srgb,var(--state-error)_12%,transparent)]"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <span className="min-w-0 flex-1 text-ink-secondary">
+                          {promptText}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={esc.status === 'sending'}
+                          onClick={() => void handleEscalateQuestion(m)}
+                          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--radius-badge)] border border-[color-mix(in_srgb,var(--accent-signal)_55%,transparent)] bg-transparent px-2.5 font-mono text-[10px] font-medium text-signal transition-colors duration-150 ease-detent hover:bg-signal-wash disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {esc.status === 'sending' ? (
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              <span>Sending…</span>
+                            </>
+                          ) : (
+                            <span>Ask real {displayName}</span>
+                          )}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         ))}
@@ -817,8 +970,8 @@ export function ChatPanel({
           }}
           onKeyDown={handleKeyDown}
           onBlur={() => onTypingChange?.(false)}
-          placeholder={dictating ? 'Listening…' : `Ask ${displayName} anything...`}
-          className="max-h-[140px] min-h-[40px] flex-1 resize-none rounded-[var(--radius-control)] border border-hairline bg-well px-3 py-2.5 text-[13px] leading-snug text-ink-primary placeholder:text-ink-muted focus:border-signal focus:outline-none"
+          placeholder={dictating ? 'Listening…' : `Ask ${displayName} anything…`}
+          className="max-h-[140px] min-h-[40px] flex-1 resize-none rounded-[var(--radius-control)] border border-hairline bg-well px-3 py-2.5 text-[13px] leading-snug text-ink-primary placeholder:text-ink-muted focus:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
         />
 
         {isStreaming && onStop ? (

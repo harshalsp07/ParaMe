@@ -30,6 +30,7 @@ _NON_NULLABLE_UPDATE_FIELDS = (
     "voice_config",
     "traits",
     "social_links",
+    "allow_duet_collab",
 )
 _PRIVATE_VOICE_CONFIG_KEYS = {"sample_url"}
 
@@ -65,6 +66,7 @@ def _serialize_public_persona(persona: Any) -> dict[str, Any]:
         "traits": persona.traits,
         "social_links": persona.social_links,
         "is_public": persona.is_public,
+        "allow_duet_collab": bool(getattr(persona, "allow_duet_collab", False)),
     }
 
 
@@ -91,6 +93,7 @@ class PersonaUpdate(BaseModel):
     system_prompt: str | None = None
     avatar_glb_url: str | None = None
     is_public: bool | None = None
+    allow_duet_collab: bool | None = None
     voice_config: dict[str, Any] | None = None
     traits: dict[str, Any] | None = None
     social_links: dict[str, Any] | None = None
@@ -125,7 +128,8 @@ async def get_persona(
 
     query = text("""
         SELECT id, handle, display_name, bio, system_prompt, avatar_glb_url,
-               avatar_provider, voice_provider, voice_config, traits, social_links, is_public
+               avatar_provider, voice_provider, voice_config, traits, social_links,
+               is_public, allow_duet_collab
         FROM personas
         WHERE handle = :handle AND is_public = true
         LIMIT 1

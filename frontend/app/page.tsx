@@ -58,13 +58,13 @@ export default async function HomePage() {
     <div className="min-h-screen bg-void text-ink-primary flex flex-col">
       <SiteHeader active="home" featuredHandle={FEATURED_HANDLE} />
 
-      <main className="flex-1">
+      <main id="main-content" className="flex-1">
         {/* Hero */}
         <section className="border-b border-hairline">
           <div className="mx-auto grid max-w-7xl gap-8 px-6 py-8 lg:grid-cols-12 lg:items-center lg:gap-12 lg:py-10">
             <div className="space-y-6 lg:col-span-6">
               <div className="space-y-4">
-                <h1 className="text-4xl font-semibold tracking-[-0.03em] text-ink-primary leading-[1.05] sm:text-5xl lg:text-[3.4rem]">
+                <h1 className="text-balance text-4xl font-semibold tracking-[-0.03em] text-ink-primary leading-[1.05] sm:text-5xl lg:text-[3.4rem]">
                   A lifelike version of you that talks, remembers, and sings.
                 </h1>
 
@@ -158,9 +158,9 @@ export default async function HomePage() {
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-well">
                       <div
-                        className="h-full rounded-full bg-state-warn transition-[width] duration-300 ease-detent"
+                        className="h-full origin-left rounded-full bg-state-warn transition-transform duration-300 ease-detent"
                         style={{
-                          width: `${Math.min(100, Math.round((sampleCount / MIN_BENCHMARK_SAMPLES) * 100))}%`,
+                          transform: `scaleX(${Math.min(1, sampleCount / MIN_BENCHMARK_SAMPLES)})`,
                         }}
                       />
                     </div>
@@ -187,7 +187,7 @@ export default async function HomePage() {
                 <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
                   3D Likeness
                 </p>
-                <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                <h2 className="text-balance text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
                   One photo turns into a moving face you can talk to.
                 </h2>
                 <p className="text-[15px] leading-relaxed text-ink-secondary">
@@ -252,7 +252,7 @@ export default async function HomePage() {
                   <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
                     Voice &amp; Consent
                   </p>
-                  <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                  <h2 className="text-balance text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
                     Your real voice — unlocked only by your permission.
                   </h2>
                   <p className="text-[15px] leading-relaxed text-ink-secondary">
@@ -302,7 +302,7 @@ export default async function HomePage() {
                 <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
                   Original Singing
                 </p>
-                <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                <h2 className="text-balance text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
                   Write a mood and hear a short song in your voice.
                 </h2>
                 <p className="text-[15px] leading-relaxed text-ink-secondary">
@@ -352,7 +352,7 @@ export default async function HomePage() {
                 <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
                   Memory &amp; Story
                 </p>
-                <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                <h2 className="text-balance text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
                   Answers from your real life — never guesswork.
                 </h2>
                 <p className="text-[15px] leading-relaxed text-ink-secondary">
@@ -379,13 +379,17 @@ export default async function HomePage() {
               </div>
 
               <div className="lg:col-span-7">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src="/images/diagrams/memory-os-schematic.svg"
-                  alt="How your twin remembers you: share your story, organize and protect it, recall what matters, and send unanswered questions back to you"
-                  className="w-full h-auto rounded-[var(--radius-card)]"
-                  decoding="async"
-                />
+                <div className="overflow-hidden rounded-[var(--radius-card)] border border-hairline bg-[var(--diagram-plate)]">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/images/diagrams/memory-os-schematic.svg"
+                    alt="How your twin remembers you: share your story, organize and protect it, recall what matters, and send unanswered questions back to you"
+                    width={920}
+                    height={340}
+                    className="w-full h-auto"
+                    decoding="async"
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -396,20 +400,24 @@ export default async function HomePage() {
           <div className="mx-auto max-w-7xl px-6 py-20 lg:py-24">
             <div className="grid gap-12 lg:grid-cols-12 lg:items-center">
               <div className="order-2 lg:order-1 lg:col-span-7">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src="/images/diagrams/widget-embed-schematic.svg"
-                  alt="How your twin appears everywhere: a small button on your website opens into a full conversation, connected across messaging apps and email"
-                  className="w-full h-auto rounded-[var(--radius-card)]"
-                  decoding="async"
-                />
+                <div className="overflow-hidden rounded-[var(--radius-card)] border border-hairline bg-[var(--diagram-plate)]">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/images/diagrams/widget-embed-schematic.svg"
+                    alt="How your twin appears everywhere: a small button on your website opens into a full conversation, connected across messaging apps and email"
+                    width={920}
+                    height={340}
+                    className="w-full h-auto"
+                    decoding="async"
+                  />
+                </div>
               </div>
 
               <div className="order-1 space-y-5 lg:order-2 lg:col-span-5">
                 <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
                   Everywhere You Are
                 </p>
-                <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                <h2 className="text-balance text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
                   One twin, ready on your site and favorite apps.
                 </h2>
                 <p className="text-[15px] leading-relaxed text-ink-secondary">
@@ -444,7 +452,7 @@ export default async function HomePage() {
                 <p className="text-xs font-medium uppercase tracking-[0.1em] text-oxide">
                   Safety &amp; Control
                 </p>
-                <h2 className="text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
+                <h2 className="text-balance text-3xl font-semibold tracking-[-0.02em] text-ink-primary leading-[1.12] sm:text-4xl">
                   You always stay in charge of your likeness.
                 </h2>
                 <p className="text-[15px] leading-relaxed text-ink-secondary">
@@ -500,7 +508,7 @@ export default async function HomePage() {
         <section className="border-b border-hairline bg-chassis">
           <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-8 px-6 py-16 lg:flex-row lg:items-center lg:py-20">
             <div className="max-w-xl space-y-3">
-              <h2 className="text-3xl font-semibold tracking-[-0.025em] text-ink-primary sm:text-4xl">
+              <h2 className="text-balance text-3xl font-semibold tracking-[-0.025em] text-ink-primary sm:text-4xl">
                 Try a live call, or build your own in minutes.
               </h2>
               <p className="text-[15px] leading-relaxed text-ink-secondary">

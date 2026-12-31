@@ -21,6 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import AsyncSessionLocal, get_db
+from db.tenant import set_tenant_local
 from routers.songs import (
     VISITOR_COOKIE_MAX_AGE_S,
     VISITOR_COOKIE_NAME,
@@ -32,6 +33,7 @@ from services.auth import require_clerk_user, require_persona_owner
 from services.brain import (
     DoneEvent,
     FAST_WEB_EMBED_DEADLINE_S,
+    FlywheelOfferEvent,
     MemoryEvent,
     MetaEvent,
     MoodEvent,
@@ -194,7 +196,7 @@ async def _fetch_public_persona(db: AsyncSession, handle: str) -> Any:
     result = await db.execute(
         text(
             """
-            SELECT id, handle, display_name, bio, system_prompt, traits, is_public,
+            SELECT id, tenant_id, handle, display_name, bio, system_prompt, traits, is_public,
                    active_voice_version
             FROM personas
             WHERE handle = :handle AND is_public = true
@@ -262,6 +264,7 @@ async def _persist_unanswered_chat_flag(
     try:
         async with session_factory() as db:
             tenant_id = await resolve_persona_tenant_id(db, str(persona_id))
+            await set_tenant_local(db, tenant_id)
             await db.execute(
                 text(
                     """
@@ -326,6 +329,7 @@ async def chat_stream(
         raise HTTPException(status_code=403, detail="Bot verification failed. Please retry.")
 
     persona = await _fetch_public_persona(db, req.persona_handle)
+    persona_tenant_id = getattr(persona, "tenant_id", None)
     if await shared_redis.is_kill_switch_active(str(persona.id)):
         raise HTTPException(status_code=403, detail="PERSONA_FROZEN")
     is_owner_chat = await _is_owner_request(request, db, req.persona_handle)
@@ -458,6 +462,7 @@ async def chat_stream(
                                 str(persona.id),
                                 visitor_id,
                                 session_id,
+                                tenant_id=str(persona_tenant_id) if persona_tenant_id else None,
                             )
                             if sess_state:
                                 server_summary = str(sess_state.get("rolling_summary") or "")
@@ -537,6 +542,14 @@ async def chat_stream(
                         event.question,
                         event.max_rag_score,
                     )
+                elif isinstance(event, FlywheelOfferEvent):
+                    yield _format_sse(
+                        "flywheel_offer",
+                        {
+                            "question_draft": event.question_draft,
+                            "prompt": event.prompt,
+                        },
+                    )
                 elif isinstance(event, DoneEvent):
                     if pending_tts:
                         for ready_payload in await _drain_completed_tts(wait_all=True):
@@ -576,6 +589,7 @@ async def chat_stream(
                                     persona_id=str(persona.id),
                                     visitor_id=visitor_id,
                                     session_id=session_id,
+                                    tenant_id=str(persona_tenant_id) if persona_tenant_id else None,
                                     delta_turns=1,
                                 )
                                 full_history = list(req.history) + [
@@ -587,6 +601,7 @@ async def chat_stream(
                                     persona_id=str(persona.id),
                                     visitor_id=visitor_id,
                                     session_id=session_id,
+                                    tenant_id=str(persona_tenant_id) if persona_tenant_id else None,
                                     history=full_history,
                                     turn_count=int(updated_state.get("turn_count") or (session_turn_count + 1)),
                                     summarized_up_to_turn=int(updated_state.get("summarized_up_to_turn") or summarized_up_to),
@@ -635,11 +650,18 @@ async def get_visitor_session(
 ):
     """Hydrate the signed anonymous visitor's latest thread across browser reloads."""
     persona = await _fetch_public_persona(db, persona_handle)
+    persona_tenant_id = getattr(persona, "tenant_id", None)
     visitor_id, new_cookie = _resolve_visitor_cookie(request)
     state: dict[str, Any] | None = None
     messages: list[dict[str, Any]] = []
     try:
-        state = await load_session_state(db, str(persona.id), visitor_id, session_id)
+        state = await load_session_state(
+            db,
+            str(persona.id),
+            visitor_id,
+            session_id,
+            tenant_id=str(persona_tenant_id) if persona_tenant_id else None,
+        )
         if state and state.get("session_id"):
             messages = await load_session_messages(
                 db,
@@ -671,6 +693,7 @@ async def delete_visitor_session(
 ):
     """Reset the active thread or forget all visitor-scoped session data."""
     persona = await _fetch_public_persona(db, persona_handle)
+    persona_tenant_id = getattr(persona, "tenant_id", None)
     cookies = getattr(request, "cookies", None) or {}
     visitor_id = verify_visitor_cookie(cookies.get(VISITOR_COOKIE_NAME))
     if not visitor_id:
@@ -681,6 +704,7 @@ async def delete_visitor_session(
             persona_id=str(persona.id),
             visitor_id=visitor_id,
             session_id=session_id,
+            tenant_id=str(persona_tenant_id) if persona_tenant_id else None,
             forget_all=forget,
         )
     except Exception:
@@ -699,7 +723,8 @@ async def submit_message_feedback(
     persona = await _fetch_public_persona(db, req.persona_handle)
     visitor_id, new_cookie = _resolve_visitor_cookie(request)
     try:
-        tenant_id = await resolve_persona_tenant_id(db, str(persona.id))
+        tenant_id = getattr(persona, "tenant_id", None) or await resolve_persona_tenant_id(db, str(persona.id))
+        await set_tenant_local(db, tenant_id)
         await db.execute(
             text(
                 """
@@ -743,6 +768,8 @@ async def list_message_feedback(
     """Owner-authenticated inbox of visitor voice-likeness feedback (like_me / ai_slop)."""
     user = await require_clerk_user(authorization)
     persona = await require_persona_owner(db, persona_handle, user)
+    if getattr(persona, "tenant_id", None) is not None:
+        await set_tenant_local(db, persona.tenant_id)
     res = await db.execute(
         text(
             """
@@ -798,6 +825,8 @@ async def promote_feedback_exemplar(
     """Promote a liked reply into personas.voice_config.style_exemplars (max 8 kept)."""
     user = await require_clerk_user(authorization)
     persona = await require_persona_owner(db, req.persona_handle, user)
+    if getattr(persona, "tenant_id", None) is not None:
+        await set_tenant_local(db, persona.tenant_id)
     try:
         fb_uuid = uuid.UUID(feedback_id)
     except ValueError as exc:

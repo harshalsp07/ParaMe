@@ -174,7 +174,7 @@ export default function DevicesPage() {
     void loadAll();
   };
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://parame.app';
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://parame.harshalsp.com';
   const embedSnippet = handle
     ? `<script src="${origin}/widget.js" data-twin="${handle}" data-domain="${origin}" async></script>`
     : '';
@@ -192,7 +192,7 @@ export default function DevicesPage() {
         </div>
 
         {notice && (
-          <div className={`rounded-[10px] border px-4 py-3 text-sm ${notice.ok ? 'border-live/40 bg-well text-ink-primary' : 'border-error/40 bg-well text-error'}`}>
+          <div className={`rounded-[10px] border px-4 py-3 text-sm ${notice.ok ? 'border-state-live/40 bg-well text-ink-primary' : 'border-state-error/40 bg-well text-state-error'}`}>
             {notice.text}{' '}
             {!notice.ok && notice.text.toLowerCase().includes('upgrade') && (
               <Link href="/dashboard/billing" className="underline text-signal">View plans</Link>
@@ -268,7 +268,12 @@ export default function DevicesPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="devices-room-name" className="sr-only">
+                Room name
+              </label>
               <Input
+                id="devices-room-name"
+                aria-label="Room name"
                 placeholder="Room name (e.g. Warm Loft)"
                 value={roomName}
                 onChange={(e) => setRoomName(e.target.value)}
@@ -323,12 +328,12 @@ export default function DevicesPage() {
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
-                <Code2 className="h-4 w-4 text-live" />
+                <Code2 className="h-4 w-4 text-state-live" />
                 Embeddable Floating Twin Widget
               </CardTitle>
               <CardDescription>Drop this script onto any website, portfolio, or Notion embed.</CardDescription>
             </CardHeader>
-            <CardContent className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-hairline bg-well p-3 mx-6 mb-6">
+            <CardContent className="flex flex-wrap items-center justify-between gap-3 bg-well/80 p-3 mx-6 mb-6 rounded-[8px]">
               <code className="break-all font-mono text-[11px] text-ink-primary">{embedSnippet}</code>
               <Button
                 size="sm"
@@ -339,7 +344,7 @@ export default function DevicesPage() {
                   window.setTimeout(() => setEmbedCopied(false), 1800);
                 }}
               >
-                {embedCopied ? <Check className="mr-1 h-3.5 w-3.5 text-live" /> : <Copy className="mr-1 h-3.5 w-3.5" />}
+                {embedCopied ? <Check className="mr-1 h-3.5 w-3.5 text-state-live" /> : <Copy className="mr-1 h-3.5 w-3.5" />}
                 {embedCopied ? 'Copied' : 'Copy'}
               </Button>
             </CardContent>
@@ -353,11 +358,16 @@ export default function DevicesPage() {
                 <KeyRound className="h-4 w-4 text-signal" />
                 Developer API Keys (Pro Studio)
               </CardTitle>
-              <CardDescription>Scoped SHA-256-hashed keys (`pmk_...`) shown only once at creation and enforced on every request.</CardDescription>
+              <CardDescription>Scoped SHA-256-hashed keys (<code className="font-mono text-ink-primary">pmk_…</code>) shown only once at creation and enforced on every request.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="flex gap-2">
+                <label htmlFor="devices-key-label" className="sr-only">
+                  Key label
+                </label>
                 <Input
+                  id="devices-key-label"
+                  aria-label="Key label"
                   placeholder="Key label (e.g. OBS Virtual Webcam)"
                   value={newKeyLabel}
                   onChange={(e) => setNewKeyLabel(e.target.value)}
@@ -368,8 +378,8 @@ export default function DevicesPage() {
                 </Button>
               </div>
               {revealedKey && (
-                <div className="flex items-center justify-between gap-3 rounded-[8px] border border-live/40 bg-well p-3 font-mono text-xs">
-                  <code className="truncate text-live">{revealedKey}</code>
+                <div className="flex items-center justify-between gap-3 rounded-[8px] border border-state-live/40 bg-well p-3 font-mono text-xs">
+                  <code className="truncate text-state-live">{revealedKey}</code>
                   <Button
                     size="sm"
                     variant="ghost"

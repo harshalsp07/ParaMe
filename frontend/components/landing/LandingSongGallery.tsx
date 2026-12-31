@@ -109,6 +109,7 @@ export function LandingSongGallery({ songs, handle }: LandingSongGalleryProps) {
               voiceBus={voiceBus}
               hideHeader
               onPlayStarted={handlePlayStarted}
+              className="border-0 bg-transparent p-0"
             />
           </article>
         );

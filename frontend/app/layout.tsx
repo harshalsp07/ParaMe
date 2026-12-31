@@ -66,11 +66,14 @@ export default function RootLayout({
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "try{if(localStorage.getItem('parame:theme')==='ceramic'){document.documentElement.setAttribute('data-theme','ceramic');}}catch(e){}",
+              "try{if(localStorage.getItem('parame:theme')==='ceramic'){document.documentElement.setAttribute('data-theme','ceramic');document.documentElement.classList.remove('dark');}}catch(e){}",
           }}
         />
       </head>
       <body className="bg-void text-ink-primary font-sans antialiased min-h-screen">
+        <a href="#main-content" className="skip-link">
+          Skip to main content
+        </a>
         {children}
       </body>
     </html>

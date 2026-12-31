@@ -394,7 +394,7 @@ export default function PublicTwinClient({
           >
             <TwinStage
               variant="call"
-              deferEngineUntilInteraction
+              deferEngineUntilInteraction={Boolean(stageAsset.previewUrl)}
               asset={stageAsset}
               fallbackGlbUrl={fallbackGlbUrl}
               animator={stage.animatorProxyRef.current!}

@@ -420,8 +420,10 @@ async def test_durable_db_device_pairing_api_keys_entitlements_and_rooms(monkeyp
         assert modes.status_code == 200
         mode_map = {m["id"]: m for m in modes.json()["modes"]}
         assert mode_map["single_lam"]["enabled"] is True
-        assert mode_map["hravatar_relight"]["enabled"] is True
-        assert mode_map["full_body_lhm"]["enabled"] is True
+        assert mode_map["hravatar_relight"]["enabled"] is False
+        assert mode_map["hravatar_relight"]["status"] == "coming_soon"
+        assert mode_map["full_body_lhm"]["enabled"] is False
+        assert mode_map["full_body_lhm"]["status"] == "coming_soon"
         assert "da3_fast" not in mode_map
         assert "flashavatar_mv" not in mode_map
 

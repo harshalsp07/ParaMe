@@ -45,8 +45,61 @@ export interface ParsedSpzCloud {
   radius: number;
 }
 
+export interface SpzV4Header {
+  magic: number;
+  version: 4;
+  numPoints: number;
+  shDegree: number;
+  fractionalBits: number;
+  flags: number;
+  numStreams: number;
+  tocByteOffset: number;
+}
+
+export class SpzFormatError extends Error {
+  readonly code: 'SPZ_V4_ZSTD_UNSUPPORTED' | 'SPZ_INVALID';
+  readonly header?: SpzV4Header;
+
+  constructor(
+    message: string,
+    code: 'SPZ_V4_ZSTD_UNSUPPORTED' | 'SPZ_INVALID' = 'SPZ_INVALID',
+    header?: SpzV4Header
+  ) {
+    super(message);
+    this.name = 'SpzFormatError';
+    this.code = code;
+    this.header = header;
+  }
+}
+
+export function parseSpzV4Header(rawBytes: Uint8Array): SpzV4Header {
+  if (rawBytes.byteLength < 32) {
+    throw new SpzFormatError('SPZ v4 buffer truncated (< 32-byte plaintext header)');
+  }
+  const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+  const magic = view.getUint32(0, true);
+  if (magic !== SPZ_MAGIC_LE) {
+    throw new SpzFormatError(`Invalid SPZ magic 0x${magic.toString(16)}`);
+  }
+  const version = view.getUint32(4, true);
+  if (version !== 4) {
+    throw new SpzFormatError(`Expected SPZ version 4, got ${version}`);
+  }
+  return {
+    magic,
+    version: 4,
+    numPoints: view.getUint32(8, true),
+    shDegree: rawBytes[12],
+    fractionalBits: rawBytes[13],
+    flags: rawBytes[14],
+    numStreams: rawBytes[15],
+    tocByteOffset: view.getUint32(16, true),
+  };
+}
+
 export interface CustomRoomHandle {
   pointCount: number;
+  notice?: string;
   setPointerOffset(x: number, y: number): void;
   setReducedMotion(reduced: boolean): void;
   dispose(): void;
@@ -58,6 +111,7 @@ export interface CustomRoomMountOptions {
   signal: AbortSignal;
   onReady?: (pointCount: number) => void;
   onFallbackImage?: (imageUrl: string) => void;
+  onNotice?: (message: string) => void;
   onError?: (reason: string) => void;
 }
 
@@ -126,8 +180,16 @@ export function parseSpzBytes(rawBytes: Uint8Array): ParsedSpzCloud {
     throw new Error(`Invalid SPZ magic 0x${magic.toString(16)}`);
   }
   const version = view.getUint32(4, true);
+  if (version === 4) {
+    const header = parseSpzV4Header(rawBytes);
+    throw new SpzFormatError(
+      `SPZ v4 (${header.numPoints.toLocaleString()} points, ${header.numStreams} ZSTD streams, SH${header.shDegree}) is not supported by the pure-Three.js fallback decoder; install SparkJS or upload an SPZ v2/v3 file.`,
+      'SPZ_V4_ZSTD_UNSUPPORTED',
+      header
+    );
+  }
   if (version < 2 || version > 3) {
-    throw new Error(`Unsupported SPZ version ${version}`);
+    throw new SpzFormatError(`Unsupported SPZ version ${version}`);
   }
   const numPoints = view.getUint32(8, true);
   if (numPoints === 0) {
@@ -357,7 +419,7 @@ export async function mountCustomRoomBackdrop(
   host: HTMLElement,
   opts: CustomRoomMountOptions
 ): Promise<CustomRoomHandle | null> {
-  const { format, url, signal, onReady, onFallbackImage, onError } = opts;
+  const { format, url, signal, onReady, onFallbackImage, onNotice, onError } = opts;
   try {
     const res = await fetch(url, { signal, mode: 'cors' });
     if (!res.ok) {
@@ -373,17 +435,24 @@ export async function mountCustomRoomBackdrop(
     if (format === 'sog') {
       const previewUrl = extractSogPreviewUrl(bytes, url);
       if (previewUrl) {
+        const notice = 'Showing 2D preview image from .sog scene (SparkJS 3DGS renderer unavailable).';
+        console.warn('[room-splat-loader]', notice);
+        onNotice?.(notice);
         onFallbackImage?.(previewUrl);
         return null;
       }
       const zipPreview = await extractSogZipPreview(bytes);
       if (zipPreview && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const notice = 'Showing embedded 2D preview from .sog bundle (SparkJS 3DGS renderer unavailable).';
+        console.warn('[room-splat-loader]', notice);
+        onNotice?.(notice);
         const owned = new Uint8Array(zipPreview.bytes.byteLength);
         owned.set(zipPreview.bytes);
         const blobUrl = URL.createObjectURL(new Blob([owned], { type: zipPreview.mimeType }));
         onFallbackImage?.(blobUrl);
         return {
           pointCount: 0,
+          notice,
           setPointerOffset() {},
           setReducedMotion() {},
           dispose() {
@@ -499,10 +568,15 @@ export async function mountCustomRoomBackdrop(
       rafId = window.requestAnimationFrame(renderLoop);
     };
     renderLoop();
+    const fallbackNotice =
+      'Rendering unsorted THREE.Points preview instead of full SparkJS 3D Gaussian splats.';
+    console.warn('[room-splat-loader]', fallbackNotice);
+    onNotice?.(fallbackNotice);
     onReady?.(cloud.pointCount);
 
     return {
       pointCount: cloud.pointCount,
+      notice: fallbackNotice,
       setPointerOffset(x: number, y: number) {
         pointerX = Number.isFinite(x) ? Math.max(-1, Math.min(1, x)) : 0;
         pointerY = Number.isFinite(y) ? Math.max(-1, Math.min(1, y)) : 0;

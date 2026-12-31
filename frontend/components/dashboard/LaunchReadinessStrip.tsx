@@ -50,9 +50,9 @@ export function LaunchReadinessStrip({
 
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-well">
         <div
-          className="h-full transition-[width] duration-200 ease-detent"
+          className="h-full origin-left transition-transform duration-200 ease-detent"
           style={{
-            width: `${pct}%`,
+            transform: `scaleX(${pct / 100})`,
             backgroundColor: completedCount === steps.length ? 'var(--state-live)' : 'var(--accent-signal)',
           }}
         />

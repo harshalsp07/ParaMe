@@ -140,6 +140,11 @@ export type StreamEvent =
       tts_error?: string;
     }
   | {
+      type: 'flywheel_offer';
+      question_draft: string;
+      prompt: string;
+    }
+  | {
       type: 'done';
       session_id: string;
       provider?: string;
@@ -446,6 +451,19 @@ export interface FlywheelListResponse {
   };
 }
 
+export interface FlywheelAskRequest {
+  persona_handle: string;
+  question: string;
+  turnstile_token?: string;
+  visitor_id?: string;
+}
+
+export interface FlywheelAskResponse {
+  status: 'queued' | 'already_queued';
+  question_id: string;
+  display_name: string;
+}
+
 export interface LyricWordTiming {
   word?: string;
   text?: string;
@@ -627,7 +645,7 @@ async function consumeSseStream(
   }
 }
 
-function toStreamEvent(eventName: string, rawJson: string): StreamEvent | null {
+export function toStreamEvent(eventName: string, rawJson: string): StreamEvent | null {
   let payload: Record<string, unknown>;
   try {
     const parsed = JSON.parse(rawJson);
@@ -678,6 +696,22 @@ function toStreamEvent(eventName: string, rawJson: string): StreamEvent | null {
         ...(typeof payload.cached === 'boolean' ? { cached: payload.cached } : {}),
         ...(typeof payload.tts_error === 'string' ? { tts_error: payload.tts_error } : {}),
       };
+    case 'flywheel_offer': {
+      const questionDraft =
+        typeof payload.question_draft === 'string'
+          ? payload.question_draft.trim()
+          : '';
+      if (!questionDraft) {
+        return null;
+      }
+      const prompt =
+        typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
+      return {
+        type: 'flywheel_offer',
+        question_draft: questionDraft,
+        prompt,
+      };
+    }
     case 'done':
       return {
         type: 'done',
@@ -889,6 +923,10 @@ export interface AvatarUploadResponse {
 export interface AvatarBuildRequest {
   handle: string;
   photo_key: string;
+  mode?: string;
+  bundle_key?: string;
+  look_name?: string;
+  c2pa_sha256?: string;
 }
 
 export interface AvatarBuildResponse {
@@ -1486,6 +1524,24 @@ export const api = {
           body: JSON.stringify({ persona_handle: personaHandle }),
         }
       ),
+
+    ask: (payload: FlywheelAskRequest) => {
+      const body: Record<string, string> = {
+        persona_handle: payload.persona_handle,
+        question: payload.question,
+      };
+      if (payload.turnstile_token) {
+        body.turnstile_token = payload.turnstile_token;
+      }
+      if (payload.visitor_id) {
+        body.visitor_id = payload.visitor_id;
+      }
+      return request<FlywheelAskResponse>(`/api/flywheel/ask`, {
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify(body),
+      });
+    },
   },
 
   async getStarters(handle: string): Promise<string[]> {

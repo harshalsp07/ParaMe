@@ -28,8 +28,11 @@ export function PostcardPlayer({
   const [dragging, setDragging] = React.useState(false);
   const [remixCount, setRemixCount] = React.useState(initialRemixCount);
   const [remixing, setRemixing] = React.useState(false);
+  const [remixError, setRemixError] = React.useState<string | null>(null);
   const startXRef = React.useRef(0);
   const startYawRef = React.useRef(0);
+
+  const clampYaw = React.useCallback((deg: number) => Math.max(-55, Math.min(55, Math.round(deg))), []);
 
   const cameraScript = React.useMemo(
     () =>
@@ -46,21 +49,28 @@ export function PostcardPlayer({
 
   const handleRemix = React.useCallback(async () => {
     setRemixing(true);
+    setRemixError(null);
     try {
       const base = apiBaseUrl.replace(/\/$/, '');
-      if (base) {
-        const res = await fetch(`${base}/api/postcards/${encodeURIComponent(postcardId)}/remix`, {
-          method: 'POST',
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { remix_count?: number };
-          if (typeof data.remix_count === 'number') {
-            setRemixCount(data.remix_count);
-            return;
-          }
-        }
+      if (!base) {
+        setRemixError('Remix API is not configured in this preview.');
+        return;
       }
-      setRemixCount((c) => c + 1);
+      const res = await fetch(`${base}/api/postcards/${encodeURIComponent(postcardId)}/remix`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        setRemixError('Could not record remix right now. Please try again.');
+        return;
+      }
+      const data = (await res.json()) as { remix_count?: number };
+      if (typeof data.remix_count === 'number') {
+        setRemixCount(data.remix_count);
+        return;
+      }
+      setRemixError('Server returned an unexpected remix response.');
+    } catch {
+      setRemixError('Network error while remixing postcard. Please try again.');
     } finally {
       setRemixing(false);
     }
@@ -69,7 +79,7 @@ export function PostcardPlayer({
   return (
     <main className="flex min-h-[100dvh] flex-col items-center justify-center bg-void p-6 text-ink-primary">
       <div className="w-full max-w-xl space-y-5 rounded-[var(--radius-card)] border border-hairline bg-chassis p-8 text-center">
-        <div className="caliper-label">INTERACTIVE 3D POSTCARD</div>
+        <div className="caliper-label">INTERACTIVE POSTCARD · BETA PREVIEW</div>
         <h1 className="text-2xl font-semibold">{title}</h1>
         <p className="text-[13px] text-ink-secondary">
           By {displayName} (@{handle}) · {Math.max(1, Math.round((durationMs || 4000) / 1000))}s ·{' '}
@@ -77,8 +87,8 @@ export function PostcardPlayer({
         </p>
 
         <div
-          role="application"
-          aria-label="Drag to orbit 3D postcard"
+          role="group"
+          aria-label="Drag or use buttons to rotate postcard preview"
           onPointerDown={(e) => {
             setDragging(true);
             startXRef.current = e.clientX;
@@ -87,7 +97,7 @@ export function PostcardPlayer({
           onPointerMove={(e) => {
             if (!dragging) return;
             const next = startYawRef.current + (e.clientX - startXRef.current) * 0.4;
-            setYawDeg(Math.max(-55, Math.min(55, Math.round(next))));
+            setYawDeg(clampYaw(next));
           }}
           onPointerUp={() => setDragging(false)}
           onPointerLeave={() => setDragging(false)}
@@ -100,9 +110,40 @@ export function PostcardPlayer({
             @{handle} · {yawDeg}°
           </span>
           <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
-            {cameraScript.length} AI Director cuts · slot scale {propAnchor.scale}
+            Preview · {cameraScript.length} planned cuts · slot scale {propAnchor.scale}
           </span>
         </div>
+
+        <div className="flex flex-wrap justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => setYawDeg((d) => clampYaw(d - 15))}
+            className="caliper-btn-ghost px-3 py-1.5 text-xs"
+          >
+            Rotate Left
+          </button>
+          <button
+            type="button"
+            onClick={() => setYawDeg(0)}
+            disabled={yawDeg === 0}
+            className="caliper-btn-ghost px-3 py-1.5 text-xs"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            onClick={() => setYawDeg((d) => clampYaw(d + 15))}
+            className="caliper-btn-ghost px-3 py-1.5 text-xs"
+          >
+            Rotate Right
+          </button>
+        </div>
+
+        {remixError && (
+          <p role="alert" className="text-xs text-state-error">
+            {remixError}
+          </p>
+        )}
 
         <div className="flex flex-wrap justify-center gap-3">
           <Link href={`/u/${handle}`} className="caliper-btn-signal inline-flex">

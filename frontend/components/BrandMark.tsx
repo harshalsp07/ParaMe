@@ -24,23 +24,23 @@ export function BrandMark({ className, size = 28 }: BrandMarkProps) {
       {/* Back echo / twin wave (vermilion signal) */}
       <path
         d="M17.5 6C23.299 6 28 10.4772 28 16C28 21.5228 23.299 26 17.5 26"
-        stroke="#FF4A1C"
+        stroke="var(--accent-signal)"
         strokeWidth="3.2"
         strokeLinecap="round"
       />
       <path
         d="M18 11.2C20.9 11.6 23 13.6 23 16C23 18.4 20.9 20.4 18 20.8"
-        stroke="#FF4A1C"
+        stroke="var(--accent-signal)"
         strokeWidth="2.1"
         strokeLinecap="round"
         strokeOpacity="0.82"
       />
-      {/* Front anchor form / person silhouette (warm ivory) */}
-      <rect x="4" y="6" width="10.5" height="20" rx="5.25" fill="#F2EFE6" />
+      {/* Front anchor form / person silhouette */}
+      <rect x="4" y="6" width="10.5" height="20" rx="5.25" fill="var(--ink-primary)" />
       {/* Aperture iris dot — live focal point */}
-      <circle cx="9.25" cy="13.5" r="2.15" fill="#0B0B0A" />
+      <circle cx="9.25" cy="13.5" r="2.15" fill="var(--bg-void)" />
       {/* Subtle acoustic link line */}
-      <path d="M9.25 19.5H13.5" stroke="#0B0B0A" strokeWidth="1.9" strokeLinecap="round" />
+      <path d="M9.25 19.5H13.5" stroke="var(--bg-void)" strokeWidth="1.9" strokeLinecap="round" />
     </svg>
   );
 }

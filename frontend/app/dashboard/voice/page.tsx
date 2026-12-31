@@ -929,10 +929,12 @@ export default function VoiceStudioPage() {
             >
               <span className="caliper-label">@</span>
               <input
+                name="handle"
                 aria-label="Persona handle"
+                spellCheck={false}
                 value={handleInput}
                 onChange={(e) => setHandleInput(e.target.value)}
-                className="w-28 rounded-badge border border-hairline bg-well px-2 py-1 font-mono text-xs text-ink-primary focus:border-signal focus:outline-none"
+                className="w-28 rounded-badge border border-hairline bg-well px-2 py-1 font-mono text-xs text-ink-primary focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
               />
               <button type="submit" className="caliper-btn-ghost !px-2.5 !py-1 !text-[11px]">
                 Set
@@ -962,9 +964,9 @@ export default function VoiceStudioPage() {
             </div>
             <div className="h-1 w-full bg-well overflow-hidden">
               <div
-                className="h-full transition-all duration-150 ease-detent"
+                className="h-full origin-left transition-transform duration-150 ease-detent"
                 style={{
-                  width: totals.consentCount >= 1 ? '100%' : '0%',
+                  transform: `scaleX(${totals.consentCount >= 1 ? 1 : 0})`,
                   backgroundColor: totals.consentCount >= 1 ? 'var(--state-live)' : 'var(--state-warn)',
                 }}
               />
@@ -986,9 +988,9 @@ export default function VoiceStudioPage() {
             </div>
             <div className="h-1 w-full bg-well overflow-hidden">
               <div
-                className="h-full transition-all duration-150 ease-detent"
+                className="h-full origin-left transition-transform duration-150 ease-detent"
                 style={{
-                  width: `${Math.min(100, (totals.speechSeconds / minSpeechSeconds) * 100)}%`,
+                  transform: `scaleX(${Math.min(1, totals.speechSeconds / minSpeechSeconds)})`,
                   backgroundColor:
                     totals.speechSeconds >= minSpeechSeconds ? 'var(--state-live)' : 'var(--accent-signal)',
                 }}
@@ -1009,9 +1011,9 @@ export default function VoiceStudioPage() {
             </div>
             <div className="h-1 w-full bg-well overflow-hidden">
               <div
-                className="h-full transition-all duration-150 ease-detent"
+                className="h-full origin-left transition-transform duration-150 ease-detent"
                 style={{
-                  width: `${Math.min(100, (totals.singingSeconds / minSingingForRvc) * 100)}%`,
+                  transform: `scaleX(${Math.min(1, totals.singingSeconds / minSingingForRvc)})`,
                   backgroundColor:
                     totals.singingSeconds >= minSingingForRvc ? 'var(--state-live)' : 'var(--accent-oxide)',
                 }}
@@ -1284,9 +1286,9 @@ export default function VoiceStudioPage() {
                   </div>
                   <div className="h-1.5 w-full bg-well overflow-hidden">
                     <div
-                      className="h-full transition-all duration-100 ease-detent"
+                      className="h-full origin-left transition-transform duration-100 ease-detent"
                       style={{
-                        width: `${uploadPct}%`,
+                        transform: `scaleX(${Math.max(0, Math.min(1, uploadPct / 100))})`,
                         backgroundColor: uploadPct >= 100 ? 'var(--state-live)' : 'var(--accent-signal)',
                       }}
                     />
@@ -1393,9 +1395,9 @@ export default function VoiceStudioPage() {
                   </div>
                   <div className="h-1.5 w-full bg-well overflow-hidden">
                     <div
-                      className="h-full transition-all duration-150 ease-detent"
+                      className="h-full origin-left transition-transform duration-150 ease-detent"
                       style={{
-                        width: `${trainProgress}%`,
+                        transform: `scaleX(${Math.max(0, Math.min(1, trainProgress / 100))})`,
                         backgroundColor:
                           trainStage === 'completed'
                             ? 'var(--state-live)'

@@ -113,7 +113,7 @@ export default function DashboardQuestionsPage() {
       return;
     }
     setDrafts((prev) => ({ ...prev, [qid]: '' }));
-    setNotice({ ok: true, text: 'Saved answer to your Memory Vault.' });
+    setNotice({ ok: true, text: 'Added to Memory Vault — future chats will use this answer.' });
     await loadQuestions(handle, statusTab);
   };
 
@@ -164,7 +164,7 @@ export default function DashboardQuestionsPage() {
                 type="button"
                 aria-selected={statusTab === st}
                 onClick={() => handleSelectTab(st)}
-                className="rounded-t-[8px] border-b-2 px-3.5 py-2 text-xs font-medium capitalize transition-colors duration-150 ease-detent"
+                className="border-b-2 px-3.5 py-2 text-xs font-medium capitalize transition-colors duration-150 ease-detent"
                 style={{
                   borderColor: statusTab === st ? 'var(--accent-signal)' : 'transparent',
                   color: statusTab === st ? 'var(--ink-primary)' : 'var(--ink-muted)',
@@ -261,9 +261,15 @@ export default function DashboardQuestionsPage() {
                       </div>
                     </div>
                   ) : q.answer_text ? (
-                    <p className="mt-2.5 text-xs leading-relaxed text-ink-secondary">
-                      {q.answer_text}
-                    </p>
+                    <div className="mt-2.5 space-y-1.5">
+                      <p className="text-xs leading-relaxed text-ink-secondary">
+                        {q.answer_text}
+                      </p>
+                      <p className="inline-flex items-center gap-1 font-mono text-[11px] text-state-live">
+                        <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>Added to Memory Vault — future chats will use this answer</span>
+                      </p>
+                    </div>
                   ) : null}
                 </li>
               ))}

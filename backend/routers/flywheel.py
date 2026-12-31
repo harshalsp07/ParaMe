@@ -4,17 +4,32 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from db.tenant import set_tenant_local
+from routers.songs import VISITOR_COOKIE_NAME, verify_visitor_cookie
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
+from services.env import extract_client_ip
 from services.memory_os import MemCellDraft, resolve_persona_tenant_id, retain_memory
+from services.redis_cache import shared_redis
+from services.turnstile import verify_turnstile_token
 
 router = APIRouter(prefix="/api/flywheel", tags=["Flywheel"])
+
+FLYWHEEL_ASK_RATE_LIMIT = 5
+FLYWHEEL_ASK_WINDOW_S = 600
+
+
+class PublicAskRequest(BaseModel):
+    persona_handle: str
+    question: str = Field(..., min_length=3, max_length=500)
+    turnstile_token: str | None = None
+    visitor_id: str | None = None
 
 
 class AnswerQuestionRequest(BaseModel):
@@ -24,6 +39,130 @@ class AnswerQuestionRequest(BaseModel):
 
 class DismissQuestionRequest(BaseModel):
     persona_handle: str
+
+
+@router.post("/ask")
+async def ask_real_me(
+    req: PublicAskRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Public visitor endpoint queueing a question for the creator's Knowledge Vault."""
+    clean_handle = req.persona_handle.strip().lower()
+    clean_q = req.question.strip()
+    if len(clean_q) < 3:
+        raise HTTPException(status_code=422, detail="Question must be at least 3 characters.")
+
+    remote_ip = extract_client_ip(request)
+    if not await verify_turnstile_token(
+        req.turnstile_token,
+        remote_ip=remote_ip,
+        expected_action="flywheel_ask",
+    ):
+        raise HTTPException(status_code=403, detail="Bot verification failed. Please retry.")
+
+    p_res = await db.execute(
+        text(
+            """
+            SELECT id, tenant_id, display_name, is_public
+            FROM personas
+            WHERE LOWER(handle) = :handle AND is_public = true
+            LIMIT 1
+            """
+        ),
+        {"handle": clean_handle},
+    )
+    persona = p_res.fetchone()
+    if persona is None or getattr(persona, "is_public", True) is False:
+        raise HTTPException(status_code=404, detail="Persona not found")
+
+    cookies = getattr(request, "cookies", None) or {}
+    cookie_vid = verify_visitor_cookie(cookies.get(VISITOR_COOKIE_NAME))
+    rl_subject = cookie_vid or (req.visitor_id.strip()[:64] if req.visitor_id and req.visitor_id.strip() else remote_ip)
+    allowed = await shared_redis.incr_sliding_window(
+        f"parame:fw_ask:{clean_handle}:{rl_subject}",
+        limit=FLYWHEEL_ASK_RATE_LIMIT,
+        window_s=FLYWHEEL_ASK_WINDOW_S,
+    )
+    if not allowed:
+        raise HTTPException(status_code=429, detail="Too many questions right now. Please wait a few minutes.")
+
+    tenant_id = getattr(persona, "tenant_id", None)
+    if tenant_id is not None:
+        await set_tenant_local(db, tenant_id)
+    display_name = str(getattr(persona, "display_name", None) or clean_handle)
+
+    existing_res = await db.execute(
+        text(
+            """
+            SELECT id
+            FROM unanswered_questions
+            WHERE persona_id = :pid
+              AND status = 'open'
+              AND LOWER(TRIM(question)) = LOWER(TRIM(:q))
+            LIMIT 1
+            """
+        ),
+        {"pid": persona.id, "q": clean_q},
+    )
+    existing = existing_res.fetchone()
+    if existing is not None:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "already_queued",
+                "question_id": str(existing.id),
+                "display_name": display_name,
+            },
+        )
+
+    ins_res = await db.execute(
+        text(
+            """
+            INSERT INTO unanswered_questions (persona_id, tenant_id, question, max_rag_score, status)
+            VALUES (:pid, :tid, :q, 0.0, 'open')
+            ON CONFLICT (persona_id, LOWER(TRIM(question))) WHERE status = 'open'
+            DO NOTHING
+            RETURNING id
+            """
+        ),
+        {"pid": persona.id, "tid": tenant_id, "q": clean_q},
+    )
+    inserted = ins_res.fetchone()
+    if inserted is None:
+        raced_res = await db.execute(
+            text(
+                """
+                SELECT id
+                FROM unanswered_questions
+                WHERE persona_id = :pid
+                  AND status = 'open'
+                  AND LOWER(TRIM(question)) = LOWER(TRIM(:q))
+                LIMIT 1
+                """
+            ),
+            {"pid": persona.id, "q": clean_q},
+        )
+        raced = raced_res.fetchone()
+        await db.commit()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "already_queued",
+                "question_id": str(raced.id) if raced is not None else "",
+                "display_name": display_name,
+            },
+        )
+
+    await db.commit()
+    return JSONResponse(
+        status_code=201,
+        content={
+            "status": "queued",
+            "question_id": str(inserted.id),
+            "display_name": display_name,
+        },
+    )
 
 
 @router.get("/questions")

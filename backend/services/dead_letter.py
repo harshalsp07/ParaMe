@@ -18,6 +18,7 @@ from typing import Any, Literal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from db.tenant import set_tenant_local
 from services.credits import refund_credits
 from services.storage import R2Storage
 from services.telemetry import telemetry
@@ -166,6 +167,8 @@ async def replay_due_dead_letters(
         attempts = max(1, int(getattr(row, "attempts", 1) or 1))
         max_attempts = max(1, int(getattr(row, "max_attempts", 8) or 8))
         try:
+            if tenant_id:
+                await set_tenant_local(db, tenant_id)
             await _replay_single_row(db, row)
             await db.execute(
                 text(
@@ -251,8 +254,11 @@ async def prune_dead_letters(
     *,
     resolved_days: int = 30,
     abandoned_days: int = 90,
+    tenant_id: str | uuid.UUID | None = None,
 ) -> int:
     """Delete terminal dead-letter rows past their retention windows."""
+    if tenant_id is not None:
+        await set_tenant_local(db, tenant_id)
     res_resolved = await db.execute(
         text(
             """

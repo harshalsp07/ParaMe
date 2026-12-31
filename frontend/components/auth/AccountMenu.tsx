@@ -114,7 +114,7 @@ export function AccountMenu({
         <div
           role="menu"
           className={cn(
-            'absolute z-50 mt-2 w-56 rounded-card border border-strong bg-chassis p-1.5 shadow-[0_14px_34px_rgba(0,0,0,0.45)]',
+            'absolute z-50 mt-2 w-56 rounded-card border border-strong bg-chassis p-1.5 shadow-[var(--shadow-floating)]',
             align === 'left' ? 'left-0 bottom-full mb-2 mt-0' : 'right-0 top-full'
           )}
         >

@@ -23,6 +23,7 @@ import httpx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from db.tenant import set_tenant_local
 from services.memory_os import resolve_persona_tenant_id
 from services.redis_cache import UpstashRedisCache, shared_redis
 
@@ -172,6 +173,7 @@ async def load_session_state(
     visitor_id: str,
     session_id: str | None = None,
     *,
+    tenant_id: str | None = None,
     redis_client: UpstashRedisCache | None = None,
 ) -> dict[str, Any] | None:
     """Load the active (or specified) visitor-scoped conversation session."""
@@ -187,6 +189,8 @@ async def load_session_state(
         except Exception:
             pass
 
+    if tenant_id:
+        await set_tenant_local(db, tenant_id)
     if session_id:
         res = await db.execute(
             text(
@@ -284,11 +288,13 @@ async def upsert_session_turn_count(
     persona_id: str,
     visitor_id: str,
     session_id: str,
+    tenant_id: str | None = None,
     delta_turns: int = 1,
     redis_client: UpstashRedisCache | None = None,
 ) -> dict[str, Any]:
     """Create or increment a visitor-scoped conversation_sessions row."""
-    tenant_id = await resolve_persona_tenant_id(db, str(persona_id))
+    resolved_tenant_id = str(tenant_id) if tenant_id else await resolve_persona_tenant_id(db, str(persona_id))
+    await set_tenant_local(db, resolved_tenant_id)
     res = await db.execute(
         text(
             """
@@ -308,7 +314,7 @@ async def upsert_session_turn_count(
         ),
         {
             "pid": persona_id,
-            "tid": tenant_id,
+            "tid": resolved_tenant_id,
             "vid": visitor_id,
             "sid": session_id,
             "delta": max(1, int(delta_turns)),
@@ -344,6 +350,7 @@ async def run_compaction_if_due(
     turn_count: int,
     summarized_up_to_turn: int,
     existing_summary: str = "",
+    tenant_id: str | None = None,
     summarizer_fn: Callable[[str, list[dict[str, str]]], Any] | None = None,
     redis_client: UpstashRedisCache | None = None,
 ) -> bool:
@@ -380,6 +387,8 @@ async def run_compaction_if_due(
         return False
 
     async with session_factory() as db:
+        if tenant_id:
+            await set_tenant_local(db, tenant_id)
         res = await db.execute(
             text(
                 """
@@ -437,11 +446,14 @@ async def delete_visitor_sessions(
     persona_id: str,
     visitor_id: str,
     session_id: str | None = None,
+    tenant_id: str | None = None,
     forget_all: bool = False,
     redis_client: UpstashRedisCache | None = None,
 ) -> dict[str, int]:
     """Reset one session or erase all visitor-scoped sessions & visitor memories."""
     cache = redis_client or shared_redis
+    if tenant_id:
+        await set_tenant_local(db, tenant_id)
     deleted_sessions = 0
     deleted_memories = 0
     if forget_all:

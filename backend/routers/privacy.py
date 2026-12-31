@@ -711,16 +711,24 @@ async def delete_persona_account(
 
     # Collect R2 storage keys before cascading database deletes so objects can be purged.
     r2_keys: list[str] = []
-    for key_sql in (
-        "SELECT storage_key FROM room_backdrops WHERE persona_id = :pid AND storage_key IS NOT NULL",
-        "SELECT storage_key FROM audio_clips WHERE persona_id = :pid AND storage_key IS NOT NULL",
+    for key_sql, cols in (
+        ("SELECT storage_key FROM room_backdrops WHERE persona_id = :pid AND storage_key IS NOT NULL", ("storage_key",)),
+        ("SELECT storage_key FROM audio_clips WHERE persona_id = :pid AND storage_key IS NOT NULL", ("storage_key",)),
+        ("SELECT r2_key, iris_key, preview_key FROM avatars WHERE persona_id = :pid", ("r2_key", "iris_key", "preview_key")),
+        ("SELECT r2_key FROM voice_models WHERE persona_id = :pid AND r2_key IS NOT NULL", ("r2_key",)),
+        ("SELECT r2_key FROM voice_takes WHERE persona_id = :pid AND r2_key IS NOT NULL", ("r2_key",)),
+        ("SELECT mix_key, vocals_key, expressions_key, cover_key FROM songs WHERE persona_id = :pid", ("mix_key", "vocals_key", "expressions_key", "cover_key")),
+        ("SELECT glb_r2_key, spz_r2_key, preview_png_key FROM twin_3d_assets WHERE persona_id = :pid", ("glb_r2_key", "spz_r2_key", "preview_png_key")),
+        ("SELECT audio_r2_key, arkit_track_r2_key, room_spz_r2_key FROM postcards WHERE persona_id = :pid", ("audio_r2_key", "arkit_track_r2_key", "room_spz_r2_key")),
+        ("SELECT media_r2_key FROM persona_memories WHERE persona_id = :pid AND media_r2_key IS NOT NULL", ("media_r2_key",)),
     ):
         try:
             k_res = await db.execute(text(key_sql), {"pid": persona.id})
             for k_row in (k_res.fetchall() if hasattr(k_res, "fetchall") else []):
-                sk = getattr(k_row, "storage_key", None)
-                if isinstance(sk, str) and sk.strip():
-                    r2_keys.append(sk.strip())
+                for col in cols:
+                    sk = getattr(k_row, col, None)
+                    if isinstance(sk, str) and sk.strip():
+                        r2_keys.append(sk.strip())
         except Exception as exc:
             logger.warning("Failed collecting R2 keys for %s (%s)", clean_handle, type(exc).__name__)
 
@@ -807,11 +815,14 @@ def _require_internal_secret(x_internal_secret: str | None) -> None:
 @router.get("/dead-letters")
 async def list_dead_letters(
     status: Literal["pending", "resolved", "abandoned"] = Query(default="pending"),
+    tenant_id: uuid.UUID | None = Query(default=None),
     x_internal_secret: str | None = Header(default=None, alias="X-Internal-Secret"),
     db: AsyncSession = Depends(get_db),
 ):
     """Internal operator endpoint listing exhausted credit_refund / r2_delete side effects."""
     _require_internal_secret(x_internal_secret)
+    if tenant_id is not None:
+        await set_tenant_local(db, tenant_id)
     res = await db.execute(
         text(
             """
@@ -845,11 +856,14 @@ async def list_dead_letters(
 @router.post("/dead-letters/{dl_id}/resolve")
 async def resolve_dead_letter(
     dl_id: uuid.UUID,
+    tenant_id: uuid.UUID | None = Query(default=None),
     x_internal_secret: str | None = Header(default=None, alias="X-Internal-Secret"),
     db: AsyncSession = Depends(get_db),
 ):
     """Mark a pending dead-letter entry as resolved after manual or worker replay."""
     _require_internal_secret(x_internal_secret)
+    if tenant_id is not None:
+        await set_tenant_local(db, tenant_id)
     dl_id_str = str(dl_id)
     res = await db.execute(
         text(

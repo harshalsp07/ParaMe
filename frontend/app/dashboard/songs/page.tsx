@@ -345,7 +345,7 @@ export default function SongsDashboardPage() {
                       value={topic}
                       onChange={(e) => setTopic(e.target.value)}
                       placeholder="Late-night coding with rain on the window"
-                      className="h-10 w-full rounded-control border border-hairline bg-well px-3 text-xs text-ink-primary placeholder:text-ink-muted focus:border-signal focus:outline-none"
+                      className="h-10 w-full rounded-control border border-hairline bg-well px-3 text-xs text-ink-primary placeholder:text-ink-muted focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
                     />
                   </div>
                   <div className="space-y-1.5 md:col-span-2">
@@ -356,7 +356,7 @@ export default function SongsDashboardPage() {
                       id="dash-song-mood"
                       value={mood}
                       onChange={(e) => setMood(e.target.value)}
-                      className="h-10 w-full rounded-control border border-hairline bg-well px-2.5 text-xs text-ink-primary focus:border-signal focus:outline-none"
+                      className="h-10 w-full rounded-control border border-hairline bg-well px-2.5 text-xs text-ink-primary focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
                     >
                       {MOODS.map((m) => (
                         <option key={m} value={m}>{m}</option>
@@ -371,7 +371,7 @@ export default function SongsDashboardPage() {
                       id="dash-song-genre"
                       value={genre}
                       onChange={(e) => setGenre(e.target.value)}
-                      className="h-10 w-full rounded-control border border-hairline bg-well px-2.5 text-xs text-ink-primary focus:border-signal focus:outline-none"
+                      className="h-10 w-full rounded-control border border-hairline bg-well px-2.5 text-xs text-ink-primary focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
                     >
                       {GENRES.map((g) => (
                         <option key={g} value={g}>{g}</option>
@@ -390,7 +390,7 @@ export default function SongsDashboardPage() {
                       step={5}
                       value={durationS}
                       onChange={(e) => setDurationS(Math.max(20, Math.min(90, Number(e.target.value) || 40)))}
-                      className="h-10 w-full rounded-control border border-hairline bg-well px-2.5 font-mono text-xs tabular-nums text-ink-primary focus:border-signal focus:outline-none"
+                      className="h-10 w-full rounded-control border border-hairline bg-well px-2.5 font-mono text-xs tabular-nums text-ink-primary focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
                     />
                   </div>
                   <div className="md:col-span-2">
@@ -406,7 +406,7 @@ export default function SongsDashboardPage() {
                 </form>
 
                 {composeStage && (
-                  <div className="space-y-1.5 rounded-control border border-hairline bg-well p-3">
+                  <div className="space-y-1.5 rounded-control bg-well p-3">
                     <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.08em]">
                       <span
                         className={
@@ -423,9 +423,9 @@ export default function SongsDashboardPage() {
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-raised">
                       <div
-                        className="h-full transition-[width] duration-150 ease-detent"
+                        className="h-full origin-left transition-transform duration-150 ease-detent"
                         style={{
-                          width: `${Math.max(8, composeProgress)}%`,
+                          transform: `scaleX(${Math.max(0.08, Math.min(1, composeProgress / 100))})`,
                           backgroundColor:
                             composeStage === 'completed'
                               ? 'var(--state-live)'
@@ -506,15 +506,16 @@ export default function SongsDashboardPage() {
                         song={song}
                         voiceBus={voiceBus}
                         onPlayStarted={(songId) => void api.songs.recordPlay(songId)}
+                        className="border-0 bg-transparent p-0"
                       />
                     ) : song.status === 'failed' ? (
-                      <div className="rounded-control border border-state-error bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-xs text-state-error">
+                      <div className="rounded-control bg-[color-mix(in_srgb,var(--state-error)_10%,transparent)] px-3 py-2 text-xs text-state-error">
                         {song.error_hint || song.error_code || 'Song generation failed on the GPU worker.'}
                       </div>
                     ) : (
-                      <div className="flex items-center gap-2 rounded-control border border-hairline bg-well px-3 py-2 font-mono text-[11px] text-ink-secondary">
+                      <div className="flex items-center gap-2 rounded-control bg-well px-3 py-2 font-mono text-[11px] text-ink-secondary">
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-signal" />
-                        <span>{song.job_stage || song.status}...</span>
+                        <span>{song.job_stage || song.status}…</span>
                       </div>
                     )}
 

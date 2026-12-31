@@ -16,8 +16,10 @@ export function applyCaliperTheme(theme: CaliperTheme): void {
   root.classList.add('theme-switching');
   if (theme === 'ceramic') {
     root.setAttribute('data-theme', 'ceramic');
+    root.classList.remove('dark');
   } else {
     root.removeAttribute('data-theme');
+    root.classList.add('dark');
   }
   // Force style recalc before removing the transition suppressor so all tokens snap cleanly.
   void root.offsetHeight;

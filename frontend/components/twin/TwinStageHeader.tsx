@@ -112,7 +112,7 @@ export function TwinStageHeader({
               setShowScenePopover(false);
             }}
             className={cn(
-              'inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-colors duration-150 ease-detent',
+              'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition-colors duration-150 ease-detent',
               showAboutPopover
                 ? 'border-strong bg-raised text-ink-primary'
                 : 'border-transparent text-ink-muted hover:border-hairline hover:text-ink-primary'
@@ -125,7 +125,7 @@ export function TwinStageHeader({
           <div
             role="dialog"
             aria-label={`About ${displayName}`}
-            className="absolute left-0 top-full mt-2 w-72 rounded-[var(--radius-card)] border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_94%,transparent)] p-4 text-left shadow-2xl backdrop-blur-md sm:w-80"
+            className="absolute left-0 top-full mt-2 w-72 rounded-[var(--radius-card)] border border-hairline bg-[color-mix(in_srgb,var(--bg-chassis)_94%,transparent)] p-4 text-left shadow-[var(--shadow-floating)] backdrop-blur-md sm:w-80"
           >
             <div className="flex items-start justify-between gap-2">
               <div>
@@ -136,7 +136,7 @@ export function TwinStageHeader({
                 type="button"
                 aria-label="Close about panel"
                 onClick={() => setShowAboutPopover(false)}
-                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-muted hover:bg-raised hover:text-ink-primary"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-muted hover:bg-raised hover:text-ink-primary"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -248,7 +248,7 @@ export function TwinStageHeader({
             aria-hidden="true"
             className={cn(
               'h-1.5 w-1.5 rounded-full',
-              c2paSha256 || watermarkTier === 'audioseal' ? 'bg-live' : 'bg-oxide'
+              c2paSha256 || watermarkTier === 'audioseal' ? 'bg-state-live' : 'bg-oxide'
             )}
           />
           <span className="sm:hidden">AI</span>
@@ -264,7 +264,7 @@ export function TwinStageHeader({
           <div
             role="dialog"
             aria-label="Room scene and ambience"
-            className="absolute right-0 top-full mt-2 z-40 w-[290px] rounded-[var(--radius-card)] border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_96%,transparent)] p-3 shadow-2xl backdrop-blur-md sm:w-[320px]"
+            className="absolute right-0 top-full mt-2 z-40 w-[290px] rounded-[var(--radius-card)] border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_96%,transparent)] p-3 shadow-[var(--shadow-floating)] backdrop-blur-md sm:w-[320px]"
           >
             <div className="mb-2.5 flex items-center justify-between gap-4 px-0.5">
               <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
@@ -276,7 +276,7 @@ export function TwinStageHeader({
                   type="button"
                   aria-label="Close scene menu"
                   onClick={() => setShowScenePopover(false)}
-                  className="inline-flex h-5 w-5 items-center justify-center rounded-full text-ink-muted hover:bg-raised hover:text-ink-primary"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full text-ink-muted hover:bg-raised hover:text-ink-primary"
                 >
                   <X className="h-3 w-3" aria-hidden="true" />
                 </button>

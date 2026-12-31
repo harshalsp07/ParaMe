@@ -19,7 +19,9 @@ import {
   X,
 } from 'lucide-react';
 import { ReticleFrame } from '@/components/ui/reticle-frame';
-import { TwinStage, type AnimatorHandle } from '@/components/twin/TwinStage';
+import { TwinStage, type AnimatorHandle, type FramingMode } from '@/components/twin/TwinStage';
+import { resetRendererPreference, type RendererKind } from '@/lib/twin/capabilities';
+import { SCENES, type SceneId } from '@/lib/twin/scenes';
 import AvaturnCreator from '@/components/AvaturnCreator';
 import LocalGlbCreator from '@/components/LocalGlbCreator';
 import QrPairCard from '@/components/QrPairCard';
@@ -128,6 +130,18 @@ export default function FaceStudioPage() {
   const [qaError, setQaError] = useState<string | null>(null);
 
   // Build & SSE state
+  const [buildModes, setBuildModes] = useState<
+    Array<{
+      id: string;
+      label: string;
+      license: string;
+      enabled: boolean;
+      credits: number;
+      requires_bundle: boolean;
+      status?: string;
+    }>
+  >([]);
+  const [selectedBuildMode, setSelectedBuildMode] = useState<string>('single_lam');
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploadVia, setUploadVia] = useState<'presigned' | 'direct' | null>(null);
   const [buildJobId, setBuildJobId] = useState<string | null>(null);
@@ -146,7 +160,12 @@ export default function FaceStudioPage() {
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [publishNotice, setPublishNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Interactive ARKit preview sliders
+  // Interactive ARKit preview sliders & camera controls
+  const [framing, setFraming] = useState<FramingMode>('portrait');
+  const [rendererChoice, setRendererChoice] = useState<'auto' | RendererKind>('auto');
+  const [previewSceneId, setPreviewSceneId] = useState<SceneId>('warm_atelier');
+  const [showPreviewTelemetry, setShowPreviewTelemetry] = useState(false);
+  const [resetViewSignal, setResetViewSignal] = useState(0);
   const [expressions, setExpressions] = useState<ExpressionState>({
     jawOpen: 0,
     smile: 0,
@@ -219,6 +238,32 @@ export default function FaceStudioPage() {
         wasmAnimatorRef.current.free();
         wasmAnimatorRef.current = null;
       }
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api.avatars
+      .modes()
+      .then((res) => {
+        if (cancelled || !res.data?.modes) return;
+        setBuildModes(res.data.modes);
+        setSelectedBuildMode((prev) => {
+          const current = res.data!.modes.find((m) => m.id === prev);
+          if (current && current.enabled !== false && current.status !== 'coming_soon') {
+            return prev;
+          }
+          const firstReady = res.data!.modes.find(
+            (m) => m.enabled !== false && m.status !== 'coming_soon'
+          );
+          return firstReady?.id ?? prev;
+        });
+      })
+      .catch(() => {
+        // Leave build mode selector empty if capability endpoint is unreachable.
+      });
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -555,8 +600,20 @@ export default function FaceStudioPage() {
     }
   }, [isLoaded, userId, handle, versions, trackBuildJob]);
 
+  const selectedModeInfo = buildModes.find((m) => m.id === selectedBuildMode) ?? null;
+  const isSelectedModeDisabled = Boolean(
+    selectedModeInfo &&
+      (selectedModeInfo.enabled === false || selectedModeInfo.status === 'coming_soon')
+  );
+
   const triggerUploadAndBuild = useCallback(async () => {
     if (!photoBlob || !qaResult?.ok) return;
+    if (isSelectedModeDisabled) {
+      setBuildError(
+        `${selectedModeInfo?.label ?? 'This pipeline'} is coming soon and cannot be submitted yet.`
+      );
+      return;
+    }
     if (!handle) {
       setBuildError('Your persona handle is still loading or missing. Set your handle above or finish onboarding.');
       return;
@@ -596,6 +653,7 @@ export default function FaceStudioPage() {
         {
           handle,
           photo_key: uploaded.photo_key,
+          mode: selectedBuildMode,
         },
         token
       );
@@ -613,7 +671,18 @@ export default function FaceStudioPage() {
       setBuildError(err instanceof Error ? err.message : 'Face build failed.');
       setBuilding(false);
     }
-  }, [photoBlob, handle, qaResult, photoMime, getToken, loadAvatarState, trackBuildJob]);
+  }, [
+    photoBlob,
+    handle,
+    qaResult,
+    photoMime,
+    selectedBuildMode,
+    isSelectedModeDisabled,
+    selectedModeInfo,
+    getToken,
+    loadAvatarState,
+    trackBuildJob,
+  ]);
 
   const handlePublish = useCallback(
     async (avatarId: string) => {
@@ -826,7 +895,7 @@ export default function FaceStudioPage() {
                 aria-label="Persona handle"
                 value={handleInput}
                 onChange={(e) => setHandleInput(e.target.value)}
-                className="w-28 rounded-badge border border-hairline bg-well px-2 py-1 font-mono text-xs text-ink-primary focus:border-signal focus:outline-none"
+                className="w-28 rounded-badge border border-hairline bg-well px-2 py-1 font-mono text-xs text-ink-primary focus:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
               />
               <button type="submit" className="caliper-btn-ghost !px-2.5 !py-1 !text-[11px]">
                 Set
@@ -891,6 +960,43 @@ export default function FaceStudioPage() {
               <AlertTriangle className="w-4 h-4 shrink-0" />
             )}
             <span>{publishNotice.text}</span>
+          </div>
+        )}
+
+        {activeTab === 'lam' && buildModes.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            {buildModes.map((mode) => {
+              const disabled = mode.enabled === false || mode.status === 'coming_soon';
+              const active = selectedBuildMode === mode.id && !disabled;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  disabled={disabled}
+                  aria-pressed={active}
+                  onClick={() => setSelectedBuildMode(mode.id)}
+                  className={cn(
+                    'inline-flex items-center gap-2 rounded-control border px-3 py-1.5 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal',
+                    disabled
+                      ? 'cursor-not-allowed border-hairline bg-well text-ink-muted opacity-75'
+                      : active
+                        ? 'border-signal bg-[color-mix(in_srgb,var(--accent-signal)_10%,transparent)] text-ink-primary'
+                        : 'border-hairline bg-chassis text-ink-secondary hover:border-strong hover:text-ink-primary'
+                  )}
+                >
+                  <span>{mode.label}</span>
+                  {disabled ? (
+                    <span className="rounded-badge border border-hairline bg-raised px-1.5 py-0.5 text-[9px] uppercase tracking-[0.06em] text-ink-muted">
+                      Coming soon
+                    </span>
+                  ) : (
+                    <span className="tabular-nums text-[10px] text-ink-muted">
+                      {mode.credits} cr
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -1080,7 +1186,7 @@ export default function FaceStudioPage() {
                     </button>
                     <button
                       type="button"
-                      disabled={!qaResult?.ok || building}
+                      disabled={!qaResult?.ok || building || isSelectedModeDisabled}
                       onClick={() => void triggerUploadAndBuild()}
                       className="caliper-btn-signal"
                     >
@@ -1188,7 +1294,7 @@ export default function FaceStudioPage() {
                   </div>
                   <div className="h-1.5 w-full bg-well overflow-hidden">
                     <div
-                      className="h-full transition-all duration-150 ease-detent"
+                      className="h-full transition-[width] duration-150 ease-detent"
                       style={{
                         width: `${
                           buildStage === 'uploading_photo' && uploadPct !== null
@@ -1231,7 +1337,7 @@ export default function FaceStudioPage() {
             {/* RIGHT: Interactive TwinStage Preview + ARKit Sliders + Publish/Rollback */}
             <aside className="lg:col-span-6 space-y-4">
               <div className="caliper-panel p-4 space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="caliper-label">INTERACTIVE STAGE PREVIEW</div>
                     <h2 className="text-sm font-semibold mt-0.5">
@@ -1242,15 +1348,114 @@ export default function FaceStudioPage() {
                           : 'Fallback GLB Preview'}
                     </h2>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpressions({ jawOpen: 0, smile: 0, blink: 0, browUp: 0 })
-                    }
-                    className="caliper-btn-ghost !px-2.5 !py-1 !text-[11px]"
-                  >
-                    Reset Pose
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setResetViewSignal((n) => n + 1)}
+                      className="caliper-btn-ghost !px-2.5 !py-1 !text-[11px]"
+                    >
+                      Reset View
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpressions({ jawOpen: 0, smile: 0, blink: 0, browUp: 0 })
+                      }
+                      className="caliper-btn-ghost !px-2.5 !py-1 !text-[11px]"
+                    >
+                      Reset Pose
+                    </button>
+                  </div>
+                </div>
+
+                {/* Compact CALIPER preview toolbar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-hairline bg-well px-2.5 py-2">
+                  <div className="flex items-center gap-1.5" role="group" aria-label="Camera framing">
+                    <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted pr-1">
+                      Framing
+                    </span>
+                    {(['portrait', 'bust'] as const).map((option) => (
+                      <button
+                        key={option}
+                        type="button"
+                        aria-pressed={framing === option}
+                        onClick={() => setFraming(option)}
+                        className={cn(
+                          'rounded-badge border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal',
+                          framing === option
+                            ? 'border-signal bg-[color-mix(in_srgb,var(--accent-signal)_12%,transparent)] text-ink-primary'
+                            : 'border-hairline bg-chassis text-ink-muted hover:text-ink-primary'
+                        )}
+                      >
+                        {option}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Renderer backend">
+                    <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted pr-1">
+                      Renderer
+                    </span>
+                    {(['auto', 'mesh', 'splat'] as const).map((option) => (
+                      <button
+                        key={option}
+                        type="button"
+                        aria-pressed={rendererChoice === option}
+                        onClick={() => setRendererChoice(option)}
+                        className={cn(
+                          'rounded-badge border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal',
+                          rendererChoice === option
+                            ? 'border-signal bg-[color-mix(in_srgb,var(--accent-signal)_12%,transparent)] text-ink-primary'
+                            : 'border-hairline bg-chassis text-ink-muted hover:text-ink-primary'
+                        )}
+                      >
+                        {option}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resetRendererPreference();
+                        setRendererChoice('auto');
+                        setResetViewSignal((n) => n + 1);
+                      }}
+                      className="rounded-badge border border-hairline bg-chassis px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-secondary transition-colors hover:border-strong hover:text-ink-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
+                    >
+                      Reset
+                    </button>
+                  </div>
+
+                  <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2">
+                    <label className="flex items-center gap-1.5">
+                      <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted pr-1">
+                        Lighting
+                      </span>
+                      <select
+                        value={previewSceneId}
+                        onChange={(e) => setPreviewSceneId(e.target.value as SceneId)}
+                        className="rounded-badge border border-hairline bg-chassis px-2 py-0.5 font-mono text-[10px] text-ink-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
+                      >
+                        {SCENES.map((scene) => (
+                          <option key={scene.id} value={scene.id}>
+                            {scene.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      aria-pressed={showPreviewTelemetry}
+                      onClick={() => setShowPreviewTelemetry((prev) => !prev)}
+                      className={cn(
+                        'rounded-badge border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal',
+                        showPreviewTelemetry
+                          ? 'border-signal bg-[color-mix(in_srgb,var(--accent-signal)_12%,transparent)] text-ink-primary'
+                          : 'border-hairline bg-chassis text-ink-muted hover:text-ink-primary'
+                      )}
+                    >
+                      Telemetry {showPreviewTelemetry ? 'On' : 'Off'}
+                    </button>
+                  </div>
                 </div>
 
                 <TwinStage
@@ -1259,6 +1464,13 @@ export default function FaceStudioPage() {
                   animator={previewAnimator}
                   energy={Math.max(expressions.jawOpen, expressions.smile * 0.6)}
                   mode="idle"
+                  sceneId={previewSceneId}
+                  showTelemetry={showPreviewTelemetry}
+                  framing={framing}
+                  rendererOverride={rendererChoice}
+                  enableOrbit
+                  resetViewSignal={resetViewSignal}
+                  onResetRenderer={() => setRendererChoice('auto')}
                   alt="Avatar expression preview"
                 />
 
@@ -1294,7 +1506,7 @@ export default function FaceStudioPage() {
                               [key]: Number(e.target.value),
                             }))
                           }
-                          className="w-full h-1.5 bg-well rounded-full appearance-none cursor-pointer accent-[#FF4A1C]"
+                          className="w-full h-1.5 bg-well rounded-full appearance-none cursor-pointer accent-[var(--accent-signal)]"
                         />
                       </label>
                     ))}

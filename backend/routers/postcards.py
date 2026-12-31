@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from db.tenant import set_tenant_local
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 
 router = APIRouter(prefix="/api/postcards", tags=["3D Postcards"])
@@ -35,6 +36,8 @@ async def create_postcard(
     db: AsyncSession = Depends(get_db),
 ):
     persona = await require_persona_owner(db, req.handle.strip().lower(), user)
+    if getattr(persona, "tenant_id", None) is not None:
+        await set_tenant_local(db, persona.tenant_id)
     postcard_id = str(uuid.uuid4())
     await db.execute(
         text(

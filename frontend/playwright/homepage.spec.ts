@@ -7,7 +7,7 @@ test('homepage loads with brand name', async ({ page }) => {
 
 test('nav links exist', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByRole('link', { name: '/u/harshal' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Talk to Harshal' }).first()).toBeVisible();
 });
 
 test('dashboard redirects unauthenticated users', async ({ page }) => {

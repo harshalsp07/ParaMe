@@ -72,7 +72,7 @@ export function Dock({
     <nav
       aria-label="Twin controls"
       className={cn(
-        'flex max-w-full flex-nowrap items-center justify-center gap-1.5 overflow-x-auto rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_92%,transparent)] p-1.5 backdrop-blur-md shadow-[0_14px_38px_rgba(0,0,0,0.62)] sm:gap-2 sm:p-2',
+        'flex max-w-full flex-nowrap items-center justify-center gap-1.5 overflow-x-auto rounded-full border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_92%,transparent)] p-1.5 backdrop-blur-md shadow-[var(--shadow-floating)] sm:gap-2 sm:p-2',
         className
       )}
     >
@@ -86,7 +86,7 @@ export function Dock({
         aria-pressed={isLive}
         aria-label={isLive ? 'End call' : isConnecting ? 'Connecting call' : 'Talk'}
         className={cn(
-          'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-all duration-150 ease-detent active:scale-[0.97] sm:px-5',
+          'inline-flex h-10 shrink-0 whitespace-nowrap items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-[background-color,border-color,color,transform,opacity] duration-150 ease-detent active:scale-[0.97] sm:px-5',
           isLive
             ? 'border border-[color-mix(in_srgb,var(--state-error)_55%,transparent)] bg-[color-mix(in_srgb,var(--state-error)_18%,transparent)] text-state-error hover:bg-[color-mix(in_srgb,var(--state-error)_28%,transparent)]'
             : 'bg-signal text-signal-ink hover:bg-signal-hover',

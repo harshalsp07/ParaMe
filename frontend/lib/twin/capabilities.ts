@@ -6,6 +6,8 @@
 export type RendererKind = 'splat' | 'mesh';
 
 export const RENDERER_STORAGE_KEY = 'parame:renderer:v2';
+export const RENDERER_META_STORAGE_KEY = 'parame:renderer:v2:meta';
+export const RENDERER_AUTO_FALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
 
 export const DPR_WINDOW_SIZE = 60;
 export const DPR_DROP_AVG_MS = 22;
@@ -39,24 +41,71 @@ function readUrlRendererOverride(): RendererKind | null {
   }
 }
 
-function readCachedRendererKind(): RendererKind | null {
+interface CachedRendererMeta {
+  source?: 'auto' | 'manual';
+  expiresAt?: number;
+}
+
+function readCachedRendererKind(nowMs = Date.now()): RendererKind | null {
   if (typeof window === 'undefined') {
     return null;
   }
   try {
     const value = window.localStorage.getItem(RENDERER_STORAGE_KEY);
-    return isRendererKind(value) ? value : null;
+    if (!isRendererKind(value)) {
+      return null;
+    }
+    const rawMeta = window.localStorage.getItem(RENDERER_META_STORAGE_KEY);
+    if (rawMeta) {
+      const meta = JSON.parse(rawMeta) as CachedRendererMeta;
+      if (
+        meta?.source === 'auto' &&
+        typeof meta.expiresAt === 'number' &&
+        nowMs >= meta.expiresAt
+      ) {
+        window.localStorage.removeItem(RENDERER_STORAGE_KEY);
+        window.localStorage.removeItem(RENDERER_META_STORAGE_KEY);
+        return null;
+      }
+    }
+    return value;
   } catch {
     return null;
   }
 }
 
-export function cacheRendererKind(kind: RendererKind): void {
+export interface CacheRendererOptions {
+  source?: 'auto' | 'manual';
+  ttlMs?: number;
+  nowMs?: number;
+}
+
+export function cacheRendererKind(kind: RendererKind, opts?: CacheRendererOptions): void {
   if (typeof window === 'undefined') {
     return;
   }
   try {
     window.localStorage.setItem(RENDERER_STORAGE_KEY, kind);
+    if (opts?.source === 'auto') {
+      const now = opts.nowMs ?? Date.now();
+      const ttl = opts.ttlMs ?? RENDERER_AUTO_FALLBACK_TTL_MS;
+      const meta: CachedRendererMeta = { source: 'auto', expiresAt: now + ttl };
+      window.localStorage.setItem(RENDERER_META_STORAGE_KEY, JSON.stringify(meta));
+    } else if (opts?.source === 'manual' || kind === 'splat') {
+      window.localStorage.removeItem(RENDERER_META_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+export function resetRendererPreference(): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.removeItem(RENDERER_STORAGE_KEY);
+    window.localStorage.removeItem(RENDERER_META_STORAGE_KEY);
   } catch {
     // Ignore storage quota or private-mode restrictions.
   }

@@ -45,7 +45,12 @@ export function ConsentAndBillingPanel({ handle }: ConsentAndBillingPanelProps) 
     if (!token) return;
     setCheckoutBusy(true);
     setBillingNote(null);
-    const res = await api.billing.startCheckout(token, window.location.href);
+    const res = await api.billing.startCheckout(token, {
+      kind: 'subscription',
+      plan_id: 'creator_pro',
+      billing_cycle: 'monthly',
+      return_url: window.location.href,
+    });
     setCheckoutBusy(false);
     if (res.error) {
       setBillingNote(
@@ -114,7 +119,7 @@ export function ConsentAndBillingPanel({ handle }: ConsentAndBillingPanelProps) 
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap gap-2">
-            <Link href="/dashboard/billing" className="caliper-btn-primary">
+            <Link href="/dashboard/billing" className="caliper-btn-signal">
               Plans &amp; Credits
             </Link>
             <button

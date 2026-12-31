@@ -110,7 +110,7 @@ export default function PrivacyPage() {
         </div>
 
         {notice && (
-          <div className={`rounded-[10px] border px-4 py-3 text-sm ${notice.ok ? 'border-live/40 bg-well' : 'border-error/40 bg-well text-error'}`}>
+          <div className={`rounded-[10px] border px-4 py-3 text-sm ${notice.ok ? 'border-state-live/40 bg-well' : 'border-state-error/40 bg-well text-state-error'}`}>
             {notice.text}
           </div>
         )}
@@ -143,7 +143,7 @@ export default function PrivacyPage() {
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
-                <ShieldCheck className="h-4 w-4 text-live" />
+                <ShieldCheck className="h-4 w-4 text-state-live" />
                 3-Tier Privacy Flags
               </CardTitle>
               <CardDescription>Embedded into every C2PA capture manifest.</CardDescription>
@@ -192,15 +192,20 @@ export default function PrivacyPage() {
             </CardContent>
           </Card>
 
-          <Card className="border-error/40">
+          <Card className="border-state-error/40">
             <CardHeader>
-              <CardTitle className="text-base text-error">Delete Persona &amp; Cloud Data</CardTitle>
+              <CardTitle className="text-base text-state-error">Delete Persona &amp; Cloud Data</CardTitle>
               <CardDescription>
                 Type <code className="font-mono text-ink-primary">DELETE {handle || 'handle'}</code> to permanently wipe this twin.
               </CardDescription>
             </CardHeader>
             <CardContent className="flex gap-2">
+              <label htmlFor="privacy-delete-confirm" className="sr-only">
+                Type DELETE {handle || 'handle'} to confirm deletion
+              </label>
               <Input
+                id="privacy-delete-confirm"
+                aria-label={`Type DELETE ${handle || 'handle'} to confirm deletion`}
                 placeholder={`DELETE ${handle || 'handle'}`}
                 value={confirmPhrase}
                 onChange={(e) => setConfirmPhrase(e.target.value)}
@@ -210,7 +215,7 @@ export default function PrivacyPage() {
                 disabled={busy === 'delete' || confirmPhrase.trim() !== `DELETE ${handle}`}
                 onClick={() => void handleDeleteAccount()}
               >
-                <Trash2 className="mr-1 h-3.5 w-3.5 text-error" /> Delete
+                <Trash2 className="mr-1 h-3.5 w-3.5" aria-hidden="true" /> Delete
               </Button>
             </CardContent>
           </Card>

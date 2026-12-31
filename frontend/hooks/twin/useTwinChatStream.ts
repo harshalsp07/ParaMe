@@ -164,6 +164,20 @@ export function useTwinChatStream({
           (ev) => {
             if (ev.type === 'meta') {
               setChatPhase('thinking');
+            } else if (ev.type === 'flywheel_offer') {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === twinMsgId
+                    ? {
+                        ...m,
+                        flywheelOffer: {
+                          question_draft: ev.question_draft,
+                          prompt: ev.prompt,
+                        },
+                      }
+                    : m
+                )
+              );
             } else if (ev.type === 'mood') {
               setMood(ev.mood);
               setMoodIntensity(ev.intensity);

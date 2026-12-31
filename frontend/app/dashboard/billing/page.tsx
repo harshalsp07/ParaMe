@@ -216,6 +216,7 @@ export default function BillingPage() {
             <div className="flex rounded-[8px] border border-hairline bg-chassis p-0.5 font-mono text-[11px]">
               <button
                 type="button"
+                aria-pressed={currency === 'INR'}
                 onClick={() => setCurrency('INR')}
                 className={`rounded-[6px] px-2.5 py-1 ${currency === 'INR' ? 'bg-raised text-ink-primary font-semibold' : 'text-ink-muted'}`}
               >
@@ -223,6 +224,7 @@ export default function BillingPage() {
               </button>
               <button
                 type="button"
+                aria-pressed={currency === 'USD'}
                 onClick={() => setCurrency('USD')}
                 className={`rounded-[6px] px-2.5 py-1 ${currency === 'USD' ? 'bg-raised text-ink-primary font-semibold' : 'text-ink-muted'}`}
               >
@@ -232,6 +234,7 @@ export default function BillingPage() {
             <div className="flex rounded-[8px] border border-hairline bg-chassis p-0.5 font-mono text-[11px]">
               <button
                 type="button"
+                aria-pressed={cycle === 'monthly'}
                 onClick={() => setCycle('monthly')}
                 className={`rounded-[6px] px-2.5 py-1 ${cycle === 'monthly' ? 'bg-raised text-ink-primary font-semibold' : 'text-ink-muted'}`}
               >
@@ -239,6 +242,7 @@ export default function BillingPage() {
               </button>
               <button
                 type="button"
+                aria-pressed={cycle === 'annual'}
                 onClick={() => setCycle('annual')}
                 className={`rounded-[6px] px-2.5 py-1 ${cycle === 'annual' ? 'bg-signal text-signal-ink font-semibold' : 'text-ink-muted'}`}
               >
@@ -252,8 +256,8 @@ export default function BillingPage() {
           <div
             className={`rounded-[10px] border px-4 py-3 text-sm ${
               notice.ok
-                ? 'border-live/40 bg-well text-ink-primary'
-                : 'border-error/40 bg-well text-error'
+                ? 'border-state-live/40 bg-well text-ink-primary'
+                : 'border-state-error/40 bg-well text-state-error'
             }`}
           >
             {notice.text}
@@ -299,7 +303,7 @@ export default function BillingPage() {
           <Card>
             <CardHeader className="pb-2">
               <CardDescription className="flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5 text-live" />
+                <ShieldCheck className="h-3.5 w-3.5 text-state-live" />
                 Checkout Provider
               </CardDescription>
               <CardTitle className="text-base uppercase">{provider}</CardTitle>
@@ -311,6 +315,7 @@ export default function BillingPage() {
                   <button
                     key={pid}
                     type="button"
+                    aria-pressed={provider === pid}
                     onClick={() => setProvider(pid)}
                     className={`rounded-[6px] border px-2 py-1 font-mono text-[10px] uppercase ${
                       provider === pid
@@ -318,7 +323,9 @@ export default function BillingPage() {
                         : 'border-hairline bg-well text-ink-secondary'
                     }`}
                   >
-                    {pid} {meta?.configured ? '●' : '○'}
+                    {pid}{' '}
+                    <span aria-hidden="true">{meta?.configured ? '●' : '○'}</span>
+                    <span className="sr-only">{meta?.configured ? 'configured' : 'not configured'}</span>
                   </button>
                 );
               })}
@@ -362,7 +369,7 @@ export default function BillingPage() {
                       <ul className="space-y-2 text-xs text-ink-secondary">
                         {p.features.map((f) => (
                           <li key={f} className="flex items-start gap-2">
-                            <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-live" />
+                            <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-state-live" />
                             <span>{f}</span>
                           </li>
                         ))}
@@ -390,24 +397,24 @@ export default function BillingPage() {
             </section>
 
             {downgradePreview && (
-              <Card className="border-live/40">
+              <Card className="border-state-live/40">
                 <CardHeader className="pb-2">
                   <CardTitle className="text-base">Graceful Downgrade Guarantee</CardTitle>
                 </CardHeader>
                 <CardContent className="grid gap-4 text-xs md:grid-cols-2">
                   <div>
-                    <p className="mb-1.5 font-mono text-[10px] uppercase text-live">Always Preserved</p>
-                    <ul className="space-y-1 text-ink-secondary">
+                    <p className="mb-1.5 font-mono text-[10px] uppercase text-state-live">Always Preserved</p>
+                    <ul className="list-disc space-y-1 pl-4 text-ink-secondary">
                       {downgradePreview.preserved_data.map((line) => (
-                        <li key={line}>• {line}</li>
+                        <li key={line}>{line}</li>
                       ))}
                     </ul>
                   </div>
                   <div className="space-y-2">
                     <p className="font-mono text-[10px] uppercase text-ink-muted">What Changes</p>
-                    <ul className="space-y-1 text-ink-secondary">
+                    <ul className="list-disc space-y-1 pl-4 text-ink-secondary">
                       {downgradePreview.changes.map((line) => (
-                        <li key={line}>• {line}</li>
+                        <li key={line}>{line}</li>
                       ))}
                     </ul>
                     {planTier !== 'free' && (
@@ -477,7 +484,7 @@ export default function BillingPage() {
                               <div className="truncate text-[10px] text-ink-muted">{e.description}</div>
                             </div>
                             <div className="text-right tabular-nums">
-                              <div className={e.delta_credits >= 0 ? 'text-live' : 'text-signal'}>
+                              <div className={e.delta_credits >= 0 ? 'text-state-live' : 'text-signal'}>
                                 {e.delta_credits >= 0 ? `+${e.delta_credits}` : e.delta_credits}
                               </div>
                               <div className="text-[10px] text-ink-muted">bal {e.balance_after}</div>

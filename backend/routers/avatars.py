@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import uuid
+from pathlib import Path
 from typing import Any, Literal
 
 from botocore.exceptions import ClientError
@@ -19,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from db.tenant import set_tenant_local
 from services import budget
 from services.billing_providers import CREDIT_COSTS, get_entitlements
 from services.credits import (
@@ -285,19 +287,19 @@ async def list_avatar_build_modes():
                 "id": "hravatar_relight",
                 "label": "HRAvatar Relightable 3DGS",
                 "license": "Apache-2.0",
-                "enabled": True,
+                "enabled": False,
                 "credits": CREDIT_COSTS["avatar_hravatar_relight"],
                 "requires_bundle": True,
-                "status": "ready",
+                "status": "coming_soon",
             },
             {
                 "id": "full_body_lhm",
                 "label": "LHM++ Full-Body 3DGS Twin",
                 "license": "Apache-2.0",
-                "enabled": True,
+                "enabled": False,
                 "credits": CREDIT_COSTS["avatar_full_body_lhm"],
                 "requires_bundle": False,
-                "status": "ready",
+                "status": "coming_soon",
             },
         ]
     }
@@ -506,7 +508,7 @@ async def upload_scene_splat(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    await require_persona_owner(db, clean_handle, user)
+    persona = await require_persona_owner(db, clean_handle, user)
     fname = (file.filename or "").lower()
     ext = next((candidate for candidate in ALLOWED_SCENE_EXTENSIONS if fname.endswith(candidate)), None)
     if ext is None:
@@ -534,9 +536,37 @@ async def upload_scene_splat(
     except ClientError as exc:
         raise HTTPException(status_code=502, detail="Failed to upload scene splat") from exc
 
+    splat_url = _safe_public_url(storage, scene_key)
+    room_id: str | None = None
+    tenant_id = getattr(persona, "tenant_id", None)
+    if tenant_id is not None:
+        await set_tenant_local(db, tenant_id)
+        room_id = str(uuid.uuid4())
+        room_name = (Path(file.filename or scene_key).stem.strip() or "Custom Room")[:80]
+        await db.execute(
+            text(
+                """
+                INSERT INTO room_backdrops (id, persona_id, tenant_id, name, format, asset_url, storage_key, size_bytes, is_active)
+                VALUES (:id, :pid, :tid, :name, :fmt, :url, :skey, :sz, FALSE)
+                """
+            ),
+            {
+                "id": room_id,
+                "pid": persona.id,
+                "tid": str(tenant_id),
+                "name": room_name,
+                "fmt": ext.lstrip("."),
+                "url": splat_url or scene_key,
+                "skey": scene_key,
+                "sz": len(data),
+            },
+        )
+        await db.commit()
+
     return {
+        "room_id": room_id,
         "scene_key": scene_key,
-        "splat_url": _safe_public_url(storage, scene_key),
+        "splat_url": splat_url,
         "bytes": len(data),
         "format": ext.lstrip("."),
     }
@@ -552,6 +582,14 @@ async def trigger_avatar_build(
 ):
     """Validate uploaded photo, check GPU budget, create versioned avatar row, and spawn Modal worker."""
     persona = await require_persona_owner(db, req.handle, user)
+    if req.mode in ("hravatar_relight", "full_body_lhm"):
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                f"Avatar build mode '{req.mode}' is coming soon and not yet enabled. "
+                "No credits were charged."
+            ),
+        )
 
     try:
         obj_meta = await asyncio.to_thread(storage.head_object, "private", req.photo_key)

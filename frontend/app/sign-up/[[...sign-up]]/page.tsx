@@ -90,13 +90,14 @@ export default function SignUpPage() {
             </label>
             <input
               id="signup-name"
+              name="name"
               type="text"
               autoComplete="name"
               required
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Your name"
-              className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
+              className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
             />
           </div>
 
@@ -106,13 +107,15 @@ export default function SignUpPage() {
             </label>
             <input
               id="signup-email"
+              name="email"
               type="email"
               autoComplete="email"
+              spellCheck={false}
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@domain.com"
-              className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
+              className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
             />
           </div>
 
@@ -126,6 +129,7 @@ export default function SignUpPage() {
             <div className="relative">
               <input
                 id="signup-password"
+                name="password"
                 type={showPassword ? 'text' : 'password'}
                 autoComplete="new-password"
                 required
@@ -133,7 +137,7 @@ export default function SignUpPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="At least 8 characters"
-                className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 pr-10 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
+                className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 pr-10 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
               />
               <button
                 type="button"

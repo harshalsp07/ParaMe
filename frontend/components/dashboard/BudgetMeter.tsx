@@ -203,7 +203,7 @@ export function BudgetMeter({
             aria-valuemin={0}
             aria-valuemax={100}
             aria-label="Monthly Modal GPU budget usage"
-            className={cn('h-full transition-[width,background-color] duration-200 ease-detent', barClass)}
+            className={cn('h-full transition-colors duration-200 ease-detent', barClass)}
             style={{ width: `${loading ? 0 : pct}%` }}
           />
         </div>

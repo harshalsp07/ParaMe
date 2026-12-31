@@ -150,7 +150,7 @@ export function TwinCallOverlay({
       )}
 
       {/* Bottom floating caption strip + single-row pill call dock */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2.5 px-3 pb-4 sm:gap-3 sm:px-6 sm:pb-6">
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2.5 px-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:gap-3 sm:px-6 sm:pb-6">
         {captionText && (
           <Captions
             text={captionText}

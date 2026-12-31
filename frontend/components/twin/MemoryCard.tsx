@@ -44,6 +44,8 @@ export function MemoryCard({
           <img
             src={memory.image_url}
             alt={memory.caption || 'Recalled memory photo'}
+            width={480}
+            height={360}
             className="h-full w-full object-cover"
           />
         ) : (
@@ -56,7 +58,7 @@ export function MemoryCard({
           type="button"
           onClick={onDismiss}
           aria-label="Dismiss memory card"
-          className="absolute right-2 top-2 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-badge)] border border-strong bg-[color-mix(in_srgb,var(--bg-void)_85%,transparent)] text-ink-secondary transition-colors duration-150 ease-detent hover:text-ink-primary"
+          className="absolute right-2 top-2 inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-badge)] border border-strong bg-[var(--scrim-surface)] text-ink-secondary transition-colors duration-150 ease-detent hover:text-ink-primary"
         >
           <X className="h-3.5 w-3.5" aria-hidden="true" />
         </button>

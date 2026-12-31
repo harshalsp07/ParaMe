@@ -239,6 +239,8 @@ export default function LocalGlbCreator({ handle, onSaveGlbBlob }: LocalGlbCreat
           <img
             src={photoUrl}
             alt="Selected portrait preview"
+            width={80}
+            height={80}
             className="w-20 h-20 rounded-control object-cover border border-strong"
           />
           <div className="space-y-1 min-w-0">

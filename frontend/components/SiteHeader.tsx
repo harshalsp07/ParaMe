@@ -126,7 +126,8 @@ export function SiteHeader({ active = 'home', featuredHandle = 'harshal' }: Site
         {mobileOpen && (
           <nav
             aria-label="Mobile navigation"
-            className="mt-2 rounded-[20px] border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_96%,transparent)] p-3 shadow-[0_20px_50px_rgba(0,0,0,0.32)] backdrop-blur-xl md:hidden"
+            className="mt-2 rounded-[20px] border border-strong bg-[color-mix(in_srgb,var(--bg-chassis)_96%,transparent)] p-3 backdrop-blur-xl md:hidden"
+            style={{ boxShadow: 'var(--shadow-floating)' }}
           >
             <div className="grid grid-cols-2 gap-1.5">
               {navItems.map((item) => {

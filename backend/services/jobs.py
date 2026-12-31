@@ -250,12 +250,26 @@ _MODAL_UNPACKED_KWARG_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
+_STUBBED_MODAL_FNS = frozenset(
+    {
+        "build_face_relight",
+        "build_full_body",
+        "generate_3d_asset",
+        "generate_3d_room",
+    }
+)
+
+
 def _build_modal_spawn_kwargs(
     fn_name: str,
     job_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Map job payload to Modal entrypoint kwargs without leaking extra metadata."""
+    if fn_name in _STUBBED_MODAL_FNS:
+        raise JobDispatchError(
+            f"Modal function '{fn_name}' is stubbed and disabled until the worker is implemented."
+        )
     allowed_keys = _MODAL_UNPACKED_KWARG_KEYS.get(fn_name)
     if allowed_keys is None:
         return {"job_id": job_id, "payload": payload}
@@ -278,6 +292,10 @@ async def _default_modal_spawn(
     fn_name = fn_name.strip()
     if not app_name or not fn_name:
         raise JobDispatchError("Modal function reference is invalid")
+    if fn_name in _STUBBED_MODAL_FNS:
+        raise JobDispatchError(
+            f"Modal function '{fn_name}' is stubbed and disabled until the worker is implemented."
+        )
 
     try:
         import modal  # type: ignore[import-not-found]
@@ -298,6 +316,8 @@ async def _default_modal_spawn(
             if inspect.isawaitable(call):
                 call = await call
         return str(getattr(call, "object_id", call))
+    except JobDispatchError:
+        raise
     except Exception as exc:
         logger.exception("Modal spawn failed for ref=%s job_id=%s", modal_fn_ref, job_id)
         raise JobDispatchError("Failed to dispatch Modal job") from exc

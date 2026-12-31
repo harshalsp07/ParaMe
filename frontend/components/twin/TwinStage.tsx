@@ -7,6 +7,7 @@ import {
   cacheRendererKind,
   createAdaptiveQualityMonitor,
   pickRendererKind,
+  resetRendererPreference,
   type RendererKind,
 } from '@/lib/twin/capabilities';
 import type { AvatarAsset, FaceFrame, FaceRenderer, FaceRendererStats } from '@/lib/twin/renderer';
@@ -60,6 +61,10 @@ export interface RendererFallbackEvent {
   reason: string;
 }
 
+const DEFAULT_SAFE_GLB_URL = '/models/default-avatar.glb';
+
+export type FramingMode = 'portrait' | 'bust';
+
 export interface TwinStageProps {
   asset: AvatarAsset;
   fallbackGlbUrl: string;
@@ -72,7 +77,11 @@ export interface TwinStageProps {
   onRendererStats?: (stats: RendererStats) => void;
   onRendererFallback?: (event: RendererFallbackEvent) => void;
   onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
-  rendererOverride?: RendererKind;
+  onResetRenderer?: () => void;
+  rendererOverride?: 'auto' | RendererKind;
+  framing?: FramingMode;
+  enableOrbit?: boolean;
+  resetViewSignal?: number;
   alt?: string;
   /** `'framed'` keeps the 4:5 portrait frame with VU bar; `'call'` fills the full call viewport. */
   variant?: 'framed' | 'call';
@@ -104,6 +113,10 @@ function isDeadFallbackUrl(url: string | null | undefined): boolean {
   return url.includes('models.readyplayer.me');
 }
 
+function resolveSafeFallbackGlbUrl(url: string | null | undefined): string {
+  return isDeadFallbackUrl(url) ? DEFAULT_SAFE_GLB_URL : url!;
+}
+
 export function TwinStage({
   asset,
   fallbackGlbUrl,
@@ -116,7 +129,11 @@ export function TwinStage({
   onRendererStats,
   onRendererFallback,
   onCanvasReady,
+  onResetRenderer,
   rendererOverride,
+  framing = 'portrait',
+  enableOrbit = false,
+  resetViewSignal = 0,
   alt,
   variant = 'framed',
   deferEngineUntilInteraction = false,
@@ -132,6 +149,8 @@ export function TwinStage({
   const animatorRef = React.useRef<AnimatorHandle>(animator);
   const rendererInstanceRef = React.useRef<FaceRenderer | null>(null);
   const modeRef = React.useRef<ModeName>(mode);
+  const framingRef = React.useRef<FramingMode>(framing);
+  const enableOrbitRef = React.useRef<boolean>(enableOrbit);
   const onStatsRef = React.useRef(onRendererStats);
   const onFallbackRef = React.useRef(onRendererFallback);
   const onCanvasReadyRef = React.useRef(onCanvasReady);
@@ -142,6 +161,8 @@ export function TwinStage({
 
   animatorRef.current = animator;
   modeRef.current = mode;
+  framingRef.current = framing;
+  enableOrbitRef.current = enableOrbit;
   onStatsRef.current = onRendererStats;
   onFallbackRef.current = onRendererFallback;
   onCanvasReadyRef.current = onCanvasReady;
@@ -152,17 +173,30 @@ export function TwinStage({
   const assetIrisUrl = asset.irisUrl;
   const assetPreviewUrl = asset.previewUrl;
   const hasSplatAsset = assetKind === 'splat';
+  const forcedRenderer: RendererKind | undefined =
+    rendererOverride && rendererOverride !== 'auto' ? rendererOverride : undefined;
+  const shouldDefer = Boolean(deferEngineUntilInteraction && assetPreviewUrl);
   const [activeKind, setActiveKind] = React.useState<RendererKind>(() =>
-    hasSplatAsset ? (rendererOverride ?? 'splat') : 'mesh'
+    hasSplatAsset ? (forcedRenderer ?? 'splat') : 'mesh'
   );
   const [firstFrameReady, setFirstFrameReady] = React.useState(false);
   const [telemetry, setTelemetry] = React.useState<RendererStats | null>(null);
   const [probeResolved, setProbeResolved] = React.useState(false);
-  const [engineActivated, setEngineActivated] = React.useState(!deferEngineUntilInteraction);
+  const [engineActivated, setEngineActivated] = React.useState(!shouldDefer);
+  const [stageError, setStageError] = React.useState<string | null>(null);
+  const [contextLost, setContextLost] = React.useState(false);
+  const [retryNonce, setRetryNonce] = React.useState(0);
 
-  // When deferred, wake the 3D engine immediately on any user intent or after post-load idle.
+  // Immediately mount WebGL when no poster preview exists instead of stalling 10s.
   React.useEffect(() => {
-    if (engineActivated || !deferEngineUntilInteraction || typeof window === 'undefined') {
+    if (!shouldDefer && !engineActivated) {
+      setEngineActivated(true);
+    }
+  }, [shouldDefer, engineActivated]);
+
+  // When deferred (with a poster preview), wake the 3D engine on user intent or post-load idle.
+  React.useEffect(() => {
+    if (engineActivated || !shouldDefer || typeof window === 'undefined') {
       return undefined;
     }
     let activated = false;
@@ -214,7 +248,7 @@ export function TwinStage({
       window.addEventListener('load', onLoad, { once: true });
     }
     return cleanup;
-  }, [engineActivated, deferEngineUntilInteraction]);
+  }, [engineActivated, shouldDefer]);
 
   // Also wake immediately if the twin becomes active (talk/chat/sing/listening).
   React.useEffect(() => {
@@ -226,10 +260,37 @@ export function TwinStage({
   // Resolve client capabilities once per asset kind / override change.
   React.useEffect(() => {
     fallbackTriggeredRef.current = false;
-    const chosen = pickRendererKind(hasSplatAsset, rendererOverride ? { force: rendererOverride } : undefined);
+    setStageError(null);
+    setContextLost(false);
+    const chosen = pickRendererKind(hasSplatAsset, forcedRenderer ? { force: forcedRenderer } : undefined);
     setActiveKind(chosen);
     setProbeResolved(true);
-  }, [hasSplatAsset, assetUrl, rendererOverride]);
+  }, [hasSplatAsset, assetUrl, forcedRenderer]);
+
+  // Forward live framing, orbit, and view reset updates without remounting WebGL.
+  React.useEffect(() => {
+    const active = rendererInstanceRef.current as
+      | (FaceRenderer & { setFraming?: (mode: FramingMode) => void })
+      | null;
+    active?.setFraming?.(framing);
+  }, [framing]);
+
+  React.useEffect(() => {
+    const active = rendererInstanceRef.current as
+      | (FaceRenderer & { setOrbitEnabled?: (enabled: boolean) => void })
+      | null;
+    active?.setOrbitEnabled?.(enableOrbit);
+  }, [enableOrbit]);
+
+  React.useEffect(() => {
+    if (resetViewSignal <= 0) {
+      return;
+    }
+    const active = rendererInstanceRef.current as
+      | (FaceRenderer & { resetView?: () => void })
+      | null;
+    active?.resetView?.();
+  }, [resetViewSignal]);
 
   // Forward mode changes directly to the live animator and renderer without remounting the canvas.
   React.useEffect(() => {
@@ -291,6 +352,8 @@ export function TwinStage({
     let lastStatsMs = 0;
 
     setFirstFrameReady(false);
+    setStageError(null);
+    setContextLost(false);
 
     const initialDpr =
       typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
@@ -325,7 +388,7 @@ export function TwinStage({
         rafId = null;
       }
       abortController.abort();
-      cacheRendererKind('mesh');
+      cacheRendererKind('mesh', { source: 'auto' });
       fallbackTriggeredRef.current = true;
       setActiveKind('mesh');
       onFallbackRef.current?.({ from: 'splat', to: 'mesh', reason });
@@ -410,9 +473,23 @@ export function TwinStage({
           if (disposed || signal.aborted) {
             return;
           }
-          nextRenderer = new MeshFaceRenderer(host);
+          nextRenderer = new MeshFaceRenderer(host, {
+            framing: framingRef.current,
+            enableOrbit: enableOrbitRef.current,
+            onContextLost: () => {
+              if (!disposed) {
+                setContextLost(true);
+              }
+            },
+            onContextRestored: () => {
+              if (!disposed) {
+                setContextLost(false);
+              }
+            },
+          });
+          const safeFallbackUrl = resolveSafeFallbackGlbUrl(fallbackGlbUrl);
           loadAsset =
-            assetKind === 'glb'
+            assetKind === 'glb' && !isDeadFallbackUrl(assetUrl)
               ? {
                   kind: 'glb',
                   url: assetUrl,
@@ -420,7 +497,7 @@ export function TwinStage({
                 }
               : {
                   kind: 'glb',
-                  url: fallbackGlbUrl,
+                  url: safeFallbackUrl,
                   ...(assetPreviewUrl ? { previewUrl: assetPreviewUrl } : {}),
                 };
         }
@@ -441,7 +518,29 @@ export function TwinStage({
           resizeObserver.observe(host);
         }
 
-        await renderer.load(loadAsset, signal);
+        try {
+          await renderer.load(loadAsset, signal);
+        } catch (loadErr) {
+          if (disposed || signal.aborted || isAbortError(loadErr)) {
+            return;
+          }
+          if (activeKind !== 'splat' && loadAsset.url !== DEFAULT_SAFE_GLB_URL) {
+            console.warn(
+              'TwinStage: custom GLB failed to load, falling back to default avatar',
+              loadErr
+            );
+            await renderer.load(
+              {
+                kind: 'glb',
+                url: DEFAULT_SAFE_GLB_URL,
+                ...(assetPreviewUrl ? { previewUrl: assetPreviewUrl } : {}),
+              },
+              signal
+            );
+          } else {
+            throw loadErr;
+          }
+        }
         if (disposed || signal.aborted) {
           return;
         }
@@ -458,6 +557,9 @@ export function TwinStage({
           triggerFallbackToMesh('splat-load-error');
         } else {
           console.warn('TwinStage: mesh renderer failed to load avatar', err);
+          setStageError(
+            err instanceof Error ? err.message : 'Unable to load the 3D avatar mesh.'
+          );
         }
       }
     };
@@ -484,7 +586,58 @@ export function TwinStage({
       }
       onCanvasReadyRef.current?.(null);
     };
-  }, [probeResolved, engineActivated, activeKind, assetKind, assetUrl, assetIrisUrl, assetPreviewUrl, fallbackGlbUrl]);
+  }, [probeResolved, engineActivated, activeKind, assetKind, assetUrl, assetIrisUrl, assetPreviewUrl, fallbackGlbUrl, retryNonce]);
+
+  const handleRetry = React.useCallback(() => {
+    setStageError(null);
+    setContextLost(false);
+    setRetryNonce((n) => n + 1);
+  }, []);
+
+  const handleResetRenderer = React.useCallback(() => {
+    resetRendererPreference();
+    setStageError(null);
+    setContextLost(false);
+    fallbackTriggeredRef.current = false;
+    setActiveKind(pickRendererKind(hasSplatAsset, forcedRenderer ? { force: forcedRenderer } : undefined));
+    onResetRenderer?.();
+    setRetryNonce((n) => n + 1);
+  }, [hasSplatAsset, forcedRenderer, onResetRenderer]);
+
+  const errorBanner =
+    stageError || contextLost ? (
+      <div
+        role="alert"
+        className="absolute inset-x-4 bottom-4 z-30 flex flex-col gap-2.5 rounded-control border border-[color-mix(in_srgb,var(--state-error)_45%,transparent)] bg-[color-mix(in_srgb,var(--bg-chassis)_94%,transparent)] p-3.5 text-left backdrop-blur-sm"
+      >
+        <div className="space-y-1">
+          <div className="caliper-label text-state-error">
+            {contextLost ? 'WEBGL CONTEXT LOST' : '3D STAGE ERROR'}
+          </div>
+          <p className="text-xs leading-snug text-ink-secondary">
+            {contextLost
+              ? 'Your browser paused the 3D canvas. Retry to restore rendering.'
+              : stageError}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleRetry}
+            className="caliper-btn-ghost !px-3 !py-1 !text-[11px]"
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={handleResetRenderer}
+            className="caliper-btn-ghost !px-3 !py-1 !text-[11px]"
+          >
+            Reset renderer
+          </button>
+        </div>
+      </div>
+    ) : null;
 
   const handlePointerMove = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -579,16 +732,16 @@ export function TwinStage({
               className={cn(
                 'relative z-[4] flex h-auto w-full max-w-[380px] max-h-full aspect-[4/5] items-center justify-center overflow-hidden rounded-[22px] border transition-[border-color,box-shadow,background-color] duration-300 ease-detent sm:h-full sm:w-auto sm:max-w-full sm:max-h-[680px]',
                 isActive
-                  ? 'border-[color-mix(in_srgb,var(--accent-signal)_58%,transparent)] shadow-[0_28px_80px_rgba(0,0,0,0.45),0_2px_0_rgba(255,255,255,0.06)_inset]'
+                  ? 'border-[color-mix(in_srgb,var(--accent-signal)_58%,transparent)] shadow-[0_28px_80px_color-mix(in_srgb,var(--ink-primary)_12%,transparent),0_2px_0_color-mix(in_srgb,var(--ink-primary)_6%,transparent)_inset]'
                   : firstFrameReady
-                    ? 'border-[rgba(242,239,230,0.06)] shadow-none'
-                    : 'border-strong shadow-[0_24px_72px_rgba(0,0,0,0.44),0_1px_0_rgba(255,255,255,0.05)_inset]'
+                    ? 'border-hairline shadow-none'
+                    : 'border-strong shadow-[0_24px_72px_color-mix(in_srgb,var(--ink-primary)_10%,transparent),0_1px_0_color-mix(in_srgb,var(--ink-primary)_5%,transparent)_inset]'
               )}
               style={{
-                backgroundColor: firstFrameReady ? 'transparent' : '#0B0B0A',
+                backgroundColor: firstFrameReady ? 'transparent' : 'var(--bg-void)',
                 ...(energy > 0.02
                   ? {
-                      boxShadow: `0 28px 80px rgba(0,0,0,0.56), 0 0 0 ${Math.min(2, Math.round(energy * 3))}px color-mix(in srgb, var(--accent-signal) ${Math.round(Math.min(55, 22 + energy * 45))}%, transparent)`,
+                      boxShadow: `0 28px 80px color-mix(in srgb, var(--bg-void) 56%, transparent), 0 0 0 ${Math.min(2, Math.round(energy * 3))}px color-mix(in srgb, var(--accent-signal) ${Math.round(Math.min(55, 22 + energy * 45))}%, transparent)`,
                     }
                   : {}),
               }}
@@ -629,7 +782,7 @@ export function TwinStage({
                 className="pointer-events-none absolute inset-0 z-0 transition-opacity duration-300 ease-detent"
                 style={{
                   opacity: firstFrameReady ? 0 : 0.72,
-                  background: `radial-gradient(ellipse 85% 75% at 50% 35%, color-mix(in srgb, ${rimLight?.uRimLeftColor ?? '#C8A27A'} 18%, #161614) 0%, #0B0B0A 82%)`,
+                  background: `radial-gradient(ellipse 85% 75% at 50% 35%, color-mix(in srgb, ${rimLight?.uRimLeftColor ?? 'var(--accent-oxide)'} 18%, var(--bg-chassis)) 0%, var(--bg-void) 82%)`,
                 }}
               />
 
@@ -665,8 +818,9 @@ export function TwinStage({
               {/* Subtle bottom inner scrim to ground shoulders smoothly */}
               <div
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] h-16 bg-gradient-to-t from-[rgba(11,11,10,0.44)] to-transparent"
+                className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] h-16 bg-gradient-to-t from-[color-mix(in_srgb,var(--bg-void)_44%,transparent)] to-transparent"
               />
+              {errorBanner}
             </div>
           )}
 
@@ -714,12 +868,12 @@ export function TwinStage({
             onRimLightingChange={setRimLight}
           />
 
-          {/* Subtle dark scrim under poster so lighten blend preserves dark hair against bright windows */}
+          {/* Subtle theme-aware scrim under poster so blend keeps contrast against bright backdrops */}
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 z-[1] transition-opacity duration-300 ease-detent"
             style={{
-              backgroundColor: 'rgba(11, 11, 10, 0.38)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-void) 38%, transparent)',
               opacity: firstFrameReady ? 0 : 1,
             }}
           />
@@ -769,8 +923,9 @@ export function TwinStage({
           {/* Subtle bottom vignette + scene-derived rim wash inside portrait frame */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 bottom-0 z-[4] h-16 bg-gradient-to-t from-[rgba(11,11,10,0.58)] to-transparent"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-[4] h-16 bg-gradient-to-t from-[color-mix(in_srgb,var(--bg-void)_58%,transparent)] to-transparent"
           />
+          {errorBanner}
           {rimLight && (
             <div
               aria-hidden="true"

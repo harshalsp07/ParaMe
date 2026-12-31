@@ -39,6 +39,74 @@ const DRACO_DECODER_PATH = 'https://www.gstatic.com/draco/versioned/decoders/1.5
 const MAX_EYE_YAW_RAD = 0.45;
 const MAX_EYE_PITCH_RAD = 0.35;
 const NECK_QUAT_SHARE = 0.25;
+const MAX_ORBIT_YAW_RAD = 0.85;
+const MAX_ORBIT_PITCH_RAD = 0.4;
+const ORBIT_SENSITIVITY = 0.0065;
+
+export type FramingMode = 'portrait' | 'bust';
+
+export interface AvatarFramingResult {
+  position: THREE.Vector3;
+  target: THREE.Vector3;
+  near: number;
+  far: number;
+}
+
+/**
+ * Computes deterministic portrait/bust camera framing from an avatar's world `Box3`.
+ * Handles both head/bust GLBs (`height <= 0.55 m`, e.g., `default-avatar.glb` around `y = 1.65`)
+ * and full-body origin-centered GLBs (e.g., Avaturn / Ready Player Me ~1.7 m tall).
+ */
+export function computeAvatarFraming(
+  bounds: THREE.Box3,
+  mode: FramingMode,
+  fovDeg: number,
+  aspect: number
+): AvatarFramingResult {
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  bounds.getSize(size);
+  bounds.getCenter(center);
+
+  const safeHeight = Math.max(size.y, 0.25);
+  const safeWidth = Math.max(size.x, 0.18);
+  const safeAspect = Number.isFinite(aspect) && aspect > 0.1 ? aspect : 0.77;
+  const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(Math.max(10, Math.min(fovDeg, 90)) * 0.5));
+
+  let targetY: number;
+  let frameHeight: number;
+  if (safeHeight <= 0.55) {
+    // Bust/head-only mesh
+    if (mode === 'portrait') {
+      targetY = bounds.max.y - safeHeight * 0.38;
+      frameHeight = safeHeight * 0.82;
+    } else {
+      targetY = center.y + safeHeight * 0.04;
+      frameHeight = safeHeight * 1.18;
+    }
+  } else {
+    // Full-body or torso+head rig
+    if (mode === 'portrait') {
+      targetY = bounds.max.y - safeHeight * 0.11;
+      frameHeight = safeHeight * 0.24;
+    } else {
+      targetY = bounds.max.y - safeHeight * 0.17;
+      frameHeight = safeHeight * 0.38;
+    }
+  }
+
+  const distV = (frameHeight * 0.5) / tanHalfFov;
+  const effectiveWidth = safeHeight <= 0.55 ? safeWidth * 1.15 : safeWidth * 0.65;
+  const distH = (effectiveWidth * 0.5) / (tanHalfFov * safeAspect);
+  const dist = Math.max(0.35, distV, distH);
+
+  return {
+    position: new THREE.Vector3(center.x, targetY, center.z + dist),
+    target: new THREE.Vector3(center.x, targetY, center.z),
+    near: Math.max(0.02, Math.min(0.1, dist * 0.05)),
+    far: Math.max(20, dist * 12),
+  };
+}
 
 /**
  * TalkingHead (MIT) ARKit-52 alias map for Ready Player Me, Avaturn, Mixamo,
@@ -173,14 +241,18 @@ export interface MeshFaceRendererOptions {
   nowMs?: () => number;
   enablePmrem?: boolean;
   dracoDecoderPath?: string;
+  framing?: FramingMode;
+  enableOrbit?: boolean;
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
 }
 
 const ARKIT_INDEX_BY_NAME: Readonly<Record<string, number>> = Object.fromEntries(
   ARKIT_NAMES.map((name, idx) => [name, idx])
 );
 
-const EYE_LEFT_BONE_RE = /^(lefteye|eye_l|eyeleft|mixamoriglefteye|def-eye\.l)$/i;
-const EYE_RIGHT_BONE_RE = /^(righteye|eye_r|eyeright|mixamorigrighteye|def-eye\.r)$/i;
+const EYE_LEFT_BONE_RE = /^(lefteye|eye_l|eyel|eyeleft|mixamoriglefteye|def-eye\.l)$/i;
+const EYE_RIGHT_BONE_RE = /^(righteye|eye_r|eyer|eyeright|mixamorigrighteye|def-eye\.r)$/i;
 const HEAD_BONE_RE = /^(head|mixamorighead|def-head|bip01_head|j_bip_c_head)$/i;
 const NECK_BONE_RE = /^(neck|mixamorigneck|def-neck|bip01_neck|j_bip_c_neck)$/i;
 
@@ -432,6 +504,22 @@ export class MeshFaceRenderer implements FaceRenderer {
   private readonly tmpNeckDelta = new THREE.Quaternion();
   private readonly tmpEyeDelta = new THREE.Quaternion();
   private readonly tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly tmpOrbitOffset = new THREE.Vector3();
+  private readonly tmpOrbitEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+  private framing: FramingMode;
+  private orbitEnabled: boolean;
+  private orbitYaw = 0;
+  private orbitPitch = 0;
+  private baseTarget = new THREE.Vector3(0, 1.62, 0);
+  private baseDistance = 0.68;
+  private modelBounds: THREE.Box3 | null = null;
+  private draggingPointerId: number | null = null;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private contextLost = false;
+  private readonly onContextLostCb?: () => void;
+  private readonly onContextRestoredCb?: () => void;
 
   private disposed = false;
 
@@ -441,13 +529,18 @@ export class MeshFaceRenderer implements FaceRenderer {
     this.nowMs = options.nowMs ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
     this.parseGltfFn = options.parseGltf;
     this.dracoDecoderPath = options.dracoDecoderPath ?? DRACO_DECODER_PATH;
+    this.framing = options.framing ?? 'portrait';
+    this.orbitEnabled = options.enableOrbit === true;
+    this.onContextLostCb = options.onContextLost;
+    this.onContextRestoredCb = options.onContextRestored;
 
     const width = container.clientWidth || 400;
     const height = container.clientHeight || 520;
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(35, width / height, 0.1, 20);
-    this.camera.position.set(0, 1.48, 1.32);
+    this.camera = new THREE.PerspectiveCamera(35, width / height, 0.05, 20);
+    this.camera.position.set(0, this.baseTarget.y, this.baseDistance);
+    this.camera.lookAt(this.baseTarget);
 
     this.renderer = (options.createRenderer ?? defaultCreateRenderer)();
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -458,10 +551,22 @@ export class MeshFaceRenderer implements FaceRenderer {
     this.renderer.setSize(width, height, false);
 
     // Mount once without clearing unrelated host nodes
-    this.renderer.domElement.style.width = '100%';
-    this.renderer.domElement.style.height = '100%';
-    this.renderer.domElement.style.display = 'block';
-    container.appendChild(this.renderer.domElement);
+    const canvas = this.renderer.domElement;
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.display = 'block';
+    canvas.style.touchAction = this.orbitEnabled ? 'pan-y' : 'auto';
+    if (this.orbitEnabled) {
+      canvas.style.cursor = 'grab';
+    }
+    canvas.addEventListener('webglcontextlost', this.handleContextLost);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
+    canvas.addEventListener('pointerdown', this.handlePointerDown);
+    canvas.addEventListener('pointermove', this.handlePointerMove);
+    canvas.addEventListener('pointerup', this.handlePointerUp);
+    canvas.addEventListener('pointercancel', this.handlePointerUp);
+    canvas.addEventListener('dblclick', this.handleDoubleClick);
+    container.appendChild(canvas);
 
     // Warm neutral studio lighting (zero blue/indigo/violet/purple/cyan)
     const hemiLight = new THREE.HemisphereLight(STUDIO_COLORS.hemiSky, STUDIO_COLORS.hemiGround, 1.15);
@@ -559,6 +664,129 @@ export class MeshFaceRenderer implements FaceRenderer {
     });
   }
 
+  private readonly handleContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.contextLost = true;
+    this.onContextLostCb?.();
+  };
+
+  private readonly handleContextRestored = (): void => {
+    this.contextLost = false;
+    this.onContextRestoredCb?.();
+  };
+
+  private readonly handlePointerDown = (event: PointerEvent): void => {
+    if (!this.orbitEnabled || event.button !== 0) {
+      return;
+    }
+    this.draggingPointerId = event.pointerId;
+    this.lastPointerX = event.clientX;
+    this.lastPointerY = event.clientY;
+    this.renderer.domElement.style.cursor = 'grabbing';
+    try {
+      this.renderer.domElement.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer capture support.
+    }
+  };
+
+  private readonly handlePointerMove = (event: PointerEvent): void => {
+    if (!this.orbitEnabled || this.draggingPointerId !== event.pointerId) {
+      return;
+    }
+    const dx = event.clientX - this.lastPointerX;
+    const dy = event.clientY - this.lastPointerY;
+    this.lastPointerX = event.clientX;
+    this.lastPointerY = event.clientY;
+    this.orbitYaw = clampRange(
+      this.orbitYaw - dx * ORBIT_SENSITIVITY,
+      -MAX_ORBIT_YAW_RAD,
+      MAX_ORBIT_YAW_RAD
+    );
+    this.orbitPitch = clampRange(
+      this.orbitPitch - dy * ORBIT_SENSITIVITY,
+      -MAX_ORBIT_PITCH_RAD,
+      MAX_ORBIT_PITCH_RAD
+    );
+    this.applyCameraTransform();
+  };
+
+  private readonly handlePointerUp = (event: PointerEvent): void => {
+    if (this.draggingPointerId !== event.pointerId) {
+      return;
+    }
+    this.draggingPointerId = null;
+    if (this.orbitEnabled) {
+      this.renderer.domElement.style.cursor = 'grab';
+    }
+    try {
+      this.renderer.domElement.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore if capture was already released.
+    }
+  };
+
+  private readonly handleDoubleClick = (): void => {
+    if (this.orbitEnabled) {
+      this.resetView();
+    }
+  };
+
+  private updateFramingFromBounds(): void {
+    if (!this.modelBounds || this.modelBounds.isEmpty()) {
+      return;
+    }
+    const framed = computeAvatarFraming(
+      this.modelBounds,
+      this.framing,
+      this.camera.fov,
+      this.camera.aspect
+    );
+    this.baseTarget.copy(framed.target);
+    this.baseDistance = framed.position.distanceTo(framed.target);
+    this.camera.near = framed.near;
+    this.camera.far = framed.far;
+    this.camera.updateProjectionMatrix();
+    this.applyCameraTransform();
+  }
+
+  private applyCameraTransform(): void {
+    this.tmpOrbitEuler.set(this.orbitPitch, this.orbitYaw, 0, 'YXZ');
+    this.tmpOrbitOffset.set(0, 0, this.baseDistance).applyEuler(this.tmpOrbitEuler);
+    this.camera.position.copy(this.baseTarget).add(this.tmpOrbitOffset);
+    this.camera.lookAt(this.baseTarget);
+  }
+
+  setFraming(mode: FramingMode): void {
+    if (this.disposed || this.framing === mode) {
+      return;
+    }
+    this.framing = mode;
+    this.updateFramingFromBounds();
+  }
+
+  setOrbitEnabled(enabled: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    this.orbitEnabled = enabled;
+    const canvas = this.renderer.domElement;
+    canvas.style.touchAction = enabled ? 'pan-y' : 'auto';
+    canvas.style.cursor = enabled ? 'grab' : 'default';
+    if (!enabled) {
+      this.draggingPointerId = null;
+    }
+  }
+
+  resetView(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.orbitYaw = 0;
+    this.orbitPitch = 0;
+    this.applyCameraTransform();
+  }
+
   private swapActiveModel(nextScene: ParsedGltfLike['scene']): void {
     if (this.activeModel) {
       this.scene.remove(this.activeModel as THREE.Object3D);
@@ -566,11 +794,18 @@ export class MeshFaceRenderer implements FaceRenderer {
       this.activeModel = null;
       this.morphSlots = [];
       this.rig = { head: null, neck: null, eyeL: null, eyeR: null };
+      this.modelBounds = null;
     }
 
     nextScene.position?.set(0, 0, 0);
     if (nextScene instanceof THREE.Object3D) {
       this.scene.add(nextScene);
+      nextScene.updateMatrixWorld?.(true);
+      const box = new THREE.Box3().setFromObject(nextScene);
+      if (!box.isEmpty()) {
+        this.modelBounds = box;
+        this.updateFramingFromBounds();
+      }
     }
     this.activeModel = nextScene;
     this.morphSlots = bindMorphTargets(nextScene);
@@ -664,12 +899,15 @@ export class MeshFaceRenderer implements FaceRenderer {
     }
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    if (this.modelBounds && !this.modelBounds.isEmpty()) {
+      this.updateFramingFromBounds();
+    }
     this.renderer.setPixelRatio(Math.max(0.5, Math.min(dpr, 2)));
     this.renderer.setSize(w, h, false);
   }
 
   render(): void {
-    if (this.disposed) {
+    if (this.disposed || this.contextLost) {
       return;
     }
     const startMs = this.nowMs();
@@ -691,11 +929,21 @@ export class MeshFaceRenderer implements FaceRenderer {
     this.activeLoadController = null;
     this.loadGeneration += 1;
 
+    const canvas = this.renderer.domElement;
+    canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    canvas.removeEventListener('pointermove', this.handlePointerMove);
+    canvas.removeEventListener('pointerup', this.handlePointerUp);
+    canvas.removeEventListener('pointercancel', this.handlePointerUp);
+    canvas.removeEventListener('dblclick', this.handleDoubleClick);
+
     if (this.activeModel) {
       this.scene.remove(this.activeModel as THREE.Object3D);
       disposeObjectTree(this.activeModel);
       this.activeModel = null;
     }
+    this.modelBounds = null;
     this.morphSlots = [];
     this.rig = { head: null, neck: null, eyeL: null, eyeR: null };
 
@@ -710,8 +958,8 @@ export class MeshFaceRenderer implements FaceRenderer {
     this.gltfLoader = null;
 
     this.renderer.dispose();
-    if (this.renderer.domElement.parentNode === this.container) {
-      this.container.removeChild(this.renderer.domElement);
+    if (canvas.parentNode === this.container) {
+      this.container.removeChild(canvas);
     }
     this.statsTracker.reset();
   }

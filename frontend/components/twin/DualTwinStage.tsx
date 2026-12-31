@@ -73,7 +73,7 @@ export function DualTwinStage({
             ParaMe Stage
           </Link>
           <span className="rounded-[var(--radius-badge)] border border-strong bg-chassis px-2 py-0.5 font-mono text-[10px] uppercase text-ink-secondary">
-            {isTimeCapsule ? 'TIME CAPSULE' : mode.toUpperCase()}
+            {isTimeCapsule ? 'TIME CAPSULE' : mode.toUpperCase()} · BETA PREVIEW
           </span>
         </div>
         <span className="font-mono text-[10px] text-ink-muted">
@@ -83,8 +83,11 @@ export function DualTwinStage({
 
       <section className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 p-6">
         <div className="space-y-2 text-center">
-          <div className="caliper-label">STEREO DYADIC STAGE (±0.35 PAN)</div>
+          <div className="caliper-label">BETA PREVIEW · STEREO DYADIC STAGE (±0.35 PAN)</div>
           <h1 className="text-2xl font-semibold">{topic}</h1>
+          <p className="text-xs text-ink-secondary">
+            Turn-arbitration preview only — live dual-twin audio and video streaming is not active yet.
+          </p>
           {isTimeCapsule && (
             <label className="inline-flex items-center gap-2 font-mono text-[11px] text-ink-secondary">
               <span>Past-self horizon:</span>
@@ -118,7 +121,7 @@ export function DualTwinStage({
             <button
               type="button"
               onClick={() => setActiveSlot('host')}
-              className="caliper-btn-signal w-full justify-center"
+              className={`${activeSlot === 'host' ? 'caliper-btn-ghost' : 'caliper-btn-signal'} w-full justify-center`}
             >
               Spotlight Left
             </button>
@@ -143,7 +146,7 @@ export function DualTwinStage({
             <button
               type="button"
               onClick={() => setActiveSlot('guest')}
-              className="caliper-btn-signal w-full justify-center"
+              className={`${activeSlot === 'guest' ? 'caliper-btn-ghost' : 'caliper-btn-signal'} w-full justify-center`}
             >
               Spotlight Right
             </button>

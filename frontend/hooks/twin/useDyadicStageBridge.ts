@@ -118,8 +118,8 @@ export function useDyadicStageBridge({
         }
         wasmAnimatorRef.current = new twinCore.Animator(42);
       })
-      .catch(() => {
-        // Gracefully remain on noop animator if WASM assets are unavailable.
+      .catch((err) => {
+        console.warn('[dyadic-bridge] loadTwinCore failed:', err);
       });
     return () => {
       active = false;

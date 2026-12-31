@@ -335,6 +335,40 @@ function DashboardInner() {
     setPreviewMood(data.mood);
   };
 
+  const savedTraits = (persona?.traits || {}) as Record<string, number>;
+  const savedHumor = Math.round((typeof savedTraits.humor === 'number' ? savedTraits.humor : 0.7) * 100);
+  const savedFormality = Math.round((typeof savedTraits.formality === 'number' ? savedTraits.formality : 0.35) * 100);
+  const savedVerbosity = Math.round((typeof savedTraits.verbosity === 'number' ? savedTraits.verbosity : 0.5) * 100);
+  const savedWarmth = Math.round((typeof savedTraits.warmth === 'number' ? savedTraits.warmth : 0.75) * 100);
+  const savedLang = typeof (persona?.traits as Record<string, unknown> | undefined)?.language === 'string'
+    ? String((persona?.traits as Record<string, unknown>).language)
+    : 'auto';
+  const savedOffLimits = Array.isArray((persona?.traits as Record<string, unknown> | undefined)?.off_limits_topics)
+    ? ((persona?.traits as Record<string, unknown>).off_limits_topics as unknown[]).map(String).join(', ')
+    : '';
+  const isPersonalityDirty = Boolean(
+    persona &&
+      (displayName.trim() !== (persona.display_name || '').trim() ||
+        bio !== (persona.bio || '') ||
+        systemPrompt !== (persona.system_prompt || '') ||
+        humor[0] !== savedHumor ||
+        formality[0] !== savedFormality ||
+        verbosity[0] !== savedVerbosity ||
+        warmth[0] !== savedWarmth ||
+        languageStyle !== savedLang ||
+        offLimitsTopics !== savedOffLimits)
+  );
+
+  useEffect(() => {
+    if (!isPersonalityDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isPersonalityDirty]);
+
   if (!isLoaded || loading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-void text-ink-primary">
@@ -371,29 +405,6 @@ function DashboardInner() {
   const activeVoiceVer = voiceInfo?.active_voice_version ?? 0;
   const activeVoiceModels = (voiceInfo?.models ?? []).filter((m) => m.active);
   const email = user.primaryEmailAddress?.emailAddress || null;
-  const savedTraits = (persona?.traits || {}) as Record<string, number>;
-  const savedHumor = Math.round((typeof savedTraits.humor === 'number' ? savedTraits.humor : 0.7) * 100);
-  const savedFormality = Math.round((typeof savedTraits.formality === 'number' ? savedTraits.formality : 0.35) * 100);
-  const savedVerbosity = Math.round((typeof savedTraits.verbosity === 'number' ? savedTraits.verbosity : 0.5) * 100);
-  const savedWarmth = Math.round((typeof savedTraits.warmth === 'number' ? savedTraits.warmth : 0.75) * 100);
-  const savedLang = typeof (persona?.traits as Record<string, unknown> | undefined)?.language === 'string'
-    ? String((persona?.traits as Record<string, unknown>).language)
-    : 'auto';
-  const savedOffLimits = Array.isArray((persona?.traits as Record<string, unknown> | undefined)?.off_limits_topics)
-    ? ((persona?.traits as Record<string, unknown>).off_limits_topics as unknown[]).map(String).join(', ')
-    : '';
-  const isPersonalityDirty = Boolean(
-    persona &&
-      (displayName.trim() !== (persona.display_name || '').trim() ||
-        bio !== (persona.bio || '') ||
-        systemPrompt !== (persona.system_prompt || '') ||
-        humor[0] !== savedHumor ||
-        formality[0] !== savedFormality ||
-        verbosity[0] !== savedVerbosity ||
-        warmth[0] !== savedWarmth ||
-        languageStyle !== savedLang ||
-        offLimitsTopics !== savedOffLimits)
-  );
 
   return (
     <div className="flex min-h-screen flex-col bg-void text-ink-primary lg:flex-row">
@@ -471,9 +482,9 @@ function DashboardInner() {
                     <span>Plans &amp; Credits</span>
                     <ArrowRight className="h-3.5 w-3.5 text-ink-muted" />
                   </Link>
-                  <Link href={`/u/${handle}`} target="_blank" className="group flex items-center justify-between rounded-[10px] border border-strong bg-raised px-4 py-3 text-xs font-medium text-ink-primary transition-colors hover:border-live">
+                  <Link href={`/u/${handle}`} target="_blank" className="group flex items-center justify-between rounded-[10px] border border-strong bg-raised px-4 py-3 text-xs font-medium text-ink-primary transition-colors hover:border-state-live">
                     <span>Open /u/{handle}</span>
-                    <ExternalLink className="h-3.5 w-3.5 text-live" />
+                    <ExternalLink className="h-3.5 w-3.5 text-state-live" />
                   </Link>
                 </div>
               )}

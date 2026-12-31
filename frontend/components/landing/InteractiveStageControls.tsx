@@ -65,6 +65,8 @@ export function InteractiveStageControls({
                   src={scene.backdropImageUrl}
                   alt=""
                   aria-hidden="true"
+                  width={20}
+                  height={20}
                   className="h-5 w-5 shrink-0 rounded-[3px] object-cover border border-hairline"
                 />
                 <span className="truncate text-[11px] font-medium">{scene.label}</span>

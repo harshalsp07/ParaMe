@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from db.tenant import set_tenant_local
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 from services.live_pulse import PulseKind, sanitize_pulse_payload
 from services.redis_cache import shared_redis
@@ -33,6 +34,8 @@ async def upsert_live_pulse(
     db: AsyncSession = Depends(get_db),
 ):
     persona = await require_persona_owner(db, req.handle.strip().lower(), user)
+    if getattr(persona, "tenant_id", None) is not None:
+        await set_tenant_local(db, persona.tenant_id)
     if await shared_redis.is_kill_switch_active(str(persona.id)):
         raise HTTPException(status_code=423, detail="Twin killswitch is active; Live Pulse paused.")
     clean_payload = sanitize_pulse_payload(req.kind, req.payload)
@@ -64,14 +67,16 @@ async def upsert_live_pulse(
 async def get_live_pulse(handle: str, db: AsyncSession = Depends(get_db)):
     clean = handle.strip().lower()
     p_res = await db.execute(
-        text("SELECT id FROM personas WHERE LOWER(handle) = :handle LIMIT 1"),
+        text("SELECT id, tenant_id, is_public FROM personas WHERE LOWER(handle) = :handle LIMIT 1"),
         {"handle": clean},
     )
     persona = p_res.fetchone()
-    if persona is None:
+    if persona is None or getattr(persona, "is_public", True) is False:
         raise HTTPException(status_code=404, detail="Persona not found")
     if await shared_redis.is_kill_switch_active(str(persona.id)):
         return {"handle": clean, "paused": True, "items": []}
+    if getattr(persona, "tenant_id", None) is not None:
+        await set_tenant_local(db, persona.tenant_id)
 
     res = await db.execute(
         text(

@@ -66,13 +66,15 @@ function SignInForm() {
         </label>
         <input
           id="signin-email"
+          name="email"
           type="email"
           autoComplete="email"
+          spellCheck={false}
           required
           value={email}
           onChange={(e) => setEmail(e.target.value)}
           placeholder="you@domain.com"
-          className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
+          className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
         />
       </div>
 
@@ -86,13 +88,14 @@ function SignInForm() {
         <div className="relative">
           <input
             id="signin-password"
+            name="password"
             type={showPassword ? 'text' : 'password'}
             autoComplete="current-password"
             required
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Enter your password"
-            className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 pr-10 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus:border-signal focus:outline-none"
+            className="w-full rounded-control border border-hairline bg-well px-3.5 py-2.5 pr-10 text-sm text-ink-primary placeholder:text-ink-muted transition-colors focus-visible:border-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
           />
           <button
             type="button"

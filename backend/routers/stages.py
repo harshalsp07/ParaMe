@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
+from db.tenant import set_tenant_local
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
 
 router = APIRouter(prefix="/api/stages", tags=["Multi-Twin Stage"])
@@ -36,6 +37,8 @@ async def create_stage(
     host_clean = req.host_handle.strip().lower()
     guest_clean = req.guest_handle.strip().lower()
     host = await require_persona_owner(db, host_clean, user)
+    if getattr(host, "tenant_id", None) is not None:
+        await set_tenant_local(db, host.tenant_id)
 
     if req.mode == "time_capsule":
         guest_id = host.id

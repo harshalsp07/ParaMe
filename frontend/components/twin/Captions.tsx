@@ -38,7 +38,7 @@ export function Captions({
       aria-live="polite"
       aria-atomic="false"
       className={cn(
-        'w-full border border-hairline bg-[color-mix(in_srgb,var(--bg-void)_84%,transparent)] px-4 py-2.5 backdrop-blur-md rounded-[var(--radius-control)] shadow-[0_8px_24px_rgba(0,0,0,0.45)]',
+        'w-full border border-hairline bg-[var(--scrim-surface)] px-4 py-2.5 backdrop-blur-md rounded-[var(--radius-control)] shadow-[var(--shadow-floating)]',
         className
       )}
     >

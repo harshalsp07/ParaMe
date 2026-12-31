@@ -129,6 +129,7 @@ export function TwinWorkspaceDrawer({
       {activePanel === 'chat' && (
         <ChatPanel
           displayName={displayName}
+          personaHandle={handle}
           messages={messages}
           inputValue={chatInput}
           onInputChange={onChatInputChange}

@@ -2,8 +2,10 @@
 """Generate a clean-room, self-hosted neutral ARKit-52 starter GLB bust.
 
 Outputs a valid glTF 2.0 binary (.glb) with:
-- Sculpted head, ears, neck, and shoulders (Y-up, meter scale matching ParaMe stage)
-- Warm matte studio PBR material + UV coordinates
+- Sculpted head, neck, and shoulders (Y-up, meter scale matching ParaMe stage)
+- Clean cylindrical UV unwrap (front face centered at u=0.5, no back-of-head mirror)
+- Embedded procedural 512x512 PNG studio baseColorTexture (stdlib zlib/struct only)
+- Real skeleton skin with Root, Neck, Head, EyeL, EyeR joints + smooth WEIGHTS_0
 - All 52 canonical Apple ARKit morph targets (exact order matching twin-core::ARKIT_NAMES)
 Zero third-party assets or external dependencies (stdlib only).
 """
@@ -13,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import zlib
 from pathlib import Path
 
 ARKIT_NAMES: tuple[str, ...] = (
@@ -70,6 +73,8 @@ ARKIT_NAMES: tuple[str, ...] = (
     "tongueOut",
 )
 
+HEAD_Y = 1.65
+
 
 def _gauss(d: float, sigma: float) -> float:
     return math.exp(-(d * d) / (2.0 * sigma * sigma))
@@ -79,71 +84,301 @@ def _dist2(x: float, y: float, cx: float, cy: float) -> float:
     return math.sqrt((x - cx) ** 2 + (y - cy) ** 2)
 
 
+def _clamp01(v: float) -> float:
+    if v <= 0.0:
+        return 0.0
+    if v >= 1.0:
+        return 1.0
+    return v
+
+
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    t = _clamp01((x - edge0) / (edge1 - edge0))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def _lerp_rgb(
+    c0: tuple[float, float, float],
+    c1: tuple[float, float, float],
+    t: float,
+) -> tuple[float, float, float]:
+    t = _clamp01(t)
+    return (
+        c0[0] + (c1[0] - c0[0]) * t,
+        c0[1] + (c1[1] - c0[1]) * t,
+        c0[2] + (c1[2] - c0[2]) * t,
+    )
+
+
+def _profile_from_v(v: float) -> tuple[float, float, float]:
+    """Return `(y_local, rad_x, rad_z)` for longitudinal parameter `v` in [0, 1]."""
+    if v <= 0.78:
+        t = v / 0.78
+        phi = t * math.pi
+        sin_p = math.sin(phi)
+        cos_p = math.cos(phi)
+        base_ry = 0.125
+        base_rx = 0.095
+        base_rz = 0.108
+        if t > 0.55:
+            jaw = (t - 0.55) / 0.45
+            base_rx *= 1.0 - 0.24 * jaw
+        return cos_p * base_ry, sin_p * base_rx, sin_p * base_rz
+
+    nt = (v - 0.78) / 0.22
+    y_local = -0.122 - nt * 0.14
+    flare = 1.0 + (nt * nt) * 1.45
+    return y_local, 0.048 * flare, 0.045 * (1.0 + nt * 0.55)
+
+
+def _write_png_rgb(width: int, height: int, rgb_bytes: bytes) -> bytes:
+    """Encode packed 8-bit RGB scanlines as a valid PNG image using stdlib zlib/struct."""
+    stride = width * 3
+    raw_rows = bytearray((stride + 1) * height)
+    for y in range(height):
+        src_off = y * stride
+        dst_off = y * (stride + 1)
+        raw_rows[dst_off] = 0  # filter type None
+        raw_rows[dst_off + 1 : dst_off + 1 + stride] = rgb_bytes[src_off : src_off + stride]
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def _build_studio_texture_png(width: int = 512, height: int = 512) -> bytes:
+    """Generate a clean procedural studio bust texture aligned to cylindrical UVs."""
+    skin_base = (212.0, 174.0, 142.0)
+    skin_warm = (204.0, 148.0, 120.0)
+    skin_shadow = (156.0, 118.0, 92.0)
+    skin_hi = (232.0, 198.0, 168.0)
+    hair_dark = (46.0, 35.0, 29.0)
+    hair_hi = (72.0, 56.0, 46.0)
+    brow_col = (56.0, 42.0, 34.0)
+    sclera_col = (236.0, 231.0, 224.0)
+    iris_outer = (54.0, 42.0, 31.0)
+    iris_inner = (118.0, 84.0, 54.0)
+    pupil_col = (18.0, 15.0, 13.0)
+    lash_col = (34.0, 26.0, 22.0)
+    lip_base = (176.0, 112.0, 98.0)
+    lip_deep = (114.0, 62.0, 56.0)
+    lip_hi = (206.0, 148.0, 132.0)
+    collar_dark = (36.0, 35.0, 31.0)
+    collar_rib = (50.0, 48.0, 43.0)
+    collar_edge = (68.0, 65.0, 58.0)
+
+    # Precompute column angles matching _build_bust_mesh: u=0.5 -> +Z front center
+    col_cos = [0.0] * width
+    col_sin = [0.0] * width
+    col_knit = [0.0] * width
+    for px in range(width):
+        u = (px + 0.5) / width
+        ang = u * 2.0 * math.pi - math.pi * 0.5
+        col_cos[px] = math.cos(ang)
+        col_sin[px] = math.sin(ang)
+        col_knit[px] = 0.5 + 0.5 * math.sin(u * math.pi * 96.0)
+
+    out = bytearray(width * height * 3)
+    idx = 0
+    for py in range(height):
+        v = (py + 0.5) / height
+        y_local, rad_x, rad_z = _profile_from_v(v)
+        # Subtle vertical skin tone shift (slightly warmer midface, cooler neck shadow)
+        neck_shade = _smoothstep(0.70, 0.86, v)
+        forehead_hi = _gauss(y_local - 0.060, 0.032)
+        crown_t = _smoothstep(0.18, 0.02, v)
+        collar_mask = _smoothstep(0.875, 0.892, v)
+        collar_seam = _gauss(v - 0.890, 0.007)
+        knit_wave_y = 0.5 + 0.5 * math.sin(v * math.pi * 64.0)
+        in_head = v <= 0.78
+
+        for px in range(width):
+            ca = col_cos[px]
+            sa = col_sin[px]
+            x = ca * rad_x
+            z = sa * rad_z
+
+            # Base warm studio skin gradient
+            r, g, b = skin_base
+            if neck_shade > 0.0:
+                r, g, b = _lerp_rgb((r, g, b), skin_shadow, 0.28 * neck_shade)
+
+            if in_head and z > 0.0:
+                ax = abs(x)
+                # Under-chin / jaw contour shadow
+                chin_sh = _smoothstep(-0.082, -0.118, y_local) * _smoothstep(0.05, 0.0, ax)
+                r, g, b = _lerp_rgb((r, g, b), skin_shadow, 0.24 * chin_sh)
+
+                # Soft forehead & cheek-bone studio warmth
+                front_fade = _smoothstep(0.005, 0.055, z)
+                r, g, b = _lerp_rgb((r, g, b), skin_hi, 0.22 * forehead_hi * front_fade * _gauss(ax, 0.045))
+                cheek_blush = _gauss(_dist2(ax, y_local, 0.048, -0.016), 0.024) * front_fade
+                r, g, b = _lerp_rgb((r, g, b), skin_warm, 0.24 * cheek_blush)
+
+                # Nose bridge highlight, side contour shadow, tip warmth, nostril shadow
+                if -0.042 <= y_local <= 0.032 and ax < 0.032:
+                    bridge_hi = _gauss(ax, 0.0055) * _gauss(y_local - 0.003, 0.019)
+                    side_sh = _gauss(ax - 0.012, 0.0065) * _gauss(y_local + 0.002, 0.018)
+                    under_nose = _gauss(ax, 0.012) * _gauss(y_local + 0.028, 0.006)
+                    nostril_l = _gauss(_dist2(ax, y_local, 0.0085, -0.026), 0.0038)
+                    r, g, b = _lerp_rgb((r, g, b), skin_hi, 0.26 * bridge_hi)
+                    r, g, b = _lerp_rgb((r, g, b), skin_shadow, 0.22 * side_sh)
+                    r, g, b = _lerp_rgb((r, g, b), skin_shadow, 0.34 * under_nose)
+                    r, g, b = _lerp_rgb((r, g, b), (92.0, 62.0, 50.0), 0.52 * nostril_l)
+
+                # Subtle eye-socket ambient occlusion aligned to (|x|=0.032, y_local=0.016)
+                if -0.004 <= y_local <= 0.056 and 0.006 <= ax <= 0.068:
+                    ex = ax - 0.032
+                    ey = y_local - 0.016
+                    socket_sh = _gauss(math.sqrt((ex / 0.018) ** 2 + (ey / 0.011) ** 2), 1.0)
+                    r, g, b = _lerp_rgb((r, g, b), skin_shadow, 0.22 * socket_sh)
+
+                    # Soft almond eye: sclera -> iris -> pupil -> catchlight -> lash rim
+                    eye_ry = 0.0062 * max(0.25, 1.0 - (ex / 0.0135) ** 2)
+                    eye_d = math.sqrt((ex / 0.0128) ** 2 + (ey / eye_ry) ** 2)
+                    if eye_d < 1.35:
+                        sclera_m = _smoothstep(1.06, 0.86, eye_d)
+                        # Slight upper lid shadow on sclera
+                        lid_sh = _smoothstep(0.001, 0.0055, ey)
+                        sc = _lerp_rgb(sclera_col, (186.0, 174.0, 166.0), 0.38 * lid_sh)
+                        r, g, b = _lerp_rgb((r, g, b), sc, sclera_m)
+
+                        iris_r = math.sqrt(ex * ex + ey * ey)
+                        if sclera_m > 0.02 and iris_r < 0.0065:
+                            iris_m = _smoothstep(0.0059, 0.0047, iris_r)
+                            ring_t = _smoothstep(0.0018, 0.0054, iris_r)
+                            ir = _lerp_rgb(iris_inner, iris_outer, ring_t)
+                            r, g, b = _lerp_rgb((r, g, b), ir, iris_m * sclera_m)
+                            pupil_m = _smoothstep(0.0029, 0.0019, iris_r)
+                            r, g, b = _lerp_rgb((r, g, b), pupil_col, pupil_m * sclera_m)
+                            # Specular studio catchlight (upper-left offset)
+                            catch_d = _dist2(x, y_local, 0.032 - 0.0018 if x > 0 else -0.032 - 0.0018, 0.016 + 0.0019)
+                            catch_m = _smoothstep(0.0019, 0.0007, catch_d)
+                            r, g, b = _lerp_rgb((r, g, b), (255.0, 252.0, 246.0), catch_m * sclera_m)
+
+                        # Soft upper lash line
+                        if ey >= -0.001:
+                            lash_m = _gauss(eye_d - 1.0, 0.14)
+                            r, g, b = _lerp_rgb((r, g, b), lash_col, 0.80 * lash_m)
+                        else:
+                            lower_lash_m = _gauss(eye_d - 1.02, 0.13)
+                            r, g, b = _lerp_rgb((r, g, b), skin_shadow, 0.42 * lower_lash_m)
+
+                    # Gentle arched eyebrow
+                    brow_arch = 0.038 + 0.0045 * _gauss(ax - 0.035, 0.014) - 0.0025 * _smoothstep(0.044, 0.056, ax)
+                    brow_m = (
+                        _gauss(y_local - brow_arch, 0.0038)
+                        * _smoothstep(0.055, 0.043, ax)
+                        * _smoothstep(0.010, 0.018, ax)
+                    )
+                    r, g, b = _lerp_rgb((r, g, b), brow_col, 0.82 * brow_m)
+
+                # Natural muted rose-terracotta lips aligned to (0, -0.058)
+                if -0.078 <= y_local <= -0.040 and ax < 0.038:
+                    mouth_w = 0.025
+                    bow = 0.0028 * _gauss(ax - 0.006, 0.0045) - 0.0012 * _gauss(ax, 0.0035)
+                    my = y_local + 0.058
+                    upper_h = 0.0065 + bow
+                    lower_h = 0.0085
+                    lip_half_y = upper_h if my >= 0.0 else lower_h
+                    lip_half_y *= max(0.2, 1.0 - (ax / mouth_w) ** 2)
+                    lip_d = math.sqrt((ax / mouth_w) ** 2 + (my / lip_half_y) ** 2)
+                    if lip_d < 1.35:
+                        lip_m = _smoothstep(1.06, 0.72, lip_d)
+                        r, g, b = _lerp_rgb((r, g, b), lip_base, 0.82 * lip_m)
+                        # Lower lip gentle sheen
+                        if my < 0.0:
+                            sheen = _gauss(my + 0.0032, 0.0024) * _gauss(ax, 0.012)
+                            r, g, b = _lerp_rgb((r, g, b), lip_hi, 0.35 * sheen * lip_m)
+                        # Mouth parting line
+                        crease = _gauss(my - 0.0004 * _gauss(ax, 0.012), 0.0013) * _smoothstep(1.0, 0.25, ax / mouth_w)
+                        r, g, b = _lerp_rgb((r, g, b), lip_deep, 0.78 * crease)
+
+            # Sculpted dark hairline & crown wrapping cleanly down back of head
+            if in_head:
+                # Front hairline curves across forehead; back drops low over occipital nape
+                back_drop = _smoothstep(0.03, -0.04, z)
+                hairline_y = (
+                    0.068
+                    - 0.018 * _smoothstep(0.038, 0.075, abs(x))
+                    - 0.165 * back_drop
+                )
+                hair_m = _smoothstep(hairline_y - 0.012, hairline_y + 0.014, y_local)
+                # Subtle strand highlight sheen across upper crown
+                strand = 0.5 + 0.5 * math.sin(px * 0.45 + py * 0.08)
+                hc = _lerp_rgb(hair_dark, hair_hi, 0.28 * strand + 0.25 * crown_t)
+                r, g, b = _lerp_rgb((r, g, b), hc, hair_m)
+
+            # Matte studio knit collar at base of neck/shoulders
+            if collar_mask > 0.0:
+                rib = col_knit[px] * 0.65 + knit_wave_y * 0.35
+                knit_col = _lerp_rgb(collar_dark, collar_rib, rib)
+                knit_col = _lerp_rgb(knit_col, collar_edge, 0.55 * collar_seam)
+                r, g, b = _lerp_rgb((r, g, b), knit_col, collar_mask)
+
+            out[idx] = int(max(0.0, min(255.0, round(r))))
+            out[idx + 1] = int(max(0.0, min(255.0, round(g))))
+            out[idx + 2] = int(max(0.0, min(255.0, round(b))))
+            idx += 3
+
+    return _write_png_rgb(width, height, bytes(out))
+
+
 def _build_bust_mesh(rings: int = 34, segs: int = 44):
-    """Return `(positions, normals, uvs, indices)` for a smooth Y-up head+neck bust."""
+    """Return `(positions, normals, uvs, joints, weights, indices)` for a smooth Y-up head+neck bust."""
     positions: list[tuple[float, float, float]] = []
     uvs: list[tuple[float, float]] = []
+    joints: list[tuple[int, int, int, int]] = []
+    weights: list[tuple[float, float, float, float]] = []
     indices: list[int] = []
 
-    # Head centered near y = 1.65 (matching TalkingHead/LAM stage framing ~1.66 target Y).
-    head_y = 1.65
     for r in range(rings + 1):
         v = r / rings  # 0 = crown, 1 = collarbone base
-        if v <= 0.78:
-            # Head ellipsoid (crown -> chin)
-            t = v / 0.78
-            phi = t * math.pi  # 0 -> pi
-            sin_p = math.sin(phi)
-            cos_p = math.cos(phi)
-            base_ry = 0.125
-            base_rx = 0.095
-            base_rz = 0.108
-            # Taper jawline slightly below cheeks
-            if t > 0.55:
-                jaw = (t - 0.55) / 0.45
-                base_rx *= 1.0 - 0.24 * jaw
-            y_local = cos_p * base_ry
-            rad_x = sin_p * base_rx
-            rad_z = sin_p * base_rz
-        else:
-            # Neck cylinder flaring gently into shoulders
-            nt = (v - 0.78) / 0.22
-            y_local = -0.122 - nt * 0.14
-            flare = 1.0 + (nt * nt) * 1.45
-            rad_x = 0.048 * flare
-            rad_z = 0.045 * (1.0 + nt * 0.55)
+        y_local, rad_x, rad_z = _profile_from_v(v)
 
         for s in range(segs + 1):
-            u = s / segs
-            theta = u * 2.0 * math.pi  # 0 -> +Z face center when offset by -pi/2
+            u = s / segs  # 0 / 1 = back seam (-Z), 0.5 = front center (+Z)
+            theta = u * 2.0 * math.pi
             ang = theta - math.pi * 0.5
             x = math.cos(ang) * rad_x
             z = math.sin(ang) * rad_z
-            y = head_y + y_local
+            y = HEAD_Y + y_local
 
             # Sculpt gentle facial landmarks on the front hemisphere (+Z)
             if v <= 0.78 and z > 0.01:
-                # Nose ridge
                 nose = _gauss(_dist2(x, y_local, 0.0, -0.012), 0.018) * (
                     1.0 if y_local < 0.025 and y_local > -0.045 else 0.35
                 )
                 z += 0.024 * nose
-                # Brow ridge
                 brow = _gauss(abs(y_local - 0.036), 0.012) * _gauss(abs(x), 0.055)
                 z += 0.008 * brow
-                # Recessed eye sockets
                 eye_l = _gauss(_dist2(x, y_local, 0.032, 0.016), 0.014)
                 eye_r = _gauss(_dist2(x, y_local, -0.032, 0.016), 0.014)
                 z -= 0.010 * (eye_l + eye_r)
-                # Subtle lip contour
                 lip = _gauss(_dist2(x, y_local, 0.0, -0.058), 0.022)
                 z += 0.008 * lip * _gauss(abs(x), 0.032)
 
             positions.append((x, y, z))
-            # Planar front-friendly UV for easy portrait projection if textured later
-            uv_u = max(0.0, min(1.0, 0.5 + x / 0.24))
-            uv_v = max(0.0, min(1.0, 0.5 - y_local / 0.30))
-            uvs.append((uv_u, uv_v))
+            # Cylindrical UV matching _build_studio_texture_png (zero back-of-head mirror)
+            uvs.append((u, v))
+
+            # Smooth skinning weights across Root (0), Neck (1), Head (2)
+            t_head = _smoothstep(1.485, 1.560, y)
+            t_neck_from_root = _smoothstep(1.388, 1.465, y)
+            w_head = t_head
+            w_neck = t_neck_from_root * (1.0 - t_head)
+            w_root = max(0.0, 1.0 - w_head - w_neck)
+            w_sum = w_root + w_neck + w_head or 1.0
+            joints.append((0, 1, 2, 0))
+            weights.append((w_root / w_sum, w_neck / w_sum, w_head / w_sum, 0.0))
 
     stride = segs + 1
     for r in range(rings):
@@ -200,7 +435,7 @@ def _build_bust_mesh(rings: int = 34, segs: int = 44):
         mag = math.sqrt(nx[i] ** 2 + ny[i] ** 2 + nz[i] ** 2) or 1.0
         normals.append((nx[i] / mag, ny[i] / mag, nz[i] / mag))
 
-    return positions, normals, uvs, indices
+    return positions, normals, uvs, joints, weights, indices
 
 
 def _morph_delta(name: str, x: float, y: float, z: float) -> tuple[float, float, float]:
@@ -216,7 +451,6 @@ def _morph_delta(name: str, x: float, y: float, z: float) -> tuple[float, float,
     if side_mask == 0.0:
         return (0.0, 0.0, 0.0)
 
-    # Jaw & lower face weights
     jaw_w = _gauss(_dist2(x, y, 0.0, -0.095), 0.048) * front_w
     mouth_w = _gauss(_dist2(x, y, 0.0, -0.058), 0.032) * front_w
     corner_w = _gauss(_dist2(x, y, 0.030 * (side or 1.0), -0.058), 0.022) * front_w
@@ -281,9 +515,21 @@ def _morph_delta(name: str, x: float, y: float, z: float) -> tuple[float, float,
     return (0.0, 0.0, 0.0)
 
 
+def _inverse_translation_mat4(tx: float, ty: float, tz: float) -> bytes:
+    """Return column-major float32 inverse bind matrix for pure translation `(tx, ty, tz)`."""
+    return struct.pack(
+        "<16f",
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        -tx, -ty, -tz, 1.0,
+    )
+
+
 def generate_glb(out_path: Path) -> dict[str, int]:
-    positions, normals, uvs, indices = _build_bust_mesh()
-    head_y = 1.65
+    positions, normals, uvs, joints, weights, indices = _build_bust_mesh()
+    png_bytes = _build_studio_texture_png(512, 512)
+
     buf = bytearray()
     buffer_views: list[dict] = []
     accessors: list[dict] = []
@@ -299,7 +545,7 @@ def generate_glb(out_path: Path) -> dict[str, int]:
         buffer_views.append(bv)
         return len(buffer_views) - 1
 
-    # Indices (uint16)
+    # 0: Indices (uint16)
     idx_bytes = b"".join(struct.pack("<H", i) for i in indices)
     bv_idx = _append_chunk(idx_bytes, target=34963)
     accessors.append(
@@ -313,7 +559,7 @@ def generate_glb(out_path: Path) -> dict[str, int]:
         }
     )
 
-    # Positions (float32 VEC3)
+    # 1: Positions (float32 VEC3)
     pos_bytes = b"".join(struct.pack("<fff", *p) for p in positions)
     bv_pos = _append_chunk(pos_bytes, target=34962)
     pos_min = [min(p[c] for p in positions) for c in range(3)]
@@ -329,7 +575,7 @@ def generate_glb(out_path: Path) -> dict[str, int]:
         }
     )
 
-    # Normals (float32 VEC3)
+    # 2: Normals (float32 VEC3)
     norm_bytes = b"".join(struct.pack("<fff", *n) for n in normals)
     bv_norm = _append_chunk(norm_bytes, target=34962)
     accessors.append(
@@ -341,7 +587,7 @@ def generate_glb(out_path: Path) -> dict[str, int]:
         }
     )
 
-    # UVs (float32 VEC2)
+    # 3: UVs (float32 VEC2)
     uv_bytes = b"".join(struct.pack("<ff", *uv) for uv in uvs)
     bv_uv = _append_chunk(uv_bytes, target=34962)
     accessors.append(
@@ -353,10 +599,56 @@ def generate_glb(out_path: Path) -> dict[str, int]:
         }
     )
 
+    # 4: JOINTS_0 (uint8 VEC4)
+    joint_bytes = b"".join(struct.pack("<BBBB", *j) for j in joints)
+    bv_joints = _append_chunk(joint_bytes, target=34962)
+    acc_joints = len(accessors)
+    accessors.append(
+        {
+            "bufferView": bv_joints,
+            "componentType": 5121,
+            "count": len(joints),
+            "type": "VEC4",
+        }
+    )
+
+    # 5: WEIGHTS_0 (float32 VEC4)
+    weight_bytes = b"".join(struct.pack("<ffff", *w) for w in weights)
+    bv_weights = _append_chunk(weight_bytes, target=34962)
+    acc_weights = len(accessors)
+    accessors.append(
+        {
+            "bufferView": bv_weights,
+            "componentType": 5126,
+            "count": len(weights),
+            "type": "VEC4",
+        }
+    )
+
+    # 6: inverseBindMatrices (5 joints: Root, Neck, Head, EyeL, EyeR)
+    joint_world_positions = (
+        (0.0, 1.388, 0.0),      # Root
+        (0.0, 1.468, 0.0),      # Neck
+        (0.0, 1.548, 0.0),      # Head
+        (0.032, 1.666, 0.095),  # EyeL
+        (-0.032, 1.666, 0.095), # EyeR
+    )
+    ibm_bytes = b"".join(_inverse_translation_mat4(*p) for p in joint_world_positions)
+    bv_ibm = _append_chunk(ibm_bytes)
+    acc_ibm = len(accessors)
+    accessors.append(
+        {
+            "bufferView": bv_ibm,
+            "componentType": 5126,
+            "count": len(joint_world_positions),
+            "type": "MAT4",
+        }
+    )
+
     # All 52 ARKit morph targets
     targets: list[dict[str, int]] = []
     for name in ARKIT_NAMES:
-        deltas = [_morph_delta(name, x, y - head_y, z) for (x, y, z) in positions]
+        deltas = [_morph_delta(name, x, y - HEAD_Y, z) for (x, y, z) in positions]
         dbytes = b"".join(struct.pack("<fff", *d) for d in deltas)
         bv_d = _append_chunk(dbytes, target=34962)
         dmin = [min(d[c] for d in deltas) for c in range(3)]
@@ -374,21 +666,61 @@ def generate_glb(out_path: Path) -> dict[str, int]:
         )
         targets.append({"POSITION": acc_i})
 
+    # Embedded 512x512 studio texture PNG
+    bv_img = _append_chunk(png_bytes)
+
     while len(buf) % 4 != 0:
         buf.append(0)
 
     gltf = {
         "asset": {"version": "2.0", "generator": "parame-starter-avatar-gen"},
         "scene": 0,
-        "scenes": [{"nodes": [0]}],
-        "nodes": [{"name": "ParaMeStarterHead", "mesh": 0}],
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"name": "ParaMeStarterHead", "mesh": 0, "skin": 0},
+            {"name": "Root", "translation": [0.0, 1.388, 0.0], "children": [2]},
+            {"name": "Neck", "translation": [0.0, 0.08, 0.0], "children": [3]},
+            {"name": "Head", "translation": [0.0, 0.08, 0.0], "children": [4, 5]},
+            {"name": "EyeL", "translation": [0.032, 0.118, 0.095]},
+            {"name": "EyeR", "translation": [-0.032, 0.118, 0.095]},
+        ],
+        "skins": [
+            {
+                "name": "ParaMeStarterRig",
+                "skeleton": 1,
+                "joints": [1, 2, 3, 4, 5],
+                "inverseBindMatrices": acc_ibm,
+            }
+        ],
+        "samplers": [
+            {
+                "magFilter": 9729,
+                "minFilter": 9987,
+                "wrapS": 10497,
+                "wrapT": 33071,
+            }
+        ],
+        "images": [
+            {
+                "bufferView": bv_img,
+                "mimeType": "image/png",
+                "name": "studio-base-color",
+            }
+        ],
+        "textures": [
+            {
+                "sampler": 0,
+                "source": 0,
+            }
+        ],
         "materials": [
             {
-                "name": "MatteClay",
+                "name": "StudioBust",
                 "pbrMetallicRoughness": {
-                    "baseColorFactor": [0.784, 0.635, 0.478, 1.0],
+                    "baseColorTexture": {"index": 0},
+                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
                     "metallicFactor": 0.0,
-                    "roughnessFactor": 0.82,
+                    "roughnessFactor": 0.78,
                 },
             }
         ],
@@ -399,7 +731,13 @@ def generate_glb(out_path: Path) -> dict[str, int]:
                 "extras": {"targetNames": list(ARKIT_NAMES)},
                 "primitives": [
                     {
-                        "attributes": {"POSITION": 1, "NORMAL": 2, "TEXCOORD_0": 3},
+                        "attributes": {
+                            "POSITION": 1,
+                            "NORMAL": 2,
+                            "TEXCOORD_0": 3,
+                            "JOINTS_0": acc_joints,
+                            "WEIGHTS_0": acc_weights,
+                        },
                         "indices": 0,
                         "material": 0,
                         "targets": targets,
@@ -430,6 +768,11 @@ def generate_glb(out_path: Path) -> dict[str, int]:
         "vertices": len(positions),
         "triangles": len(indices) // 3,
         "morph_targets": len(targets),
+        "skins": len(gltf["skins"]),
+        "joints": len(gltf["skins"][0]["joints"]),
+        "textures": len(gltf["textures"]),
+        "images": len(gltf["images"]),
+        "png_bytes": len(png_bytes),
         "bytes": len(glb),
     }
 
