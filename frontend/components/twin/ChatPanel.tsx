@@ -666,6 +666,9 @@ export function ChatPanel({
                 <span className="font-mono text-[9px] uppercase tracking-[0.08em] text-ink-muted">
                   {m.sender === 'user' ? 'YOU' : displayName}
                   {m.source === 'voice' ? ' · VOICE' : ''}
+                  {m.source === 'voice' && m.streaming ? (
+                    <span className="ml-1.5 text-signal">· LIVE</span>
+                  ) : null}
                   {m.sender === 'twin' && typeof m.latencyMs === 'number' && !m.streaming ? (
                     <span className="ml-1.5 tabular-nums opacity-75">
                       · {m.provider ? `${m.provider} ` : ''}
@@ -674,7 +677,7 @@ export function ChatPanel({
                   ) : null}
                 </span>
 
-                {m.sender === 'user' && m.id === lastUserMsgId && onEditResend && !isStreaming && (
+                {m.sender === 'user' && m.id === lastUserMsgId && onEditResend && !isStreaming && !m.streaming && (
                   <button
                     type="button"
                     onClick={() => onEditResend(m)}
@@ -736,14 +739,27 @@ export function ChatPanel({
                 )}
               </div>
 
-              <div className="whitespace-pre-wrap break-words">
-                {m.text
-                  ? renderMessageBody(m.text)
-                  : m.streaming
-                    ? phase === 'recalling'
-                      ? 'Checking memories…'
-                      : 'Thinking…'
-                    : ''}
+              <div
+                className={cn(
+                  'whitespace-pre-wrap break-words transition-colors duration-150',
+                  m.source === 'voice' && m.streaming ? 'text-ink-secondary' : 'text-ink-primary'
+                )}
+              >
+                {m.text ? (
+                  <>
+                    {renderMessageBody(m.text)}
+                    {m.source === 'voice' && m.streaming && (
+                      <span
+                        aria-hidden="true"
+                        className="ml-1 inline-block h-3.5 w-[2px] animate-pulse align-middle bg-signal motion-reduce:animate-none"
+                      />
+                    )}
+                  </>
+                ) : m.streaming
+                  ? phase === 'recalling'
+                    ? 'Checking memories…'
+                    : 'Thinking…'
+                  : ''}
               </div>
 
               {m.sender === 'twin' && m.memories && m.memories.length > 0 && (

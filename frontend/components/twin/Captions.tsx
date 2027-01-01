@@ -62,7 +62,7 @@ export function Captions({
           {(streaming || interim) && (
             <span
               aria-hidden="true"
-              className="ml-1 inline-block h-3.5 w-[2px] align-middle bg-signal"
+              className="ml-1 inline-block h-3.5 w-[2px] animate-pulse align-middle bg-signal motion-reduce:animate-none"
             />
           )}
         </p>

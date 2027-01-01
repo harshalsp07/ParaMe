@@ -20,6 +20,20 @@ import {
   subscribeAudioDeviceChanges,
   type NoiseMode,
 } from '@/lib/audio/room-calibration';
+import {
+  combineOrderedVoiceSegments,
+  createVoiceTurnState,
+  finalizeActiveVoiceMessages,
+  getSegmentOrder,
+  isDuplicateRecentFinal,
+  mergeUtteranceTexts,
+  normalizeVoiceText,
+  parseTranscriptionFinalAttr,
+  recordRecentFinal,
+  resetVoiceTurnState,
+  upsertVoiceTurnMessage,
+  type VoiceSpeaker,
+} from '@/lib/twin/voice-transcript';
 
 export interface UseTwinVoiceCallOptions {
   handle: string;
@@ -68,7 +82,8 @@ export function useTwinVoiceCall({
   const callEpochRef = React.useRef(0);
   const roomRef = React.useRef<Room | null>(null);
   const activeRemoteTrackIdRef = React.useRef<string | null>(null);
-  const lastVoiceFinalRef = React.useRef<string>('');
+  const voiceTurnRef = React.useRef(createVoiceTurnState());
+  const segmentSeqMapRef = React.useRef<Map<string, number>>(new Map());
 
   const [callState, setCallState] = React.useState<'idle' | 'connecting' | 'connected'>('idle');
   const [callDurationS, setCallDurationS] = React.useState(0);
@@ -97,6 +112,8 @@ export function useTwinVoiceCall({
     activeRemoteTrackIdRef.current = null;
     captionSegmentsRef.current.clear();
     captionStreamSeqRef.current += 1;
+    resetVoiceTurnState(voiceTurnRef.current);
+    segmentSeqMapRef.current.clear();
     const existing = roomRef.current;
     roomRef.current = null;
     voiceBusRef.current?.detachRemoteTrack();
@@ -113,13 +130,14 @@ export function useTwinVoiceCall({
       }
     }
     if (mountedRef.current) {
+      setMessages((prev) => finalizeActiveVoiceMessages(prev));
       setCallState('idle');
       setMuted(false);
       setCaptionInterim(false);
       setDyadicMicTrack(null);
       setDyadicRemoteTrack(null);
     }
-  }, [captionSegmentsRef, captionStreamSeqRef, setCaptionInterim, setDyadicMicTrack, setDyadicRemoteTrack, voiceBusRef]);
+  }, [captionSegmentsRef, captionStreamSeqRef, setCaptionInterim, setDyadicMicTrack, setDyadicRemoteTrack, setMessages, voiceBusRef]);
 
   // Cleanup LiveKit room on unmount
   React.useEffect(() => {
@@ -321,59 +339,115 @@ export function useTwinVoiceCall({
         }
       );
 
+      const applyTranscriptionSegments = (
+        speaker: VoiceSpeaker,
+        updates: Array<{ id: string; text: string; start?: number; final: boolean }>
+      ) => {
+        const segMap = captionSegmentsRef.current;
+        const turn = voiceTurnRef.current;
+        const nowMs = Date.now();
+
+        // Sync if another hook (e.g. typed chat submit) cleared captionSegmentsRef externally.
+        if (segMap.size === 0 && turn.messageId !== null) {
+          resetVoiceTurnState(turn);
+          segmentSeqMapRef.current.clear();
+        }
+
+        if (captionSpeakerRef.current !== speaker || turn.speaker !== speaker) {
+          // Close the previous speaker's live bubble before starting a new turn.
+          if (turn.messageId !== null) {
+            setMessages((prev) => finalizeActiveVoiceMessages(prev));
+          }
+          segMap.clear();
+          segmentSeqMapRef.current.clear();
+          resetVoiceTurnState(turn);
+          captionSpeakerRef.current = speaker;
+          turn.speaker = speaker;
+        }
+
+        let hadNonEmpty = false;
+        for (const seg of updates) {
+          const cleanText = normalizeVoiceText(seg.text);
+          if (!cleanText) {
+            continue;
+          }
+          hadNonEmpty = true;
+          const prevSeg = segMap.get(seg.id);
+          const mergedSegText = prevSeg && prevSeg.final && seg.final
+            ? mergeUtteranceTexts(prevSeg.text, cleanText)
+            : cleanText;
+          const order = getSegmentOrder(turn, seg.id, seg.start);
+          segMap.set(seg.id, {
+            text: mergedSegText,
+            start: order,
+            final: prevSeg ? prevSeg.final && !seg.final ? true : seg.final : seg.final,
+          });
+        }
+
+        if (!hadNonEmpty) {
+          return;
+        }
+
+        const combined = combineOrderedVoiceSegments(segMap.values());
+        if (!combined) {
+          return;
+        }
+
+        const hasInterim = Array.from(segMap.values()).some((seg) => !seg.final);
+        setCaptionSpeaker(speaker);
+        setCaptionText(combined);
+        setCaptionInterim(hasInterim);
+
+        // Suppress stale duplicate replays that arrive after this turn already finalized.
+        if (!turn.messageId && !hasInterim && isDuplicateRecentFinal(turn, speaker, combined)) {
+          return;
+        }
+
+        if (!turn.messageId) {
+          turn.messageId = `vt-${speaker}-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+        }
+        turn.lastUpdateMs = nowMs;
+        const messageId = turn.messageId;
+
+        setMessages((prev) =>
+          upsertVoiceTurnMessage(prev, {
+            messageId,
+            speaker,
+            text: combined,
+            interim: hasInterim,
+          })
+        );
+
+        if (!hasInterim) {
+          recordRecentFinal(turn, speaker, combined);
+        }
+      };
+
       room.on(
         RoomEvent.TranscriptionReceived,
-        (segments: TranscriptionSegment[], participant?: { isLocal?: boolean }) => {
+        (segments: TranscriptionSegment[], participant?: { isLocal?: boolean; identity?: string }) => {
           if (!mountedRef.current || epoch !== callEpochRef.current) {
             return;
           }
           if (!Array.isArray(segments) || segments.length === 0) {
             return;
           }
-          const speaker: 'twin' | 'visitor' = participant?.isLocal ? 'visitor' : 'twin';
-          const segMap = captionSegmentsRef.current;
-          if (captionSpeakerRef.current !== speaker) {
-            segMap.clear();
-            captionSpeakerRef.current = speaker;
-          }
-          segments.forEach((seg, idx) => {
-            if (!seg) {
-              return;
-            }
-            const key = seg.id || `${speaker}-${idx}-${seg.startTime ?? Date.now()}`;
-            segMap.set(key, {
-              text: seg.text ?? '',
-              start: typeof seg.startTime === 'number' ? seg.startTime : idx,
-              final: Boolean(seg.final),
-            });
-          });
-          const ordered = Array.from(segMap.values()).sort((a, b) => a.start - b.start);
-          const combined = ordered
-            .map((seg) => seg.text.trim())
+          const localId = room.localParticipant?.identity;
+          const isVisitor =
+            Boolean(participant?.isLocal) ||
+            (Boolean(participant?.identity) &&
+              (participant?.identity === localId ||
+                Boolean(participant?.identity?.startsWith('visitor_'))));
+          const speaker: VoiceSpeaker = isVisitor ? 'visitor' : 'twin';
+          const updates = segments
             .filter(Boolean)
-            .join(' ');
-          if (combined) {
-            setCaptionSpeaker(speaker);
-            setCaptionText(combined);
-            const hasInterim = ordered.some((seg) => !seg.final);
-            setCaptionInterim(hasInterim);
-            if (!hasInterim) {
-              const dedupeKey = `${speaker}:${combined}`;
-              if (lastVoiceFinalRef.current !== dedupeKey) {
-                lastVoiceFinalRef.current = dedupeKey;
-                const mappedSender = speaker === 'visitor' ? 'user' : 'twin';
-                setMessages((prev) => [
-                  ...prev,
-                  {
-                    id: `v-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                    sender: mappedSender,
-                    text: combined,
-                    source: 'voice',
-                  },
-                ]);
-              }
-            }
-          }
+            .map((seg, idx) => ({
+              id: seg.id || `${speaker}-legacy-${idx}-${seg.startTime ?? 0}`,
+              text: seg.text ?? '',
+              start: typeof seg.startTime === 'number' ? seg.startTime : undefined,
+              final: Boolean(seg.final),
+            }));
+          applyTranscriptionSegments(speaker, updates);
         }
       );
 
@@ -383,6 +457,7 @@ export function useTwinVoiceCall({
           roomRef.current = null;
         }
         if (mountedRef.current && epoch === callEpochRef.current) {
+          setMessages((prev) => finalizeActiveVoiceMessages(prev));
           setCallState('idle');
           setMuted(false);
         }
@@ -391,20 +466,29 @@ export function useTwinVoiceCall({
       if (typeof room.registerTextStreamHandler === 'function') {
         try {
           room.registerTextStreamHandler('lk.transcription', async (reader, participantInfo) => {
-            const isVisitor = participantInfo.identity.startsWith('visitor_');
-            const speaker: 'twin' | 'visitor' = isVisitor ? 'visitor' : 'twin';
-            const streamSeq = ++captionStreamSeqRef.current;
-            if (captionSpeakerRef.current !== speaker) {
-              captionSegmentsRef.current.clear();
-              captionSpeakerRef.current = speaker;
-            }
+            const localId = room.localParticipant?.identity;
+            const isVisitor =
+              participantInfo.identity === localId ||
+              participantInfo.identity.startsWith('visitor_');
+            const speaker: VoiceSpeaker = isVisitor ? 'visitor' : 'twin';
+            const initialAttrs = reader.info?.attributes;
+            const segmentId =
+              (typeof initialAttrs?.['lk.segment_id'] === 'string' &&
+                initialAttrs['lk.segment_id']) ||
+              reader.info?.id ||
+              `${speaker}-stream-${Date.now()}`;
+            const speakerTurnSeq = captionStreamSeqRef.current;
+            const nextRev = (segmentSeqMapRef.current.get(segmentId) ?? 0) + 1;
+            segmentSeqMapRef.current.set(segmentId, nextRev);
+
             let acc = '';
             try {
               for await (const chunk of reader) {
                 if (
                   !mountedRef.current ||
                   epoch !== callEpochRef.current ||
-                  streamSeq !== captionStreamSeqRef.current
+                  speakerTurnSeq !== captionStreamSeqRef.current ||
+                  segmentSeqMapRef.current.get(segmentId) !== nextRev
                 ) {
                   break;
                 }
@@ -413,33 +497,36 @@ export function useTwinVoiceCall({
                   continue;
                 }
                 acc += text;
-                const trimmed = acc.trim();
+                const trimmed = normalizeVoiceText(acc);
                 if (trimmed) {
-                  setCaptionSpeaker(speaker);
-                  setCaptionText(trimmed);
-                  setCaptionInterim(true);
+                  const midAttrs = reader.info?.attributes;
+                  const isFinalChunk = parseTranscriptionFinalAttr(midAttrs, speaker);
+                  applyTranscriptionSegments(speaker, [
+                    {
+                      id: segmentId,
+                      text: trimmed,
+                      final: isFinalChunk,
+                    },
+                  ]);
                 }
               }
               if (
                 mountedRef.current &&
                 epoch === callEpochRef.current &&
-                streamSeq === captionStreamSeqRef.current &&
-                acc.trim()
+                speakerTurnSeq === captionStreamSeqRef.current &&
+                segmentSeqMapRef.current.get(segmentId) === nextRev
               ) {
-                const finalText = acc.trim();
-                setCaptionText(finalText);
-                setCaptionInterim(false);
-                const dedupeKey = `${speaker}:${finalText}`;
-                if (lastVoiceFinalRef.current !== dedupeKey) {
-                  lastVoiceFinalRef.current = dedupeKey;
-                  const mappedSender = speaker === 'visitor' ? 'user' : 'twin';
-                  setMessages((prev) => [
-                    ...prev,
+                const finalText = normalizeVoiceText(acc);
+                if (finalText) {
+                  // Re-read attributes after stream completion because LiveKit merges
+                  // streamTrailer attributes (including lk.transcription_final="true") on close.
+                  const closeAttrs = reader.info?.attributes;
+                  const isFinal = parseTranscriptionFinalAttr(closeAttrs, speaker);
+                  applyTranscriptionSegments(speaker, [
                     {
-                      id: `vs-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                      sender: mappedSender,
+                      id: segmentId,
                       text: finalText,
-                      source: 'voice',
+                      final: isFinal,
                     },
                   ]);
                 }
