@@ -37,6 +37,15 @@ const nextConfig = {
       type: 'asset/resource',
       generator: { emit: false },
     });
+    // @sparkjsdev/spark embeds its sorter WASM as `new URL("data:application/wasm;base64,...", import.meta.url)`.
+    // Next.js's built-in asset rule adds `generator.filename`, which Webpack 5 rejects on inline data URIs.
+    config.module.rules.push({
+      test: /\.js$/,
+      include: /[\\/]node_modules[\\/]@sparkjsdev[\\/]spark[\\/]/,
+      parser: {
+        url: false,
+      },
+    });
     return config;
   }
 };

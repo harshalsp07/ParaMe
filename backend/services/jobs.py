@@ -247,6 +247,35 @@ _MODAL_UNPACKED_KWARG_KEYS: dict[str, tuple[str, ...]] = {
         "target_median_f0_hz",
         "webhook_base_url",
     ),
+    "build_face_relight": (
+        "handle",
+        "photo_key",
+        "version",
+        "bundle_key",
+        "webhook_base_url",
+    ),
+    "build_full_body": (
+        "handle",
+        "photo_key",
+        "version",
+        "pose_bundle_key",
+        "webhook_base_url",
+    ),
+    "generate_3d_asset": (
+        "handle",
+        "asset_id",
+        "kind",
+        "prompt",
+        "source_photo_key",
+        "webhook_base_url",
+    ),
+    "generate_3d_room": (
+        "handle",
+        "room_id",
+        "photo_key",
+        "mode",
+        "webhook_base_url",
+    ),
 }
 
 

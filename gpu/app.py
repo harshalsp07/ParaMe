@@ -20,10 +20,10 @@ from gpu.build_face import (
     build_face_image,
     run_build_face_pipeline,
 )
-from gpu.build_face_relight import HRAVATAR_RESOURCE_CONFIG, run_hravatar_relight_pipeline
-from gpu.build_full_body import LHM_RESOURCE_CONFIG, run_full_body_lhm_pipeline
-from gpu.generate_3d_asset import TRELLIS_RESOURCE_CONFIG, run_generate_3d_asset
-from gpu.generate_3d_room import ROOM_GEN_RESOURCE_CONFIG, run_generate_3d_room
+from gpu.build_face_relight import HRAVATAR_RESOURCE_CONFIG, execute_hravatar_relight_job
+from gpu.build_full_body import LHM_RESOURCE_CONFIG, execute_full_body_lhm_job
+from gpu.generate_3d_asset import TRELLIS_RESOURCE_CONFIG, execute_generate_3d_asset_job
+from gpu.generate_3d_room import ROOM_GEN_RESOURCE_CONFIG, execute_generate_3d_room_job
 from gpu.speak_chatterbox import CHATTERBOX_RESOURCE_CONFIG, run_chatterbox_clip
 from gpu.common import SECRETS_NAME, WEIGHTS_MOUNT_PATH, WEIGHTS_VOLUME_NAME
 from gpu.sing import SING_RESOURCE_CONFIG, run_sing_pipeline, sing_image
@@ -256,13 +256,15 @@ if _modal is not None:
         photo_key: str,
         version: int,
         bundle_key: str | None = None,
+        webhook_base_url: str | None = None,
     ) -> dict[str, Any]:
-        return run_hravatar_relight_pipeline(
+        return execute_hravatar_relight_job(
             job_id=job_id,
             handle=handle,
             photo_key=photo_key,
             version=version,
             bundle_key=bundle_key,
+            webhook_base_url=webhook_base_url,
         )
 
     @app.function(
@@ -277,13 +279,15 @@ if _modal is not None:
         photo_key: str,
         version: int,
         pose_bundle_key: str | None = None,
+        webhook_base_url: str | None = None,
     ) -> dict[str, Any]:
-        return run_full_body_lhm_pipeline(
+        return execute_full_body_lhm_job(
             job_id=job_id,
             handle=handle,
             photo_key=photo_key,
             version=version,
             pose_bundle_key=pose_bundle_key,
+            webhook_base_url=webhook_base_url,
         )
 
     @app.function(
@@ -308,14 +312,16 @@ if _modal is not None:
         kind: str,
         prompt: str = "",
         source_photo_key: str | None = None,
+        webhook_base_url: str | None = None,
     ) -> dict[str, Any]:
-        return run_generate_3d_asset(
+        return execute_generate_3d_asset_job(
             job_id=job_id,
             handle=handle,
             asset_id=asset_id,
             kind=kind,  # type: ignore[arg-type]
             prompt=prompt,
             source_photo_key=source_photo_key,
+            webhook_base_url=webhook_base_url,
         )
 
     @app.function(
@@ -330,13 +336,15 @@ if _modal is not None:
         room_id: str,
         photo_key: str,
         mode: str = "sharp_diorama",
+        webhook_base_url: str | None = None,
     ) -> dict[str, Any]:
-        return run_generate_3d_room(
+        return execute_generate_3d_room_job(
             job_id=job_id,
             handle=handle,
             room_id=room_id,
             photo_key=photo_key,
             mode=mode,  # type: ignore[arg-type]
+            webhook_base_url=webhook_base_url,
         )
 else:
     app = None

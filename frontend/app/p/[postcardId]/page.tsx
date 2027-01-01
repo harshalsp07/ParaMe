@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { PostcardPlayer } from '@/components/twin/PostcardPlayer';
+import { fetchPublicStageAvatar } from '@/lib/twin/stage-media';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,6 +26,9 @@ export default async function PostcardPage({ params }: PostcardPageProps) {
     display_name: string;
     duration_ms: number;
     remix_count: number;
+    audio_url?: string | null;
+    arkit_track_url?: string | null;
+    room_spz_url?: string | null;
   } | null = null;
   if (apiBase) {
     try {
@@ -39,15 +43,24 @@ export default async function PostcardPage({ params }: PostcardPageProps) {
     }
   }
 
+  const handle = postcard?.handle ?? 'harshal';
+  const avatar = await fetchPublicStageAvatar(apiBase, handle);
+
   return (
     <PostcardPlayer
       postcardId={postcardId}
       title={postcard?.title ?? '3D Postcard'}
-      handle={postcard?.handle ?? 'harshal'}
+      handle={handle}
       displayName={postcard?.display_name ?? 'ParaMe Creator'}
       durationMs={postcard?.duration_ms ?? 4000}
       initialRemixCount={postcard?.remix_count ?? 0}
       apiBaseUrl={publicApiBase}
+      avatarAsset={avatar.asset}
+      fallbackGlbUrl={avatar.fallbackGlbUrl}
+      audioUrl={postcard?.audio_url ?? null}
+      arkitTrackUrl={postcard?.arkit_track_url ?? null}
+      roomSpzUrl={postcard?.room_spz_url ?? null}
+      roomBackdrop={avatar.roomBackdrop}
     />
   );
 }

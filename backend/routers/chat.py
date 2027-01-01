@@ -196,7 +196,7 @@ async def _fetch_public_persona(db: AsyncSession, handle: str) -> Any:
     result = await db.execute(
         text(
             """
-            SELECT id, tenant_id, handle, display_name, bio, system_prompt, traits, is_public,
+            SELECT id, tenant_id, handle, display_name, bio, system_prompt, traits, style_dna, is_public,
                    active_voice_version
             FROM personas
             WHERE handle = :handle AND is_public = true

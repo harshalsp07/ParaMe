@@ -1,10 +1,11 @@
 /**
- * Pure Three.js custom room backdrop loader for `.spz` (Niantic v2/v3 Gaussian splat)
- * and `.sog` (PlayCanvas bundled scene JSON) files.
+ * Custom room backdrop loader for `.spz` (Niantic v1-v3 Gaussian splat) and `.sog`
+ * (PlayCanvas bundled scene JSON / ZIP) files.
  *
- * Zero new npm dependencies and zero `new Function(...)` dynamic imports:
- * `three@0.171.0` is already installed and imported strictly lazily inside
- * `mountCustomRoomBackdrop()`.
+ * Uses `@sparkjsdev/spark@0.1.10` (MIT, loaded strictly lazily) for real sorted 3D
+ * Gaussian splatting on WebGL2, with graceful fallback to pure Three.js `THREE.Points`
+ * (for `.spz` v2/v3) or embedded `.sog` preview images. SPZ v4 (ZSTD multi-stream)
+ * is rejected explicitly because Spark 0.1.10 supports SPZ v1-v3 only.
  */
 
 import {
@@ -415,6 +416,162 @@ export async function extractSogZipPreview(
   return null;
 }
 
+function isZipBytes(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+}
+
+function peekSpzVersion(rawBytes: Uint8Array): number | null {
+  if (rawBytes.byteLength < 8) return null;
+  const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+  if (view.getUint32(0, true) !== SPZ_MAGIC_LE) return null;
+  return view.getUint32(4, true);
+}
+
+async function mountWithSparkJs(
+  host: HTMLElement,
+  opts: {
+    format: RoomFormat;
+    bytes: Uint8Array;
+    url: string;
+    signal: AbortSignal;
+    onReady?: (pointCount: number) => void;
+    onError?: (reason: string) => void;
+  }
+): Promise<CustomRoomHandle | null> {
+  const { format, bytes, url, signal, onReady, onError } = opts;
+  const [THREE, spark] = await Promise.all([
+    import('three'),
+    import('@sparkjsdev/spark'),
+  ]);
+  if (signal.aborted) return null;
+
+  const width = Math.max(1, host.clientWidth || window.innerWidth);
+  const height = Math.max(1, host.clientHeight || window.innerHeight);
+
+  const renderer = new THREE.WebGLRenderer({
+    antialias: false,
+    alpha: true,
+    powerPreference: 'high-performance',
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(width, height, false);
+  renderer.domElement.style.width = '100%';
+  renderer.domElement.style.height = '100%';
+  renderer.domElement.style.display = 'block';
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(48, width / height, 0.05, 100);
+  const sparkRenderer = new spark.SparkRenderer({ renderer });
+  scene.add(sparkRenderer);
+
+  const ownedBytes = new Uint8Array(bytes.byteLength);
+  ownedBytes.set(bytes);
+  const fileType =
+    format === 'sog'
+      ? isZipBytes(ownedBytes)
+        ? spark.SplatFileType.PCSOGSZIP
+        : spark.SplatFileType.PCSOGS
+      : spark.SplatFileType.SPZ;
+
+  const splatMesh = new spark.SplatMesh({
+    fileBytes: ownedBytes,
+    fileType,
+    fileName: url,
+  });
+
+  try {
+    await splatMesh.initialized;
+  } catch (err) {
+    splatMesh.dispose();
+    renderer.dispose();
+    throw err;
+  }
+  if (signal.aborted) {
+    splatMesh.dispose();
+    renderer.dispose();
+    return null;
+  }
+
+  scene.add(splatMesh);
+
+  const box = splatMesh.getBoundingBox(true);
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  if (!box.isEmpty()) {
+    box.getCenter(center);
+    box.getSize(size);
+  }
+  const radius = Math.max(0.6, size.length() * 0.5 || 1.2);
+  const camDist = Math.max(1.2, radius * 1.45);
+  camera.position.set(center.x, center.y, center.z + camDist);
+  camera.lookAt(center);
+
+  host.innerHTML = '';
+  host.appendChild(renderer.domElement);
+
+  const pointCount = splatMesh.packedSplats?.numSplats ?? 0;
+  let pointerX = 0;
+  let pointerY = 0;
+  let reducedMotion = false;
+  let disposed = false;
+  let rafId = 0;
+
+  const handleContextLost = (event: Event) => {
+    event.preventDefault();
+    if (!disposed) {
+      onError?.('WebGL context lost in SparkJS 3DGS room backdrop');
+    }
+  };
+  renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+
+  const onResize = () => {
+    if (disposed) return;
+    const w = Math.max(1, host.clientWidth || window.innerWidth);
+    const h = Math.max(1, host.clientHeight || window.innerHeight);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h, false);
+  };
+  window.addEventListener('resize', onResize);
+
+  const renderLoop = () => {
+    if (disposed) return;
+    const targetX = center.x + (reducedMotion ? 0 : pointerX * radius * 0.16);
+    const targetY = center.y + (reducedMotion ? 0 : -pointerY * radius * 0.1);
+    camera.position.x += (targetX - camera.position.x) * 0.08;
+    camera.position.y += (targetY - camera.position.y) * 0.08;
+    camera.position.z = center.z + camDist;
+    camera.lookAt(center);
+    renderer.render(scene, camera);
+    rafId = window.requestAnimationFrame(renderLoop);
+  };
+  renderLoop();
+  onReady?.(pointCount);
+
+  return {
+    pointCount,
+    setPointerOffset(x: number, y: number) {
+      pointerX = Number.isFinite(x) ? Math.max(-1, Math.min(1, x)) : 0;
+      pointerY = Number.isFinite(y) ? Math.max(-1, Math.min(1, y)) : 0;
+    },
+    setReducedMotion(reduced: boolean) {
+      reducedMotion = reduced;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      splatMesh.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentNode === host) {
+        host.removeChild(renderer.domElement);
+      }
+    },
+  };
+}
+
 export async function mountCustomRoomBackdrop(
   host: HTMLElement,
   opts: CustomRoomMountOptions
@@ -432,7 +589,54 @@ export async function mountCustomRoomBackdrop(
     }
     const bytes = new Uint8Array(arrayBuf);
 
+    let preDecodedSpzRaw: Uint8Array | null = null;
+    // Reject SPZ v4 (ZSTD multi-stream) explicitly before invoking Spark 0.1.10.
+    if (format === 'spz') {
+      const maybeRaw = await gunzipBytes(bytes);
+      preDecodedSpzRaw = maybeRaw;
+      if (signal.aborted) return null;
+      if (peekSpzVersion(maybeRaw) === 4) {
+        const header = parseSpzV4Header(maybeRaw);
+        throw new SpzFormatError(
+          `SPZ v4 (${header.numPoints.toLocaleString()} points, ${header.numStreams} ZSTD streams, SH${header.shDegree}) requires @sparkjsdev/spark 2.x (three >= 0.180.0); upload an SPZ v2/v3 or .sog file.`,
+          'SPZ_V4_ZSTD_UNSUPPORTED',
+          header
+        );
+      }
+      // Prefer full sorted 3D Gaussian splatting via SparkJS on WebGL2.
+      try {
+        const sparkHandle = await mountWithSparkJs(host, {
+          format,
+          bytes,
+          url,
+          signal,
+          onReady,
+          onError,
+        });
+        if (sparkHandle || signal.aborted) {
+          return sparkHandle;
+        }
+      } catch (sparkErr) {
+        console.warn('[room-splat-loader] SparkJS mount failed, falling back to THREE.Points:', sparkErr);
+      }
+    }
+
     if (format === 'sog') {
+      try {
+        const sparkHandle = await mountWithSparkJs(host, {
+          format,
+          bytes,
+          url,
+          signal,
+          onReady,
+          onError,
+        });
+        if (sparkHandle || signal.aborted) {
+          return sparkHandle;
+        }
+      } catch (sparkErr) {
+        console.warn('[room-splat-loader] SparkJS .sog mount failed, falling back to 2D preview:', sparkErr);
+      }
       const previewUrl = extractSogPreviewUrl(bytes, url);
       if (previewUrl) {
         const notice = 'Showing 2D preview image from .sog scene (SparkJS 3DGS renderer unavailable).';
@@ -463,7 +667,7 @@ export async function mountCustomRoomBackdrop(
       throw new Error('Binary .sog bundle contains no preview image; keeping studio fallback');
     }
 
-    const rawBytes = await gunzipBytes(bytes);
+    const rawBytes = preDecodedSpzRaw ?? (await gunzipBytes(bytes));
     if (signal.aborted) return null;
     const cloud = parseSpzBytes(rawBytes);
 

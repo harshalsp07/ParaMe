@@ -14,8 +14,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.session import get_db
 from db.tenant import set_tenant_local
 from services.auth import ClerkUser, require_clerk_user, require_persona_owner
+from services.storage import R2Storage
 
 router = APIRouter(prefix="/api/postcards", tags=["3D Postcards"])
+
+
+def get_storage() -> R2Storage:
+    return R2Storage()
+
+
+def _safe_public_url(storage: R2Storage, key: str | None) -> str | None:
+    if not key:
+        return None
+    try:
+        return storage.public_url(key)
+    except (RuntimeError, ValueError):
+        return None
 
 
 class CreatePostcardRequest(BaseModel):
@@ -69,7 +83,11 @@ async def create_postcard(
 
 
 @router.get("/{postcard_id}")
-async def get_postcard(postcard_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+async def get_postcard(
+    postcard_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    storage: R2Storage = Depends(get_storage),
+):
     res = await db.execute(
         text(
             """
@@ -94,6 +112,9 @@ async def get_postcard(postcard_id: uuid.UUID, db: AsyncSession = Depends(get_db
         "audio_r2_key": row.audio_r2_key,
         "arkit_track_r2_key": row.arkit_track_r2_key,
         "room_spz_r2_key": row.room_spz_r2_key,
+        "audio_url": _safe_public_url(storage, row.audio_r2_key),
+        "arkit_track_url": _safe_public_url(storage, row.arkit_track_r2_key),
+        "room_spz_url": _safe_public_url(storage, row.room_spz_r2_key),
         "camera_script_json": row.camera_script_json or {},
         "duration_ms": int(row.duration_ms),
         "remix_count": int(row.remix_count),

@@ -140,19 +140,16 @@ export interface SparkWorldHandle {
 export type SparkImporter = () => Promise<unknown>;
 
 /**
- * Lazy-load SparkJS only after user interaction (no `new Function` / CSP-safe).
- * Callers may inject a dynamic `() => import('@sparkjsdev/spark')` once the
- * optional package is installed; otherwise falls back cleanly to pure Three.js.
+ * Lazy-load SparkJS (`@sparkjsdev/spark@0.1.10`, MIT, compatible with `three@0.171.0`)
+ * only after user interaction or when mounting a custom `.spz` (v1-v3) / `.sog` room.
+ * Falls back cleanly to pure Three.js if WebGL2 or SparkJS initialization fails.
  */
 export async function loadSparkWorldEngine(
-  importer?: SparkImporter
+  importer: SparkImporter = () => import('@sparkjsdev/spark')
 ): Promise<{
   available: boolean;
   backend: 'spark' | 'three_fallback';
 }> {
-  if (!importer) {
-    return { available: false, backend: 'three_fallback' };
-  }
   try {
     const mod = await importer();
     return mod ? { available: true, backend: 'spark' } : { available: false, backend: 'three_fallback' };
